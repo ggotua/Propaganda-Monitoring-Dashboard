@@ -1899,3 +1899,52 @@ too thin for leaning claims. The finding in D-045 stands on the two outlets that
 Revisit if: the owner assigns Rustavi 2's leaning and it collects at a useful rate, or a commentary source is
 added for the `supportive` class.
 
+---
+
+## D-047: The web-monitoring pivot is accepted, and approval delegation ends here
+
+Status: Accepted (2026-12-01). Recorded by the agent executing SPEC-021, at the project owner's direction.
+
+Context: on 2026-11-28 George decided (Option B) to accept the pivot that D-034 began, and asked for it to be
+turned into documents. SPEC-021 is that request in spec form; its FR-1 requires exactly this entry — quote the
+decision, name the parts of D-034 it supersedes, and state that approval delegation has ended.
+
+Decision, quoted from SPEC-021 §1:
+
+1. The project is officially **monitoring of Georgian TV channels' websites**. Web publications are the primary
+   corpus.
+2. Broadcast (YouTube) stays as a **frozen reference corpus** (D-034 §3). No effort goes into unblocking it
+   unless George reopens the question.
+3. Coverage widens back to the **six channels** of the original scope: Imedi, TV Pirveli, Rustavi 2, POSTV,
+   GPB (First Channel), Formula.
+4. **Framing (M5) and narratives return to the plan.** Stance work stays as one supporting method, not as the
+   project's question.
+
+What this supersedes in D-034: D-034 framed the web corpus as the *substitute* standing in while broadcast was
+blocked ("media monitoring of two channels across two media"), with the concordance study (D-034 §4) deciding
+whether web figures could be described as airtime. That framing is withdrawn. Web publications are now the
+primary corpus in their own right across all six channels, not a stopgap. D-034's structural rules are unchanged
+and remain binding: the two corpora are never merged (D-034 §1), the unit of analysis is the publication
+(D-034 §5), and storage respects copyright and robots (D-034 §6). The concordance licence is already withdrawn
+by D-045, so no substitution claim remains to carry.
+
+Approval delegation ends here. Decisions recorded "by the agent under George's delegation" or "under the standing
+delegation" (D-004, D-015, D-019, D-022 and the entries that follow them) were made while George had delegated
+architectural and analytical approvals. That delegation is now revoked: from D-047 onward the agent never sets a
+`.status` file to `approved` — only George does, after reading the document.
+
+Rejected:
+- **Keeping web as a stopgap until YouTube unblocks** — eleven days of waiting produced nothing (D-033), and the
+  web corpus already holds an opposition outlet and grows daily.
+- **Staying at two web outlets** — the original scope is six channels; a silent reduction changes the research
+  question (principle 4).
+- **Keeping stance as the project's primary question** — stance is a supporting method under framing, not the
+  agenda/framing/narratives question the brief exists to answer.
+- **Continuing agent-led approvals** — the delegation served its purpose through the foundation specs; with the
+  brief rewritten and three analytical specs drafted, approval returns to George.
+
+Consequences: every later spec depends on the rewritten brief (`ANALYSIS-BRIEF.md` v2.0), which is in `planning`
+until George approves it. The five "waiting for George" items are listed in `docs/STATUS.md`. Revisit if: George
+reopens broadcast collection, in which case D-034 §2's "while blocked" condition returns and the
+primary/secondary split is re-argued.
+
