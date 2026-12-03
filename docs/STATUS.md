@@ -1,7 +1,7 @@
 # STATUS — GTAF
 
-Last updated: **2026-12-03** (George's decisions — leanings, Formula robots, brief approval — D-048). Branch:
-**`decisions-048-leanings`** (from `main`), not yet merged to `main`. Tracking `origin`
+Last updated: **2026-12-03** (SPEC-020 implemented: POSTV, GPB and Formula added as full-text sources, schema v16).
+Branch: **`decisions-048-leanings`** (from `main`), not yet merged to `main`. Tracking `origin`
 (`github.com/ggotua/Propaganda-Monitoring-Dashboard`).
 
 ## Where the project stands
@@ -15,8 +15,8 @@ Formula. Framing (M5) and narratives return to the plan; stance is one supportin
 | Quantity | Value |
 |---|---|
 | Broadcast corpus | **263 videos**, Imedi only, 2026-11-03 … 2026-11-13 — **frozen** |
-| Web corpus | **1,767 publications** across 4 outlets (Imedi 821, TV Pirveli 611, Rustavi 2 16, independents 34) |
-| Web sources configured | imedi, tvpirveli, rustavi2, publika, netgazeti, civil, formula (headline-only) |
+| Web corpus | **1,807 publications** across 9 sources (six channels: Imedi 1,029 · TV Pirveli 670 · Rustavi 2 16 · POSTV 16 · GPB 25 · Formula 18; independents 33) |
+| Web sources configured | imedi, tvpirveli, rustavi2, postv, gpb, formula (all `full`), publika, netgazeti, civil |
 | New outlets measured | POSTV (`postvmedia.ge`) **feasible** · GPB (`1tv.ge`) **feasible** · Formula **feasible (George, D-048)** — see [`SOURCE-FEASIBILITY.md`](SOURCE-FEASIBILITY.md) |
 | Leaning | recorded by George (D-048): Imedi / Rustavi 2 / POSTV / GPB **pro-government**, TV Pirveli / Formula **opposition** |
 | Stance (supporting) | model-labelled, G-8 conditional; `supportive` structurally rare (6 rows) |
@@ -29,7 +29,7 @@ Formula. Framing (M5) and narratives return to the plan; stance is one supportin
 | D-048 (leanings + Formula robots + brief approval) | **Recorded** (2026-12-03) |
 | Analysis Brief v2.0 | **`approved`** by George (2026-12-03) |
 | SPEC-014 (framing) · SPEC-019 (narrative cards) | **`planning`** — drafts, awaiting George |
-| SPEC-020 (new-outlet ingest) | **`planning`** — revised 2026-12-03 (backfill, publication dates, verdict/schema v16, failure limits, honest UA, RFC 9309 robots, dedupe); awaiting George |
+| SPEC-020 (new-outlet ingest) | **`approved`** by George; **implemented** 2026-12-03 (schema v16, POSTV/GPB/Formula full text, D-048 leanings, Formula robots conditions) |
 | SPEC-021 (this replan) | **`approved`** by George; executed |
 | Analytical policy | In force (D-023); gates G-1…G-8 |
 
@@ -47,6 +47,7 @@ into `.env.example`; it never entered a commit, but it appeared in a session tra
 
 ## Next (after George's decisions)
 
-1. Approve SPEC-020 (new-outlet ingest), then implement it: add POSTV, GPB and Formula as full-text sources with
-   the D-048 leanings and the Formula conditions, and set Rustavi 2's leaning to pro-government.
+1. Full backfill of POSTV, GPB and Formula back to **2026-10-01** (SPEC-020 FR-8) — the smoke run stored only
+   the listing's newest items; backfill uses each outlet's sitemap/archive path. GPB and Formula listings carry no
+   dates, so their articles are stored undated until article meta dates are read.
 2. Then SPEC-014 (framing) and SPEC-019 (narrative cards) on the approved brief (v2.0).

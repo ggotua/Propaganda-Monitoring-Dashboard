@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 import duckdb
 
@@ -859,7 +859,8 @@ class DuckDBRepository:
         """
         query = (
             "SELECT source_id, name_en, leaning, base_url, access_mode, kind, listing_url, "
-            "active, leaning_note, sitemap_url, leaning_assigned, link_pattern FROM sources"
+            "active, leaning_note, sitemap_url, leaning_assigned, link_pattern, feasibility_verdict, "
+            "robots_hash, coverage_from, yield_pct FROM sources"
         )
         if active_only:
             query += " WHERE active"
@@ -879,9 +880,64 @@ class DuckDBRepository:
                 sitemap_url=str(row[9]) if row[9] is not None else None,
                 leaning_assigned=bool(row[10]),
                 link_pattern=str(row[11]) if row[11] is not None else r"/ka/siaxleebi/|/ge/",
+                feasibility_verdict=str(row[12]) if row[12] is not None else None,
+                robots_hash=str(row[13]) if row[13] is not None else None,
+                coverage_from=date.fromisoformat(str(row[14])) if row[14] is not None else None,
+                yield_pct=float(str(row[15])) if row[15] is not None else None,
             )
             for row in rows
         )
+
+    def record_source_run(
+        self,
+        *,
+        source_id: str,
+        robots_hash: str | None = None,
+        coverage_from: date | None = None,
+        yield_pct: float | None = None,
+    ) -> None:
+        """Update a source's ingest bookkeeping columns after a run (SPEC-020 FR-6, FR-8, FR-12).
+
+        Args:
+            source_id: Source that ran.
+            robots_hash: Content hash of the robots.txt just read, or None to leave unchanged.
+            coverage_from: Earliest publication date reached; only moves backwards.
+            yield_pct: Latest per-run yield, or None to leave unchanged.
+        """
+        self._conn.execute(
+            "UPDATE sources SET robots_hash = coalesce(?, robots_hash), "
+            "coverage_from = CASE "
+            "  WHEN ? IS NULL THEN coverage_from "
+            "  WHEN coverage_from IS NULL THEN ? "
+            "  WHEN ? < coverage_from THEN ? "
+            "  ELSE coverage_from END, "
+            "yield_pct = ? "
+            "WHERE source_id = ?",
+            [
+                robots_hash,
+                coverage_from,
+                coverage_from,
+                coverage_from,
+                coverage_from,
+                yield_pct,
+                source_id,
+            ],
+        )
+
+    def undated_publication_count(self, *, source_id: str) -> int:
+        """Return how many stored publications of a source have no reliable date (SPEC-020 FR-9).
+
+        Args:
+            source_id: Source to count.
+
+        Returns:
+            Number of rows whose ``published_at`` is NULL.
+        """
+        row = self._conn.execute(
+            "SELECT count(*) FROM publications WHERE source_id = ? AND published_at IS NULL",
+            [source_id],
+        ).fetchone()
+        return _as_int(row[0]) if row else 0
 
     def upsert_publication(self, row: Sequence[object]) -> int:
         """Insert or update one publication.
@@ -959,9 +1015,7 @@ class DuckDBRepository:
         if source_id is not None:
             query += " WHERE p.source_id = ?"
             parameters.append(source_id)
-        query += (
-            " ORDER BY coalesce(p.published_at, p.fetched_at) DESC LIMIT ?"
-        )
+        query += " ORDER BY coalesce(p.published_at, p.fetched_at) DESC LIMIT ?"
         parameters.append(limit)
         rows = self._conn.execute(query, parameters).fetchall()
         return tuple(
@@ -1052,9 +1106,7 @@ class DuckDBRepository:
             parameters.append(prompt_version)
         query += " GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"
         rows = self._conn.execute(query, parameters).fetchall()
-        return tuple(
-            (str(row[0]), str(row[1]), str(row[2]), _as_int(row[3])) for row in rows
-        )
+        return tuple((str(row[0]), str(row[1]), str(row[2]), _as_int(row[3])) for row in rows)
 
     def latest_topics_run(self) -> str | None:
         """Return the newest run that produced topics.

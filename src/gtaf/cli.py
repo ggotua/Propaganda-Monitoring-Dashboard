@@ -273,7 +273,9 @@ def _build_parser() -> argparse.ArgumentParser:
         help="write a G-5 verification sample of N mentions",
     )
     actors_cmd.add_argument(
-        "--out", type=Path, default=Path("reports/g5-spot-check.md"),
+        "--out",
+        type=Path,
+        default=Path("reports/g5-spot-check.md"),
         help="where to write the spot-check file",
     )
 
@@ -326,7 +328,9 @@ def _build_parser() -> argparse.ArgumentParser:
     timeline.add_argument("--top", type=int, default=8)
     timeline.add_argument("--min-per-day", type=int, default=50)
 
-    validate = sub.add_parser("validate", help="check stance labels with a second vendor (SPEC-016)")
+    validate = sub.add_parser(
+        "validate", help="check stance labels with a second vendor (SPEC-016)"
+    )
     validate.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
     validate.add_argument("--config", type=Path, default=Path("config/actors.yaml"))
     validate.add_argument("--env-file", type=Path, default=Path(".env"))
@@ -1246,8 +1250,7 @@ def _cmd_actors(
         ]
         for row in spot:
             lines.append(
-                f"| {row.number} | {row.actor_en} | `{row.token}` | {row.method} | "
-                f"{row.text} |  |"
+                f"| {row.number} | {row.actor_en} | `{row.token}` | {row.method} | {row.text} |  |"
             )
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -1373,9 +1376,7 @@ def _cmd_stance(
     if export_sample:
         conn = open_database(db_path, read_only=True)
         try:
-            rows = DuckDBRepository(conn).stance_rows(
-                actor.actor_id, prompt_version=PROMPT_VERSION
-            )
+            rows = DuckDBRepository(conn).stance_rows(actor.actor_id, prompt_version=PROMPT_VERSION)
         finally:
             conn.close()
         if not rows:
@@ -1501,7 +1502,9 @@ def _cmd_timeline(
     for item in result.series:
         cells = "".join(f"{cell.share * 100:>6.1f}" for cell in item.days)
         print(f"{item.key[:22].ljust(22)}{cells}")
-    print("\ncells are percentages of that day's segments, so a busier day does not look like a spike.")
+    print(
+        "\ncells are percentages of that day's segments, so a busier day does not look like a spike."
+    )
     print(
         "No trend is claimed: a trend needs three complete reporting windows (G-4), and this corpus "
         "covers one period on one channel."
@@ -1526,7 +1529,9 @@ def _print_agreement(agreement: object, label: str) -> None:
     print(f"\n{label}: {agree}/{n} = {rate:.1%} | Cohen's kappa = {kappa:.3f}")
     print(f"\n{'class':11} {'agree':>6} {'total':>6} {'rate':>7}")
     for class_label, class_agree, class_total in getattr(agreement, "per_class", ()):
-        print(f"{class_label:11} {class_agree:>6} {class_total:>6} {class_agree / class_total:>6.1%}")
+        print(
+            f"{class_label:11} {class_agree:>6} {class_total:>6} {class_agree / class_total:>6.1%}"
+        )
 
 
 def _cmd_validate(
@@ -1699,8 +1704,7 @@ def _cmd_probe(
         if fetched.cues:
             print(
                 f"probe: OK on {upload.video_id} — cues={len(fetched.cues)} "
-                f"payload={len(fetched.raw_payload or '')}B"
-                + (" (via proxy)" if proxy else "")
+                f"payload={len(fetched.raw_payload or '')}B" + (" (via proxy)" if proxy else "")
             )
             return EXIT_OK
         empty.append(upload.video_id)
@@ -1755,14 +1759,29 @@ def _cmd_ingest_web(
     finally:
         conn.close()
 
-    print(f"{'source':12} {'leaning':15} {'found':>6} {'stored':>7} {'text':>5} {'robots':>7} {'failed':>7}")
+    print(
+        f"{'source':12} {'yield':>6} {'found':>6} {'stored':>7} {'text':>5} "
+        f"{'undated':>7} {'earliest':>12}  status"
+    )
     for result in results:
-        leaning = next(
-            (item.leaning for item in sources if item.source_id == result.source_id), "-"
-        )
+        status = "ok"
+        if result.refused:
+            status = f"refused ({result.refused_reason})"
+        elif result.robots_action == "halt":
+            status = "robots changed — ask George"
+        elif result.stopped:
+            status = f"stopped ({result.stopped_reason})"
+        elif result.skipped:
+            status = f"skipped ({result.skipped_reason})"
+        elif result.robots_changed:
+            status = "robots changed (honoured)"
+        if result.low_yield:
+            status += " · low yield"
+        yield_text = f"{result.yield_pct:.0f}%" if result.yield_pct is not None else "-"
+        earliest_text = result.earliest_date.isoformat() if result.earliest_date else "-"
         print(
-            f"{result.source_id:12} {leaning:15} {result.discovered:>6} {result.stored:>7} "
-            f"{result.with_text:>5} {result.blocked_by_robots:>7} {result.failed:>7}"
+            f"{result.source_id:12} {yield_text:>6} {result.discovered:>6} {result.stored:>7} "
+            f"{result.with_text:>5} {result.undated:>7} {earliest_text:>12}  {status}"
         )
     print(
         "\nPublications are a separate corpus: counts here are never added to broadcast segments (D-034)."
@@ -1827,7 +1846,9 @@ def _cmd_stance_web(
         print("no publications mentioning the target; nothing to compare")
         return EXIT_OK
 
-    print(f"\n{'source':12} {'leaning':15} {'supportive':>10} {'critical':>9} {'neutral':>8} {'unclear':>8}")
+    print(
+        f"\n{'source':12} {'leaning':15} {'supportive':>10} {'critical':>9} {'neutral':>8} {'unclear':>8}"
+    )
     for source, leaning, counts in result.by_source:
         print(
             f"{source:12} {leaning:15} {counts['supportive']:>10} {counts['critical']:>9} "
@@ -1987,9 +2008,7 @@ def _cmd_review_web(
         for one in targets:
             rows = repo.publication_stance_rows(one, prompt_version=PROMPT_VERSION)
             if not rows:
-                print(
-                    f"no stored labels for {one!r}; run stance-web first", file=sys.stderr
-                )
+                print(f"no stored labels for {one!r}; run stance-web first", file=sys.stderr)
                 return EXIT_CONFIG
             pooled.extend(rows)
         if exclude_reviewed:
@@ -2069,9 +2088,7 @@ def _cmd_score_web(*, csv_path: Path, minimum: int) -> int:
             print(
                 f"{class_label:11} {class_agree:>6} {class_total:>6} {class_agree / class_total:>6.1%}"
             )
-        print(
-            f"floor: {agreement.n}/{minimum} — " + ("met" if enough else "NOT met")
-        )
+        print(f"floor: {agreement.n}/{minimum} — " + ("met" if enough else "NOT met"))
     return EXIT_OK
 
 

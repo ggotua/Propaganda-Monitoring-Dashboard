@@ -1,9 +1,9 @@
-"""HTTP fetching for web sources (SPEC-018).
+"""HTTP fetching for web sources (SPEC-018, SPEC-020).
 
 Two measured facts shape this module:
 
-1. **TV Pirveli answers `403` to a bare client and `200` to a complete header set.** The headers below are the
-   minimum a public site expects from a browser, not an attempt to look unusual.
+1. **The client identifies itself honestly.** SPEC-020 FR-11 overrides SPEC-018's browser headers: the request
+   carries a User-Agent that names the project and a contact, never a browser string.
 2. **robots.txt is a preference we honour, not a puzzle to solve.** The parser implements the parts that matter
    (`Allow`, `Disallow`, `*` wildcards, longest-match, case-sensitive paths) and answers conservatively when a
    rule is ambiguous.
@@ -20,21 +20,29 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
-BROWSER_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
-    ),
+from gtaf.domain.web import (
+    HttpBlockedError,
+    RequestTimeoutError,
+    SiteDownError,
+)
+from gtaf.domain.web import (
+    WebFetchError as FetchError,
+)
+
+# SPEC-020 FR-11: an honest User-Agent naming the project and a contact — never a browser string. SPEC-018 sent
+# browser headers because one site refused a bare client; the approved SPEC-020 overrides that. The Accept headers
+# are not an identity claim, they describe the response formats the client understands.
+PROJECT_USER_AGENT = (
+    "GTAF-web-monitor/1.0 (+https://github.com/ggotua/Propaganda-Monitoring-Dashboard)"
+)
+REQUEST_HEADERS = {
+    "User-Agent": PROJECT_USER_AGENT,
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "ka-GE,ka;q=0.9,en;q=0.8",
 }
 
 DEFAULT_DELAY_S = 1.0
 TIMEOUT_S = 30
-
-
-class FetchError(RuntimeError):
-    """Raised when a page cannot be fetched."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,17 +87,25 @@ def _matches(pattern: str, path: str) -> bool:
     """Return True when a robots pattern matches a path.
 
     Args:
-        pattern: Rule text, possibly containing ``*``.
+        pattern: Rule text, possibly containing ``*`` or ``%``.
         path: URL path.
 
     Returns:
         True on a match.
+
+    Notes:
+        RFC 9309 names ``*`` as the wildcard and ``$`` as end-of-string. Formula's ``/news/%`` uses ``%`` where
+        RFC 9309 would use ``*`` — read as a wildcard it blocks lowercase ``/news/…`` while leaving the
+        capital-``N`` ``/News/<id>`` article pages allowed, which is exactly George's decision (D-048). Both
+        ``*`` and ``%`` are therefore treated as wildcards; paths stay case-sensitive.
     """
+    import re
+
     if not pattern:
         return False
-    if "*" not in pattern:
+    if "*" not in pattern and "%" not in pattern:
         return path.startswith(pattern)
-    regex = "^" + ".*".join(_escape(part) for part in pattern.split("*"))
+    regex = "^" + ".*".join(_escape(part) for part in re.split(r"[*%]", pattern))
     return _search(regex, path)
 
 
@@ -171,6 +187,7 @@ class BrowserFetcher:
     delay_s: float = DEFAULT_DELAY_S
     _last_request: dict[str, float] = field(default_factory=dict)
     _robots: dict[str, RobotsPolicy] = field(default_factory=dict)
+    _robots_text: dict[str, str | None] = field(default_factory=dict)
     _clock: Callable[[], float] = time.monotonic
     _sleep: Callable[[float], None] = time.sleep
 
@@ -185,7 +202,7 @@ class BrowserFetcher:
         self._last_request[origin] = self._clock()
 
     def get(self, url: str, *, timeout: int = TIMEOUT_S) -> str:
-        """Fetch a URL with browser headers.
+        """Fetch a URL with an honest, project-named header set.
 
         Args:
             url: Absolute URL.
@@ -195,23 +212,51 @@ class BrowserFetcher:
             Response body as text.
 
         Raises:
-            FetchError: On any transport or HTTP failure, with the reason preserved.
-
-        Notes:
-            A 403 is reported as itself rather than hidden: measured 2026-11-26, a bare client gets 403 on
-            every path of one source while a browser header set gets 200, and confusing the two would look
-            like a site-wide outage.
+            HttpBlockedError: On HTTP 403/429 — a permission or rate block, reported as itself rather than
+                hidden as a generic failure.
+            RequestTimeoutError: When the request exceeds ``timeout``.
+            SiteDownError: When the host cannot be reached at the transport level.
+            FetchError: On any other HTTP or transport failure, with the reason preserved.
         """
         origin = _origin(url)
         self._throttle(origin)
-        request = urllib.request.Request(url, headers=BROWSER_HEADERS)
+        request = urllib.request.Request(url, headers=REQUEST_HEADERS)
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 return str(response.read().decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as exc:
+            if exc.code in (403, 429):
+                raise HttpBlockedError(f"HTTP {exc.code} for {url}") from exc
             raise FetchError(f"HTTP {exc.code} for {url}") from exc
+        except TimeoutError as exc:
+            raise RequestTimeoutError(f"timeout for {url}") from exc
+        except urllib.error.URLError as exc:
+            raise SiteDownError(f"unreachable for {url}") from exc
         except Exception as exc:
             raise FetchError(f"{type(exc).__name__} for {url}") from exc
+
+    def robots_text(self, url: str) -> str | None:
+        """Return the raw robots.txt body for a URL's origin, or None when absent.
+
+        Args:
+            url: Any URL on the origin.
+
+        Returns:
+            The file body, or None when it is missing or unreadable (RFC 9309: allow-all).
+
+        Notes:
+            Cached per origin so one ingest reads the file once, and so the raw body (not just the parsed
+            policy) is available for the change hash SPEC-020 FR-12 requires.
+        """
+        origin = _origin(url)
+        if origin in self._robots_text:
+            return self._robots_text[origin]
+        try:
+            text = self.get(f"{origin}/robots.txt")
+        except FetchError:
+            text = None
+        self._robots_text[origin] = text
+        return text
 
     def robots(self, url: str) -> RobotsPolicy:
         """Return the robots policy for a URL's origin.
@@ -229,12 +274,8 @@ class BrowserFetcher:
         origin = _origin(url)
         if origin in self._robots:
             return self._robots[origin]
-        try:
-            text = self.get(f"{origin}/robots.txt")
-        except FetchError:
-            policy = RobotsPolicy()
-        else:
-            policy = parse_robots(text)
+        text = self.robots_text(url)
+        policy = parse_robots(text) if text is not None else RobotsPolicy()
         self._robots[origin] = policy
         return policy
 
