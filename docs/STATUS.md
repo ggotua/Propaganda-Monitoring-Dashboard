@@ -28,7 +28,8 @@ Formula. Framing (M5) and narratives return to the plan; stance is one supportin
 | D-047 (pivot + approval delegation ended) | **Recorded** (2026-12-01) |
 | D-048 (leanings + Formula robots + brief approval) | **Recorded** (2026-12-03) |
 | Analysis Brief v2.0 | **`approved`** by George (2026-12-03) |
-| SPEC-014 (framing) · SPEC-019 (narrative cards) · SPEC-020 (new-outlet ingest) | **`planning`** — drafts, awaiting George |
+| SPEC-014 (framing) · SPEC-019 (narrative cards) | **`planning`** — drafts, awaiting George |
+| SPEC-020 (new-outlet ingest) | **`planning`** — revised 2026-12-03 (backfill, publication dates, verdict/schema v16, failure limits, honest UA, RFC 9309 robots, dedupe); awaiting George |
 | SPEC-021 (this replan) | **`approved`** by George; executed |
 | Analytical policy | In force (D-023); gates G-1…G-8 |
 

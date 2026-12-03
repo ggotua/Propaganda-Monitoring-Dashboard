@@ -51,8 +51,9 @@ leaning.
 
 ## 3. Acceptance criteria (EARS)
 
-- **FR-1** THE SYSTEM SHALL ingest only sources whose DL-3 verdict is `feasible` or `headline-only`, and SHALL
-  refuse any other.
+- **FR-1** THE SYSTEM SHALL store each source's DL-3 verdict as a `feasibility_verdict` field on the `sources`
+  row (not in a markdown file), validate it at load time, and SHALL ingest only sources whose verdict is
+  `feasible` or `headline-only` — refusing any other.
 - **FR-2** THE SYSTEM SHALL add POSTV, GPB and Formula as `full`-access sources with the D-048 leanings and
   `leaning_assigned = TRUE`, and SHALL set Rustavi 2's `leaning` to `pro-government` with `leaning_assigned =
   TRUE`; each leaning carries a `leaning_note` citing George (D-048).
@@ -66,38 +67,110 @@ leaning.
 - **FR-6** THE SYSTEM SHALL record, per source per run, the yield (publications stored with text ÷ publications
   discovered), and SHALL flag a source whose yield is below `min_yield_pct` as "low yield".
 - **FR-7** THE SYSTEM SHALL use POSTV's official domain `postvmedia.ge` (not `postv.ge`, which does not respond).
+- **FR-8** THE SYSTEM SHALL backfill each new outlet to a coverage window starting **2026-10-01** and SHALL
+  discover publications back to that date per outlet, with a hard cap on requests per run:
+
+  | Outlet | Discovery back to 2026-10-01 | Request cap |
+  |---|---|---|
+  | POSTV | bounded `?p=<id>` ranges (no RSS; no paginated archive measured) | `max_pages_per_source_per_run` |
+  | GPB | archive pages (`/arqivi/`) and category sections (`/akhali-ambebi/<category>/`) | `max_pages_per_source_per_run` |
+  | Formula | category pagination (`/Category/All` → `/News/<id>`) | `max_pages_per_source_per_run` |
+
+  WHEN an outlet cannot reach 2026-10-01, THE SYSTEM SHALL record the earliest date reached (`coverage_from`) and
+  the report SHALL state the gap. Never fill a gap by guessing.
+- **FR-9** THE SYSTEM SHALL record `published_at` from a named per-outlet source and SHALL store its precision; the
+  precedence is (a) an article meta publication tag where the page exposes one, (b) the sitemap `lastmod`, (c) the
+  listing time — following the existing decision that a sitemap date records the last edit, not necessarily the
+  publication. A publication with no reliable date is stored but excluded from weekly shares, and counted.
+
+  | Outlet | `published_at` source | Precision |
+  |---|---|---|
+  | POSTV | article meta tag, else listing time | minute (listing: day) |
+  | GPB | article meta tag, else archive/category listing time | minute (listing: day) |
+  | Formula | article meta tag, else listing relative time | minute (listing: relative only) |
+- **FR-10** THE SYSTEM SHALL treat an HTTP 403/429 or a request timeout on a source as a stop for that source for
+  this run (log it, no retry by another route); SHALL skip a source whose site is down and log it; SHALL cap pages
+  fetched per source per run at `max_pages_per_source_per_run`; and SHALL apply a per-request timeout of
+  `request_timeout_s`.
+- **FR-11** THE SYSTEM SHALL send an honest User-Agent that names the project and a contact address, set in
+  config — never a browser string.
+- **FR-12** THE SYSTEM SHALL parse `robots.txt` with a standard RFC 9309 parser using case-sensitive path matching
+  (`/News/123` is not `/news/123`), and SHALL treat "robots.txt changed" as a difference in its stored content
+  hash. WHEN Formula's hash changes, THE SYSTEM SHALL halt Formula ingest and ask George; WHEN another outlet's
+  hash changes, THE SYSTEM SHALL honour the new rules and log the change.
+- **FR-13** THE SYSTEM SHALL deduplicate by canonical URL, so one POSTV article reachable from more than one
+  category is stored once.
+- **FR-14** GPB programme pages (`/show/moambe/`, the programme schedule) are **out of scope** for this spec; they
+  are not ingested here and become a separate spec if the brief later requires programme-page text.
+
+### Schema changes (migration `016_new_outlets.sql`, schema version 16)
+
+| Column | Change |
+|---|---|
+| `sources.feasibility_verdict` | new — the DL-3 verdict, validated at load time (FR-1) |
+| `sources.robots_hash` | new — content hash of the last-read `robots.txt` (FR-12) |
+| `sources.coverage_from` | new — earliest publication date reached per outlet (FR-8) |
+| `sources.yield_pct` | new — latest per-run yield (FR-6) |
+| `sources.leaning`, `leaning_assigned`, `leaning_note` | updated — Rustavi 2 → pro-government / assigned `TRUE`; POSTV, GPB, Formula rows added with the D-048 leanings and notes |
+| `sources.access_mode` | updated — POSTV, GPB, Formula set to `full` |
 
 ## 4. Examples (EP + BVA)
 
-| Case | Input | Expected |
-|---|---|---|
-| E1 (FR-1) | source with a DL-3 verdict other than `feasible`/`headline-only` | refused — not ingested |
-| E2 (FR-1) | source with verdict `feasible` | ingested |
-| E3 (FR-1) | source with verdict `headline-only` | ingested, headline-only |
-| E4 (FR-3) | robots.txt re-fetch adds `Disallow: /news/` | `/news/` requests stop; change logged |
-| E5 (FR-4) | Formula, article `/News/<id>`, `robots.txt` unchanged | full-text ingested; `/tag`, `/video/%`, `/?m=46&kw`, `/index.php?m=46&kw` not requested |
-| E5b (FR-4) | Formula `robots.txt` changes at ingest | ingest stops; George asked |
-| E6 (FR-6, below) | yield 39 % | flagged "low yield" |
-| E7 (FR-6, on boundary) | yield 40 % | not flagged (40 is `min_yield_pct`) |
-| E8 (FR-6, above) | yield 41 % | not flagged |
-| E9 (FR-7) | POSTV configured with `postv.ge` | rejected at config validation |
+| Case | Input | Expected | Test |
+|---|---|---|---|
+| E1 (FR-1) | source with a `feasibility_verdict` other than `feasible`/`headline-only` | refused — not ingested | `test_fr1_refuse_unverdict` |
+| E2 (FR-1) | source with verdict `feasible` | ingested | `test_fr1_feasible_ingested` |
+| E3 (FR-1) | source with verdict `headline-only` | ingested, headline-only | `test_fr1_headline_only_ingested` |
+| E4 (FR-3) | robots.txt re-fetch adds `Disallow: /news/` | `/news/` requests stop; change logged | `test_fr3_robots_new_disallow_stops` |
+| E5 (FR-4) | Formula, article `/News/<id>`, `robots.txt` unchanged | full-text ingested; `/tag`, `/video/%`, `/?m=46&kw`, `/index.php?m=46&kw` not requested | `test_fr4_formula_fulltext_allowed` |
+| E5b (FR-4) | Formula `robots.txt` changes at ingest | ingest stops; George asked | `test_fr4_formula_robots_change_asks` |
+| E5c (FR-12) | Formula path `/News/123` | allowed (case-sensitive: capital **N** does not match `/news/%`) | `test_fr12_formula_news_upper_allowed` |
+| E5d (FR-12) | Formula path `/news/123` | disallowed (`/news/%`) | `test_fr12_formula_news_lower_disallowed` |
+| E5e (FR-12) | Formula path `/tag/x` | disallowed | `test_fr12_formula_tag_disallowed` |
+| E6 (FR-6, below) | yield 39 % | flagged "low yield" | `test_fr6_yield_low_flag` |
+| E7 (FR-6, on boundary) | yield 40 % | not flagged (40 is `min_yield_pct`) | `test_fr6_yield_boundary` |
+| E8 (FR-6, above) | yield 41 % | not flagged | `test_fr6_yield_above` |
+| E9 (FR-7) | POSTV configured with `postv.ge` | rejected at config validation | `test_fr7_postv_domain_rejected` |
+| E10 (FR-8) | outlet reaches 2026-10-01 | backfill complete; `coverage_from = 2026-10-01` | `test_fr8_reaches_window` |
+| E11 (FR-8) | outlet cannot reach 2026-10-01 (archive stops earlier) | `coverage_from` records earliest reached; report states the gap | `test_fr8_gap_recorded_and_reported` |
+| E12 (FR-9) | publication with no reliable date | stored; excluded from weekly shares; counted | `test_fr9_no_date_excluded_and_counted` |
+| E13 (FR-9) | sitemap `lastmod` is the only date | stored with precision "sitemap lastmod (last edit, not publication)" | `test_fr9_sitemap_lastmod_precision` |
+| E14 (FR-10) | HTTP 403/429 on a source | stop that source for this run; log; no retry by another route | `test_fr10_http_block_stops_source` |
+| E15 (FR-10) | request timeout | stop that source for this run; log | `test_fr10_timeout_stops_source` |
+| E16 (FR-10) | site down (no response) | skip source; log | `test_fr10_site_down_skip_logged` |
+| E17 (FR-11) | User-Agent is a browser string | rejected at config validation | `test_fr11_browser_string_rejected` |
+| E18 (FR-11) | User-Agent names the project + contact | used on every request | `test_fr11_honest_ua` |
+| E19 (FR-13) | one POSTV article reachable from two categories | stored once (canonical URL) | `test_fr13_canonical_url_dedupe` |
+| E20 (FR-14) | GPB programme page `/show/moambe/` | not ingested (out of scope for this spec) | `test_fr14_gpb_programme_out_of_scope` |
 
-Defaults: `min_yield_pct = 40` (Rustavi 2 measured 16/43 ≈ 37 %; the flag exists so a comparable yield is visible
-rather than silent). Proposal; George may change it at approval.
+Each `Test` is a named pytest test (`tests/…`, offline against saved fixtures, no network), following the pattern
+SPEC-018 §5 sets for its parsers.
+
+Defaults (proposals; George may change them at approval): `min_yield_pct = 40` (Rustavi 2 measured 16/43 ≈ 37 %),
+`coverage_from = 2026-10-01`, `max_pages_per_source_per_run = 200`, `request_timeout_s = 30` (matches the existing
+fetcher timeout). The yield flag exists so a comparable yield is visible rather than silent.
 
 ## 5. Requirements mapping
 
 | Requirement | Enforced by |
 |---|---|
-| FR-1, FR-2 verdict + recorded leaning (D-048) | config/migration for the `sources` rows |
-| FR-3, FR-4, FR-5 robots + rate + Formula conditions | the web fetcher (SPEC-018) re-checks robots at ingest |
-| FR-6 yield | a per-run yield column + the low-yield flag |
+| FR-1 verdict, FR-2 leanings | `sources.feasibility_verdict` + `sources` rows, migration `016_new_outlets.sql` (schema v16) |
+| FR-3, FR-4, FR-5, FR-12 robots + rate + Formula conditions | the web fetcher (SPEC-018) RFC 9309 parser re-checks robots at ingest; `sources.robots_hash` |
+| FR-6 yield | `sources.yield_pct` per-run yield column + the low-yield flag |
 | FR-7 domain | config validation asserts the POSTV base URL |
+| FR-8 backfill | discovery logic per outlet + `sources.coverage_from`; the report states any gap |
+| FR-9 date | per-outlet date source + precision; weekly shares drop undated rows and count them |
+| FR-10 failure/limits | fetcher error handling + `max_pages_per_source_per_run`, `request_timeout_s` |
+| FR-11 User-Agent | config `user_agent` / `contact` |
+| FR-13 dedupe | canonical-URL key in the publication upsert |
+| FR-14 programme pages | scope statement; no GPB programme-page ingest in this spec |
 
 ## 6. Logging
 
 Log `ingest.source` (source_id, discovered, stored_with_text, yield_pct, requests, robots_status),
-`ingest.robots_changed` (source_id, old, new), `ingest.refused` (source_id, reason). Never log article body text.
+`ingest.robots_changed` (source_id, old_hash, new_hash), `ingest.refused` (source_id, reason),
+`ingest.source_stopped` (source_id, reason — 403/429/timeout/site-down), `ingest.coverage_gap` (source_id,
+coverage_from). Never log article body text.
 
 ## 7. Stage 6 validity: three ways this could mislead or break
 
