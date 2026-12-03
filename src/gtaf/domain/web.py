@@ -52,6 +52,22 @@ KA_MONTHS = {
     "დეკემბერი": 12,
 }
 
+# Abbreviated Georgian month names, as used in a visible byline such as Formula's ``02 დეკ 2026 20:00``.
+KA_MONTHS_ABBR = {
+    "იან": 1,
+    "თებ": 2,
+    "მარ": 3,
+    "აპრ": 4,
+    "მაი": 5,
+    "ივნ": 6,
+    "ივლ": 7,
+    "აგვ": 8,
+    "სექ": 9,
+    "ოქტ": 10,
+    "ნოე": 11,
+    "დეკ": 12,
+}
+
 
 @dataclass(frozen=True, slots=True)
 class WebSource:
@@ -155,6 +171,39 @@ def parse_ka_date(value: str) -> datetime | None:
         return None
     try:
         local = datetime(int(year), month, int(day), int(hour), int(minute))
+    except ValueError:
+        return None
+    return local - TBILISI
+
+
+def parse_ka_abbrev_date(value: str) -> datetime | None:
+    """Parse a Georgian abbreviated byline date such as ``02 დეკ 2026 20:00`` (Formula, SPEC-020 FR-9).
+
+    Args:
+        value: Text containing the date.
+
+    Returns:
+        Naive UTC datetime, or None.
+
+    Notes:
+        Formula's article page carries no meta tag; its only date is a visible byline with an abbreviated
+        month and a clock time. The listing's "similar articles" write the same date with a comma
+        (``02 დეკ, 2026``), which the ``\\s+`` between month and year deliberately does not match, so a
+        whole-page fallback does not read a neighbour's date.
+    """
+    match = re.search(
+        r"(\d{1,2})\s+(იან|თებ|მარ|აპრ|მაი|ივნ|ივლ|აგვ|სექ|ოქტ|ნოე|დეკ)\s+(\d{4})"
+        r"(?:[^\d]*(\d{1,2}):(\d{2}))?",
+        value,
+    )
+    if not match:
+        return None
+    day, month_abbr, year, hour, minute = match.groups()
+    month = KA_MONTHS_ABBR.get(month_abbr)
+    if month is None:
+        return None
+    try:
+        local = datetime(int(year), month, int(day), int(hour or 0), int(minute or 0))
     except ValueError:
         return None
     return local - TBILISI
@@ -672,36 +721,15 @@ def robots_content_hash(text: str) -> str:
 ROBOTS_ABSENT_HASH = "absent"
 
 
-def parse_article_meta_date(page: str) -> datetime | None:
-    """Return the article's publication timestamp from a meta tag, or None (SPEC-020 FR-9).
+def _parse_iso_datetime(raw: str) -> datetime | None:
+    """Parse an ISO-8601 timestamp into a naive UTC datetime, or None.
 
     Args:
-        page: Article HTML.
+        raw: Timestamp string, with or without an offset.
 
     Returns:
-        Naive UTC datetime, or None when the page carries no parseable publication tag.
-
-    Notes:
-        WordPress (POSTV) and GPB expose ``article:published_time``; it is the most reliable per-article date
-        where the listing carries none. A missing tag means "no reliable date", which is stored and counted,
-        never guessed.
+        Naive UTC datetime, or None when the string is not a recognised shape.
     """
-    match = (
-        re.search(
-            r'<meta[^>]+(?:property|name)=["\']article:published_time["\'][^>]*content=["\']([^"\']+)["\']',
-            page,
-            re.IGNORECASE,
-        )
-        or re.search(
-            r'<meta[^>]+content=["\']([^"\']+)["\'][^>]*(?:property|name)=["\']article:published_time["\']',
-            page,
-            re.IGNORECASE,
-        )
-        or re.search(r'<time[^>]+datetime=["\']([^"\']+)["\']', page, re.IGNORECASE)
-    )
-    if not match:
-        return None
-    raw = match.group(1).strip()
     for pattern in (
         "%Y-%m-%dT%H:%M:%S%z",
         "%Y-%m-%dT%H:%M:%S.%f%z",
@@ -710,13 +738,94 @@ def parse_article_meta_date(page: str) -> datetime | None:
         "%Y-%m-%d",
     ):
         try:
-            parsed = datetime.strptime(raw, pattern)
+            parsed = datetime.strptime(raw.strip(), pattern)
         except ValueError:
             continue
         if parsed.tzinfo is not None:
             return parsed.astimezone(UTC).replace(tzinfo=None)
         return parsed
     return None
+
+
+def _visible_article_date(page: str) -> str:
+    """Return the visible byline text, scoped to the article's own date container when present.
+
+    Args:
+        page: Article HTML.
+
+    Returns:
+        Cleaned text of the article's date container, or the whole page when the container is absent.
+
+    Notes:
+        Formula puts its byline in ``news__inner__images_created`` and lists "similar articles" with their
+        own dates lower down; scoping to that container stops a similar article's date being read as this
+        article's.
+    """
+    match = re.search(
+        r'<div[^>]+class=["\'][^"\']*news__inner__images_created[^"\']*["\'][^>]*>(.*?)</div>',
+        page,
+        re.DOTALL | re.IGNORECASE,
+    )
+    return clean_text(match.group(1)) if match else clean_text(page)
+
+
+def parse_article_date(page: str) -> datetime | None:
+    """Return the article's publication timestamp from the page, or None (SPEC-020 FR-9).
+
+    Args:
+        page: Article HTML.
+
+    Returns:
+        Naive UTC datetime, or None when the page carries no parseable publication date.
+
+    Notes:
+        The outlets differ in how they expose a date, so the function checks several mechanisms in
+        precedence order: the ``article:published_time`` meta tag (POSTV), a JSON-LD ``datePublished``
+        (GPB), a ``<time datetime>`` element, the ``article:modified_time`` meta tag, then a visible
+        Georgian abbreviated byline (Formula). A page with none of these means "no reliable date", which
+        is stored and counted, never guessed.
+    """
+    published = re.search(
+        r'<meta[^>]+(?:property|name)=["\']article:published_time["\'][^>]*content=["\']([^"\']+)["\']',
+        page,
+        re.IGNORECASE,
+    ) or re.search(
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]*(?:property|name)=["\']article:published_time["\']',
+        page,
+        re.IGNORECASE,
+    )
+    if published:
+        parsed = _parse_iso_datetime(published.group(1))
+        if parsed is not None:
+            return parsed
+
+    json_ld = re.search(r'["\']datePublished["\']\s*:\s*["\']([^"\']+)["\']', page)
+    if json_ld:
+        parsed = _parse_iso_datetime(json_ld.group(1))
+        if parsed is not None:
+            return parsed
+
+    time_tag = re.search(r'<time[^>]+datetime=["\']([^"\']+)["\']', page, re.IGNORECASE)
+    if time_tag:
+        parsed = _parse_iso_datetime(time_tag.group(1))
+        if parsed is not None:
+            return parsed
+
+    modified = re.search(
+        r'<meta[^>]+(?:property|name)=["\']article:modified_time["\'][^>]*content=["\']([^"\']+)["\']',
+        page,
+        re.IGNORECASE,
+    ) or re.search(
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]*(?:property|name)=["\']article:modified_time["\']',
+        page,
+        re.IGNORECASE,
+    )
+    if modified:
+        parsed = _parse_iso_datetime(modified.group(1))
+        if parsed is not None:
+            return parsed
+
+    return parse_ka_abbrev_date(_visible_article_date(page))
 
 
 def is_browser_user_agent(value: str) -> bool:

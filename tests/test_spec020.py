@@ -7,8 +7,9 @@ fetcher and store are fakes, and the robots/policy checks run against inline str
 from __future__ import annotations
 
 from datetime import date, datetime
+from pathlib import Path
 
-from gtaf.application.ingest_web import compute_yield, ingest_source, is_low_yield
+from gtaf.application.ingest_web import compute_yield, ingest_source, is_low_yield, redate_undated
 from gtaf.domain.web import (
     SITEMAP_DATE_PRECISION_LABEL,
     HttpBlockedError,
@@ -19,11 +20,14 @@ from gtaf.domain.web import (
     is_browser_user_agent,
     is_postv_official_base,
     looks_like_article,
+    parse_article_date,
     parse_sitemap_dates,
     publication_id,
     robots_content_hash,
 )
 from gtaf.infrastructure.web_fetch import PROJECT_USER_AGENT, parse_robots
+
+FIXTURES = Path(__file__).parent / "fixtures"
 
 FORMULA_ROBOTS = (
     "User-agent: *\n"
@@ -64,13 +68,19 @@ class FakeStore:
     def __init__(self) -> None:
         self.rows: list[tuple[object, ...]] = []
         self.run_calls: list[dict[str, object]] = []
+        self.dates: list[tuple[str, datetime]] = []
+        self.undated: dict[str, list[tuple[str, str]]] = {}
 
     def upsert_publication(self, row: tuple[object, ...]) -> int:
         self.rows.append(row)
         return 1
 
     def set_publication_date(self, publication_id: str, published_at: datetime) -> int:
-        return 0
+        self.dates.append((publication_id, published_at))
+        return 1
+
+    def undated_publication_urls(self, *, source_id: str) -> tuple[tuple[str, str], ...]:
+        return tuple(self.undated.get(source_id, []))
 
     def duplicate_by_body(self, *, source_id: str, body_hash: str, url: str) -> str | None:
         return None
@@ -302,6 +312,48 @@ def test_fr9_sitemap_lastmod_precision() -> None:
 
     assert dates["https://tvpirveli.ge/ka/siaxleebi/politika/1-x"] == datetime(2026, 10, 1, 9, 0)
     assert SITEMAP_DATE_PRECISION_LABEL == "sitemap lastmod (last edit, not publication)"
+
+
+def test_fr9_gpb_jsonld_datePublished() -> None:
+    """GPB's article page carries no article:published_time meta, only JSON-LD datePublished."""
+    page = (FIXTURES / "gpb_article.html").read_text(encoding="utf-8")
+
+    assert parse_article_date(page) == datetime(2026, 12, 3, 10, 8, 21)
+
+
+def test_fr9_formula_visible_date() -> None:
+    """Formula's article page has a visible byline ``02 დეკ 2026 20:00`` and no meta tag."""
+    page = (FIXTURES / "formula_article.html").read_text(encoding="utf-8")
+
+    assert parse_article_date(page) == datetime(2026, 12, 2, 16, 0)
+
+
+def test_fr9_redate_fills_undated() -> None:
+    """Re-fetching an undated article page writes the date; disallowed URLs are never requested."""
+    store = FakeStore()
+    store.undated["gpb"] = [
+        ("gpb::1", "https://1tv.ge/news/some-slug"),
+        ("gpb::2", "https://1tv.ge/news/disallowed"),
+        ("gpb::3", "https://1tv.ge/news/no-date"),
+    ]
+    fetcher = FakeFetcher(
+        robots="User-agent: *\nDisallow: /news/disallowed\n",
+        pages={
+            "https://1tv.ge/news/some-slug": (
+                '<script type="application/ld+json">{"datePublished":"2026-12-01T09:00:00+00:00"}</script>'
+            ),
+            "https://1tv.ge/news/no-date": "<p>no date</p>",
+        },
+    )
+    source = make_source(
+        source_id="gpb", base_url="https://1tv.ge", listing_url="https://1tv.ge/akhali-ambebi/"
+    )
+
+    written = redate_undated(source, fetcher, store)
+
+    assert written == 1
+    assert store.dates == [("gpb::1", datetime(2026, 12, 1, 9, 0))]
+    assert "https://1tv.ge/news/disallowed" not in fetcher.get_calls
 
 
 # --- FR-10: failure modes and limits ------------------------------------------

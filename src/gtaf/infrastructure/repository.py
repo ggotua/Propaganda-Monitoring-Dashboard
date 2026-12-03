@@ -939,6 +939,22 @@ class DuckDBRepository:
         ).fetchone()
         return _as_int(row[0]) if row else 0
 
+    def undated_publication_urls(self, *, source_id: str) -> tuple[tuple[str, str], ...]:
+        """Return ``(publication_id, url)`` for stored publications of a source that have no date.
+
+        Args:
+            source_id: Source to read.
+
+        Returns:
+            Rows whose ``published_at`` is NULL, so a re-date pass can fetch each article page once.
+        """
+        rows = self._conn.execute(
+            "SELECT publication_id, url FROM publications "
+            "WHERE source_id = ? AND published_at IS NULL",
+            [source_id],
+        ).fetchall()
+        return tuple((str(row[0]), str(row[1])) for row in rows)
+
     def upsert_publication(self, row: Sequence[object]) -> int:
         """Insert or update one publication.
 

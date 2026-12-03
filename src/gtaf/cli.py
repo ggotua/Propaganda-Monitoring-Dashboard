@@ -38,7 +38,7 @@ from gtaf.application.collect import (
 )
 from gtaf.application.concordance import compare
 from gtaf.application.config import ConfigError
-from gtaf.application.ingest_web import ingest_all
+from gtaf.application.ingest_web import ingest_all, redate_undated
 from gtaf.application.initialize import (
     SchemaVersionError,
     migrate_database,
@@ -363,6 +363,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     ingest.add_argument("--start", default=None, help="first day to include (ISO date)")
     ingest.add_argument("--end", default=None, help="last day to include (ISO date)")
+    ingest.add_argument(
+        "--redate",
+        action="store_true",
+        help="re-fetch undated articles to fill their publication dates (SPEC-020 FR-9)",
+    )
 
     stance_web = sub.add_parser("stance-web", help="label stance on web publications (SPEC-018)")
     stance_web.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
@@ -1725,6 +1730,7 @@ def _cmd_ingest_web(
     sitemap: bool = False,
     start: str | None = None,
     end: str | None = None,
+    redate: bool = False,
 ) -> int:
     """Ingest web publications (SPEC-018).
 
@@ -1734,6 +1740,7 @@ def _cmd_ingest_web(
         limit: Maximum publications per source.
         delay: Seconds between requests to the same origin.
         sitemap: Backfill from each source's sitemap instead of its listing page.
+        redate: Re-fetch undated articles to fill their publication dates (SPEC-020 FR-9).
 
     Returns:
         Process exit code.
@@ -1747,6 +1754,13 @@ def _cmd_ingest_web(
             if not sources:
                 print(f"unknown source {source_id!r}", file=sys.stderr)
                 return EXIT_CONFIG
+        if redate:
+            fetcher = BrowserFetcher(delay_s=delay)
+            print(f"{'source':12} {'redated':>7}")
+            for source in sources:
+                written = redate_undated(source, fetcher, repo)
+                print(f"{source.source_id:12} {written:>7}")
+            return EXIT_OK
         results = ingest_all(
             sources,
             BrowserFetcher(delay_s=delay),
@@ -2248,6 +2262,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sitemap=args.sitemap,
                 start=args.start,
                 end=args.end,
+                redate=args.redate,
             )
         if args.command == "probe":
             return _cmd_probe(

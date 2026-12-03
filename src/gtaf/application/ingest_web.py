@@ -28,7 +28,7 @@ from gtaf.domain.web import (
     extract_excerpt,
     looks_like_article,
     newest_first,
-    parse_article_meta_date,
+    parse_article_date,
     parse_listing,
     parse_rss,
     parse_sitemap,
@@ -79,6 +79,10 @@ class PublicationStore(Protocol):
 
     def set_publication_date(self, publication_id: str, published_at: datetime) -> int:
         """Write a publication's timestamp; returns rows written."""
+        ...
+
+    def undated_publication_urls(self, *, source_id: str) -> tuple[tuple[str, str], ...]:
+        """Return ``(publication_id, url)`` for stored publications that have no date."""
         ...
 
     def duplicate_by_body(self, *, source_id: str, body_hash: str, url: str) -> str | None:
@@ -197,6 +201,37 @@ def backfill_dates(source: WebSource, fetcher: Fetcher, store: PublicationStore)
         if published_at is None or not looks_like_article(url):
             continue
         written += store.set_publication_date(publication_id(source.source_id, url), published_at)
+    return written
+
+
+def redate_undated(source: WebSource, fetcher: Fetcher, store: PublicationStore) -> int:
+    """Fill missing publication dates by re-fetching each undated article page (SPEC-020 FR-9 repair).
+
+    Args:
+        source: Configured source.
+        fetcher: Page fetcher, honouring robots and the caller's rate limit.
+        store: Publication persistence.
+
+    Returns:
+        Number of dates written.
+
+    Notes:
+        The article date lives in the page's metadata or visible byline, not in the stored excerpt, so a row
+        ingested before the date parsers existed must be re-fetched once. Only rows whose ``published_at`` is
+        still NULL are touched, and a disallowed URL is never requested.
+    """
+    undated = store.undated_publication_urls(source_id=source.source_id)
+    written = 0
+    for pub_id, url in undated:
+        if not fetcher.allowed(url):
+            continue
+        try:
+            page = fetcher.get(url)
+        except WebFetchError:
+            continue
+        published_at = parse_article_date(page)
+        if published_at is not None:
+            written += store.set_publication_date(pub_id, published_at)
     return written
 
 
@@ -447,7 +482,7 @@ def ingest_source(
             if not title:
                 title = _title_from_page(page, fallback=canonical)
             if published_at is None:
-                published_at = parse_article_meta_date(page)
+                published_at = parse_article_date(page)
 
         if published_at is None:
             undated += 1
