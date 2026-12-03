@@ -1,7 +1,7 @@
 # STATUS — GTAF
 
 Last updated: **2026-12-03** (SPEC-020 implemented: POSTV, GPB and Formula added as full-text sources, schema v16).
-Branch: **`decisions-048-leanings`** (from `main`), not yet merged to `main`. Tracking `origin`
+Branch: **`spec-020-new-outlets`** (from `decisions-048-leanings`), not yet merged to `main`. Tracking `origin`
 (`github.com/ggotua/Propaganda-Monitoring-Dashboard`).
 
 ## Where the project stands
