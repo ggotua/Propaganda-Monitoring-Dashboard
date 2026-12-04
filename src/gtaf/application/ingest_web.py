@@ -148,7 +148,6 @@ def _cache_body(body_cache: BodyCache | None, publication_id_value: str, page: s
     return 1 if body_cache.write_once(publication_id_value, body) else 0
 
 
-
 def compute_yield(discovered: int, with_text: int) -> float | None:
     """Return the per-run yield as a percentage, or None when nothing was discovered (SPEC-020 FR-6).
 
