@@ -210,7 +210,7 @@ date from the page (meta `article:published_time` for POSTV, JSON-LD `datePublis
 | Outlet | Publications | Yield (`sources.yield_pct`) | Earliest `published_at` reached | Backfill to 2026-10-01 |
 |---|---|---|---|---|
 | POSTV | 16 | 100 % (smoke run) | 2026-12-03 08:42 UTC | **reachable** — ID range `?p=<id>` |
-| GPB | 25 | 100 % (smoke run) | 2026-12-02 07:50 UTC | **not reachable** — see evidence below |
+| GPB | 25 | 100 % (smoke run) | 2026-12-02 07:50 UTC | **reachable** — `witv/posts` feed (offset walk) |
 | Formula | 18 | 100 % (smoke run) | 2026-12-02 16:00 UTC | **reachable** — `/Category/All` load-more |
 
 Yield is the recorded smoke-run value (`limit=20`, every discovered listing item stored full text). The earliest
@@ -225,19 +225,31 @@ get there, with the evidence below.
   `p=24000 → 2026-11-10`, `p=23500 → 2026-11-04`, `p=23000 → 2026-10-29`, `p=21500 → 2026-10-09`,
   `p=21000 → 2026-10-05`, `p=20000 → 2026-09-24`. The sequence has 404 gaps (deleted/non-post IDs), but
   2026-10-01 falls around `?p≈20500`, well within a bounded walk.
-- **GPB — not reachable via any measured mechanism.** The Yoast sitemap (`sitemap_index.xml`, `sitemap.xml`,
-  `wp-sitemap.xml`) returns HTTP 500; WordPress date archives (`/2026/12/03/`, `/2026/10/01/`) return 404; the
-  `/akhali-ambebi/` listing shows ~147 `/news/` links but `/akhali-ambebi/page/2/` and `/page/100/` return the
-  *same* 147 links (server-side pagination is inert); and the WP REST API exposes only 59 `posts`
-  (`/wp-json/wp/v2/posts`) — the `news` custom post type is not in the REST index (`/wp/v2/news`, `/wp/v2/post`,
-  `/wp/v2/article`, `/wp/v2/types` all 404). `/arqivi/` is a category index (`/akhali-ambebi/<category>/`) with no
-  direct article links. A backfill path for GPB needs a new mechanism (e.g. the news post type's archive/API) and
-  is left to a follow-up.
+- **GPB — reachable through the outlet's own `witv/posts` feed (measured 2026-12-04).** The earlier probes stand:
+  every Yoast/WP sitemap variant returns HTTP 500, WordPress date archives (`/2026/12/03/`, `/2026/10/01/`) return
+  404, `/akhali-ambebi/page/2/` re-serves the same ~147 links, `wp/v2/news` and `wp/v2/types` return 404, `/arqivi/`
+  is a category index, and `admin-ajax.php` answers *every* action with the 386 kB listing (so it is not a load-more
+  endpoint). What the listing markup itself declares is a feed:
+  `<div data-latest-news-feed data-endpoint="https://1tv.ge/wp-json/witv/posts"
+  data-query='{"offset":0,"page_id":1426,"lang":"ge","per_page":12}'>`. That endpoint returns **twelve items per
+  call** (a larger `per_page` is ignored), newest first, each carrying `post_permalink` and `post_date_gmt`:
+  `offset=0 → 2026-12-04`, `500 → 2026-11-28`, `2000 → 2026-11-12`, `6000 → 2026-09-29`, i.e. roughly ninety
+  articles a day and 2026-10-01 near `offset ≈ 5300`.
+
+  **This substitutes a mechanism for FR-8's GPB row.** The row names "archive pages (`/arqivi/`) and category
+  sections (`/akhali-ambebi/<category>/`)", and neither paginates — the archive is a category index and the category
+  sections re-serve the same first page. The feed is the outlet's own published interface (declared in its own
+  markup), which is why the backfill walk uses it; George may veto the substitution.
 - **Formula — reachable via `/Category/All` "load more".** The listing carries
   `<button class="news-load-more" data-row="16" data-all="121001">`; its AJAX endpoint is
   `index.php?module=news_category&category=all&row=<N>`. Probe: `row=16 → 2026-12-03`, `row=1500 → 2026-08-28`
   (articles `News/134087`…). With 121,001 articles total, 2026-10-01 falls around `row≈900`.
 
-**Backfill not yet run.** POSTV and Formula expose working backfill mechanisms; GPB does not. Executing the
-actual walk to 2026-10-01 for POSTV and Formula, and deciding GPB's path, are the next steps (see
-`docs/STATUS.md`).
+**Backfill implemented, walks running.** All three outlets now have a resumable walk in
+`src/gtaf/application/backfill.py` (`postv-id`, `formula-load-more`, `gpb-feed`), driven by
+`gtaf ingest-web --backfill --source <id> --max-requests <n>` with a cursor in `data/backfill/<id>.json`. At the
+politeness floor of one request per two seconds the walks are hours long — POSTV alone is one request per post id
+across ~5,600 ids, and the 2 s floor cannot be traded for speed — so they run in `--max-requests`-bounded chunks
+and resume from the cursor. `docs/COVERAGE-REPORT1.md` (the 2026-10-01 … 2026-11-30 six-outlet table) is written
+from the completed walks; until a cursor says `complete`, a table drawn from the database would describe the
+backfill's progress rather than the outlets' coverage.

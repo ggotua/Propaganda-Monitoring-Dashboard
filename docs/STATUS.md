@@ -1,9 +1,9 @@
 # STATUS — GTAF
 
-Last updated: **2026-12-04** (SPEC-020 FR-9 redate pass run; FR-8 backfill reachability measured; branch pushed,
-not merged).
-Branch: **`spec-020-new-outlets`** (from `decisions-048-leanings`), not yet merged to `main`. Tracking `origin`
-(`github.com/ggotua/Propaganda-Monitoring-Dashboard`).
+Last updated: **2026-12-04** (SPEC-020 FR-8 backfill implemented as three resumable walks and running; coverage
+report pending the walks; branch pushed, not merged).
+Branch: **`backfill-report1`** (cut from `main`, which already carries the SPEC-020 merge), not yet merged.
+Tracking `origin` (`github.com/ggotua/Propaganda-Monitoring-Dashboard`).
 
 ## Where the project stands
 
@@ -30,7 +30,7 @@ Formula. Framing (M5) and narratives return to the plan; stance is one supportin
 | D-048 (leanings + Formula robots + brief approval) | **Recorded** (2026-12-03) |
 | Analysis Brief v2.0 | **`approved`** by George (2026-12-03) |
 | SPEC-014 (framing) · SPEC-019 (narrative cards) | **`planning`** — drafts, awaiting George |
-| SPEC-020 (new-outlet ingest) | **`approved`** by George; **implemented** 2026-12-03 (schema v16, POSTV/GPB/Formula full text, D-048 leanings, Formula robots conditions); FR-9 redate run 2026-12-04 (all undated rows now dated) |
+| SPEC-020 (new-outlet ingest) | **`approved`** by George; **implemented** 2026-12-03 (schema v16, POSTV/GPB/Formula full text, D-048 leanings, Formula robots conditions); FR-9 redate run 2026-12-04 (all undated rows now dated); FR-8 backfill implemented 2026-12-04 (`postv-id`, `formula-load-more`, `gpb-feed`), walks running — coverage report waits on them |
 | SPEC-021 (this replan) | **`approved`** by George; executed |
 | Analytical policy | In force (D-023); gates G-1…G-8 |
 
@@ -49,12 +49,23 @@ into `.env.example`; it never entered a commit, but it appeared in a session tra
 ## Next
 
 1. **FR-9 redate is done** (2026-12-04): `gtaf ingest-web --redate` filled every undated row — GPB 7, Formula 18
-   (POSTV already 0) — so all three outlets now carry `published_at`. See the Implementation Status in
-   `docs/specs/SPEC-020-new-outlets.md` for the numbers.
-2. **FR-8 backfill to 2026-10-01** is the remaining SPEC-020 work. Reachability measured 2026-12-04:
-   - POSTV — reachable via `?p=<id>` range (2026-10-01 ≈ `?p≈20500`).
-   - Formula — reachable via `/Category/All` load-more (`index.php?module=news_category&category=all&row=<N>`).
-   - GPB — **not reachable** via any measured mechanism (sitemap 500, date archives 404, `/page/N/` inert, REST
-     API excludes the `news` post type); needs a new path before its backfill can run.
-   The walk itself has not been executed yet.
-3. Then SPEC-014 (framing) and SPEC-019 (narrative cards) on the approved brief (v2.0).
+   (POSTV already 0) — so all three outlets now carry `published_at`.
+2. **FR-8 backfill is implemented and running.** Each outlet walks its own mechanism, resumably:
+   `gtaf ingest-web --backfill --source <id> --start 2026-10-01 --max-requests <n>` with the cursor in
+   `data/backfill/<id>.json` (delete the file to start that outlet over).
+
+   | Outlet | Mechanism | Where 2026-10-01 sits | Walk length |
+   |---|---|---|---|
+   | POSTV | `?p=<id>`, id by id (`postv-id`) | `?p≈20500`, measured `p=21000 → 2026-10-05`, `p=20000 → 2026-09-24` | ~5,600 requests ≈ 3 h |
+   | Formula | `index.php?module=news_category&category=all&row=<N>` (`formula-load-more`) | `row≈900`, measured `row=1500 → 2026-08-28` | ~500 requests ≈ 20 min |
+   | GPB | `https://1tv.ge/wp-json/witv/posts` (`gpb-feed`) | `offset≈5300`, measured `offset=6000 → 2026-09-29` | ~450 requests ≈ 15 min |
+
+   The 2 s politeness floor ([FR-5](specs/SPEC-020-new-outlets.md)) makes this a multi-hour job, so it runs in
+   `--max-requests`-bounded chunks rather than one pass; a walk is finished when its cursor says `complete`.
+   **The six-outlet coverage report waits on the walks**: the reportable window is 2026-10-01 … 2026-11-30 and no
+   outlet is back that far yet, so a table drawn today would report the backfill, not the outlets.
+3. **GPB's FR-8 row has a substitute mechanism to confirm.** The spec named "archive pages (`/arqivi/`) and
+   category sections", and neither paginates (measured 2026-12-04); the outlet's own `witv/posts` feed — declared
+   in its `/akhali-ambebi/` markup — does. The walk uses the feed and the deviation is recorded in the spec's
+   Implementation Status. **George may veto it.**
+4. Then SPEC-014 (framing) and SPEC-019 (narrative cards) on the approved brief (v2.0).
