@@ -297,6 +297,99 @@ def discover(
     return dedupe_by_title(items)[:limit]
 
 
+@dataclass(frozen=True, slots=True)
+class StoredArticle:
+    """What storing one fetched article produced.
+
+    Attributes:
+        stored: Rows inserted or updated.
+        with_text: True when body text was extracted.
+        duplicate: True when the article's body already exists under another URL.
+        published_at: The article date — from the listing, else from the page — or None when neither gave one.
+    """
+
+    stored: int
+    with_text: bool
+    duplicate: bool
+    published_at: datetime | None
+
+
+def store_article(
+    source: WebSource,
+    *,
+    url: str,
+    title: str,
+    page: str,
+    published_at: datetime | None,
+    moment: datetime,
+    store: PublicationStore,
+    programme: str | None = None,
+) -> StoredArticle:
+    """Extract and persist one fetched article page.
+
+    Args:
+        source: Configured source (the leaning is stored with the row by the repository).
+        url: Article URL as discovered; it is canonicalised before it becomes an identity.
+        title: Headline from the listing, or an empty string.
+        page: Article HTML.
+        published_at: Date the listing supplied, if any.
+        moment: Fetch timestamp written on the row.
+        store: Publication persistence.
+        programme: Programme label when the site exposes one.
+
+    Returns:
+        The outcome, including the date the page supplied when the listing had none.
+
+    Notes:
+        One function because three callers now fetch an article — the nightly listing ingest, the redate repair
+        and the FR-8 backfill walks — and three copies of the extract/dedupe/upsert sequence is how the excerpt
+        rules end up drifting between them.
+    """
+    canonical = canonical_url(url)
+    excerpt = extract_excerpt(page)
+    digest: str | None = None
+    chars = 0
+    with_text = False
+
+    # Resolved before the duplicate check: a duplicate article still carries a date, and the backfill walks use
+    # that date to decide where in the id space they have arrived.
+    if published_at is None:
+        published_at = parse_article_date(page)
+
+    if excerpt:
+        # Title plus the opening 200 characters: Imedi republishes the same article under a new id, and a
+        # full-body hash did not catch it when the tail differed (measured 2026-11-28).
+        digest = body_fingerprint(dedupe_key(title, excerpt))
+        chars = len(excerpt)
+        with_text = True
+        duplicate = store.duplicate_by_body(
+            source_id=source.source_id, body_hash=digest, url=canonical
+        )
+        if duplicate:
+            # Republished under a second URL: storing it twice would double one opinion's weight
+            # (measured 2026-11-28 on an Imedi article that appeared as two publications).
+            return StoredArticle(0, True, True, published_at)
+
+    if not title:
+        title = _title_from_page(page, fallback=canonical)
+
+    created = store.upsert_publication(
+        (
+            publication_id(source.source_id, canonical),
+            source.source_id,
+            canonical,
+            title,
+            published_at,
+            programme,
+            excerpt,
+            digest,
+            chars,
+            moment,
+        )
+    )
+    return StoredArticle(created, with_text, False, published_at)
+
+
 def ingest_source(
     source: WebSource,
     fetcher: Fetcher,
@@ -440,70 +533,71 @@ def ingest_source(
             break
         canonical = canonical_url(item.url)
         title = item.title
-        excerpt = ""
-        digest: str | None = None
-        chars = 0
         published_at = item.published_at
 
-        if source.access_mode != "headline":
-            if not fetcher.allowed(item.url):
-                blocked += 1
-                continue
-            try:
-                page = fetcher.get(item.url)
-                pages += 1
-            except HttpBlockedError as exc:
-                stopped, stopped_reason = True, str(exc)
-                break
-            except RequestTimeoutError as exc:
-                stopped, stopped_reason = True, str(exc)
-                break
-            except SiteDownError as exc:
-                skipped, skipped_reason = True, str(exc)
-                break
-            except WebFetchError:
-                failed += 1
-                continue
-            excerpt = extract_excerpt(page)
-            if excerpt:
-                # Title plus the opening 200 characters: Imedi republishes the same article under a new id, and a
-                # full-body hash did not catch it when the tail differed (measured 2026-11-28).
-                digest = body_fingerprint(dedupe_key(title, excerpt))
-                chars = len(excerpt)
-                with_text += 1
-                duplicate = store.duplicate_by_body(
-                    source_id=source.source_id, body_hash=digest, url=canonical
-                )
-                if duplicate:
-                    # Republished under a second URL: storing it twice would double one opinion's weight
-                    # (measured 2026-11-28 on an Imedi article that appeared as two publications).
-                    duplicates += 1
-                    continue
-            if not title:
-                title = _title_from_page(page, fallback=canonical)
+        if source.access_mode == "headline":
+            # D-034 §6: a headline source never has its article page requested, so there is no excerpt and no
+            # page-supplied date.
             if published_at is None:
-                published_at = parse_article_date(page)
-
-        if published_at is None:
-            undated += 1
-        elif earliest is None or published_at.date() < earliest:
-            earliest = published_at.date()
-
-        created = store.upsert_publication(
-            (
-                publication_id(source.source_id, canonical),
-                source.source_id,
-                canonical,
-                title,
-                published_at,
-                item.programme,
-                excerpt,
-                digest,
-                chars,
-                moment,
+                undated += 1
+            elif earliest is None or published_at.date() < earliest:
+                earliest = published_at.date()
+            stored += store.upsert_publication(
+                (
+                    publication_id(source.source_id, canonical),
+                    source.source_id,
+                    canonical,
+                    title,
+                    published_at,
+                    item.programme,
+                    "",
+                    None,
+                    0,
+                    moment,
+                )
             )
+            continue
+
+        if not fetcher.allowed(item.url):
+            blocked += 1
+            continue
+        try:
+            page = fetcher.get(item.url)
+            pages += 1
+        except HttpBlockedError as exc:
+            stopped, stopped_reason = True, str(exc)
+            break
+        except RequestTimeoutError as exc:
+            stopped, stopped_reason = True, str(exc)
+            break
+        except SiteDownError as exc:
+            skipped, skipped_reason = True, str(exc)
+            break
+        except WebFetchError:
+            failed += 1
+            continue
+
+        outcome = store_article(
+            source,
+            url=item.url,
+            title=title,
+            page=page,
+            published_at=published_at,
+            programme=item.programme,
+            moment=moment,
+            store=store,
         )
-        stored += created
+        if outcome.duplicate:
+            duplicates += 1
+            continue
+        if outcome.with_text:
+            with_text += 1
+        stored += outcome.stored
+
+        if outcome.published_at is None:
+            undated += 1
+        elif earliest is None or outcome.published_at.date() < earliest:
+            earliest = outcome.published_at.date()
 
     yield_pct = compute_yield(len(items), with_text)
     store.record_source_run(source_id=source.source_id, coverage_from=earliest, yield_pct=yield_pct)

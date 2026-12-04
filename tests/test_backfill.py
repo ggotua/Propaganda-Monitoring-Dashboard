@@ -1,0 +1,476 @@
+"""SPEC-020 FR-8 backfill tests.
+
+Every test is named from the requirement it covers (`test_fr8_<case>`), and none touches the network: the
+fetcher and store are fakes, and the walk's dates come from inline article pages. The point of these tests is
+that a walk is *resumable* and *bounded* — a run that quietly restarts from the top, or one that treats a hole
+in an id space as the end of the archive, silently under-collects while reporting success.
+"""
+
+from __future__ import annotations
+
+from datetime import date
+from pathlib import Path
+
+from gtaf.application.backfill import (
+    BackfillCursor,
+    backfill_source,
+    cursor_file,
+    load_cursor,
+    save_cursor,
+)
+from gtaf.domain.web import (
+    FORMULA_ROW_STEP,
+    POSTV_STOP_GRACE,
+    WebFetchError,
+    WebSource,
+    robots_content_hash,
+)
+
+START = date(2026, 10, 1)
+
+POSTV_ROBOTS = "User-agent: *\nAllow: /\n"
+FORMULA_ROBOTS = (
+    "User-agent: *\n"
+    "Disallow: /?m=46&kw\n"
+    "Disallow: /index.php?m=46&kw\n"
+    "Disallow: /tag\n"
+    "Disallow: /news/%\n"
+)
+
+
+def article_page(day: str, *, headline: str) -> str:
+    """Return an article page carrying a date and enough body text to be stored."""
+    body = (
+        "ეს არის სტატიის ტექსტი, რომელიც შეიცავს მნიშვნელოვან ინფორმაციას დღევანდელი დღისთვის და "
+        "საკმარისად გრძელია იმისთვის, რომ ამონაწერის წესები მას სრულ ტექსტად აღიარებდეს."
+    )
+    return (
+        f"<h1>{headline}</h1>"
+        f'<time datetime="{day}T09:00:00">today</time>'
+        f'<meta property="article:published_time" content="{day}T09:00:00+04:00">'
+        f"<p>{body}</p>"
+    )
+
+
+def postv_url(post_id: int) -> str:
+    """Return the POSTV article URL the walk will request for an id."""
+    return f"https://postvmedia.ge/?p={post_id}"
+
+
+def formula_block_url(row: int) -> str:
+    """Return the Formula load-more URL the walk will request for a row offset."""
+    return f"https://formulanews.ge/index.php?module=news_category&category=all&row={row}"
+
+
+def formula_card(article_id: int, *, headline: str) -> str:
+    """Return one listing card in the shape Formula's AJAX endpoint returns."""
+    return f'<a href="/News/{article_id}"><h3>{headline}</h3></a>'
+
+
+def formula_article_url(article_id: int) -> str:
+    """Return the absolute article URL a Formula card resolves to."""
+    return f"https://formulanews.ge/News/{article_id}"
+
+
+def make_source(**overrides: object) -> WebSource:
+    defaults: dict[str, object] = dict(
+        source_id="postv",
+        name_en="POSTV",
+        leaning="pro-government",
+        base_url="https://postvmedia.ge",
+        access_mode="full",
+        kind="listing",
+        listing_url="https://postvmedia.ge/?cat=18",
+        link_pattern=r"\?p=\d+",
+        feasibility_verdict="feasible",
+    )
+    defaults.update(overrides)
+    return WebSource(**defaults)  # type: ignore[arg-type]
+
+
+class FakeStore:
+    """Records what the walk stored."""
+
+    def __init__(self) -> None:
+        self.rows: list[tuple[object, ...]] = []
+        self.run_calls: list[dict[str, object]] = []
+
+    def upsert_publication(self, row: tuple[object, ...]) -> int:
+        self.rows.append(row)
+        return 1
+
+    def duplicate_by_body(self, *, source_id: str, body_hash: str, url: str) -> str | None:
+        return None
+
+    def record_source_run(self, **kwargs: object) -> None:
+        self.run_calls.append(kwargs)
+
+
+class DedupingStore(FakeStore):
+    """A store that recognises a body hash it has already seen, as the real one does."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: set[str] = set()
+
+    def duplicate_by_body(self, *, source_id: str, body_hash: str, url: str) -> str | None:
+        if body_hash in self.seen:
+            return f"dup-{body_hash[:8]}"
+        self.seen.add(body_hash)
+        return None
+
+
+class FakeFetcher:
+    """Serves canned pages and fails the URLs it was told to fail."""
+
+    def __init__(
+        self,
+        *,
+        robots: str | None = None,
+        pages: dict[str, str] | None = None,
+        errors: dict[str, Exception] | None = None,
+    ) -> None:
+        self.robots = robots
+        self.pages = pages or {}
+        self.errors = errors or {}
+        self.get_calls: list[str] = []
+
+    def get(self, url: str, *, timeout: int = 30) -> str:
+        self.get_calls.append(url)
+        if url in self.errors:
+            raise self.errors[url]
+        return self.pages.get(url, "")
+
+    def allowed(self, url: str) -> bool:
+        return True
+
+    def robots_text(self, url: str) -> str | None:
+        return self.robots
+
+
+def cursor_at(tmp_path: Path, source_id: str, position: int) -> Path:
+    """Create a cursor file so a test can start the walk at a known position."""
+    path = cursor_file(tmp_path, source_id)
+    save_cursor(path, BackfillCursor(source_id=source_id, next_position=position))
+    return path
+
+
+# --- FR-8: the POSTV id walk ---------------------------------------------------
+
+
+def test_fr8_postv_stops_after_grace_of_old_articles(tmp_path: Path) -> None:
+    newer = list(range(100, 95, -1))
+    older = list(range(95, 95 - POSTV_STOP_GRACE, -1))
+    pages = {
+        postv_url(post_id): article_page("2026-10-05", headline=f"ახალი ამბავი ნომერი {post_id}")
+        for post_id in newer
+    }
+    pages.update(
+        {
+            postv_url(post_id): article_page(
+                "2026-09-28", headline=f"ძველი ამბავი ნომერი {post_id}"
+            )
+            for post_id in older
+        }
+    )
+    fetcher = FakeFetcher(robots=POSTV_ROBOTS, pages=pages)
+    store = FakeStore()
+
+    result = backfill_source(
+        make_source(),
+        fetcher,
+        store,
+        start=START,
+        max_requests=200,
+        cursor_path=cursor_at(tmp_path, "postv", 100),
+    )
+
+    assert result.complete is True
+    assert result.stopped is False
+    assert result.requests == len(newer) + len(older)
+    assert result.next_position == older[-1] - 1
+    assert result.stored == len(pages)
+    assert result.earliest == date(2026, 9, 28)
+    assert {"source_id": "postv", "coverage_from": date(2026, 9, 28)} in store.run_calls
+
+
+def test_fr8_postv_gap_does_not_end_walk(tmp_path: Path) -> None:
+    pages = {
+        postv_url(post_id): article_page("2026-10-10", headline=f"სიახლე ნომერი {post_id}")
+        for post_id in (100, 99, 97, 96)
+    }
+    fetcher = FakeFetcher(
+        robots=POSTV_ROBOTS,
+        pages=pages,
+        errors={
+            postv_url(98): WebFetchError("HTTP 404 for https://postvmedia.ge/?p=98", status=404)
+        },
+    )
+
+    result = backfill_source(
+        make_source(),
+        fetcher,
+        FakeStore(),
+        start=START,
+        max_requests=10,
+        cursor_path=cursor_at(tmp_path, "postv", 100),
+    )
+
+    assert result.gaps == 1
+    assert result.stopped is False
+    assert result.complete is False
+    assert postv_url(97) in fetcher.get_calls
+    assert result.next_position == 90
+
+
+def test_fr8_postv_server_error_stops_on_the_id_instead_of_stepping_over_it(
+    tmp_path: Path,
+) -> None:
+    # A 500 says nothing about whether the id holds an article. Treating it as a gap would walk past a
+    # publication and still report a finished backfill.
+    pages = {postv_url(100): article_page("2026-10-10", headline="სიახლე ნომერი 100")}
+    fetcher = FakeFetcher(
+        robots=POSTV_ROBOTS,
+        pages=pages,
+        errors={
+            postv_url(99): WebFetchError("HTTP 500 for https://postvmedia.ge/?p=99", status=500)
+        },
+    )
+    cursor = cursor_at(tmp_path, "postv", 100)
+
+    result = backfill_source(
+        make_source(),
+        fetcher,
+        FakeStore(),
+        start=START,
+        max_requests=10,
+        cursor_path=cursor,
+    )
+
+    assert result.stopped is True
+    assert "HTTP 500" in (result.stopped_reason or "")
+    assert result.gaps == 0
+    assert result.failed == 1
+    assert result.next_position == 99
+    assert load_cursor(cursor, source_id="postv", default_position=0).next_position == 99
+
+
+def test_fr8_postv_resumes_from_cursor(tmp_path: Path) -> None:
+    pages = {
+        postv_url(post_id): article_page("2026-10-12", headline=f"ამბავი ნომერი {post_id}")
+        for post_id in range(100, 90, -1)
+    }
+    cursor = cursor_at(tmp_path, "postv", 100)
+
+    first = backfill_source(
+        make_source(),
+        FakeFetcher(robots=POSTV_ROBOTS, pages=pages),
+        FakeStore(),
+        start=START,
+        max_requests=3,
+        cursor_path=cursor,
+    )
+
+    assert first.requests == 3
+    assert first.complete is False
+    assert first.next_position == 97
+    assert load_cursor(cursor, source_id="postv", default_position=0).next_position == 97
+
+    second_fetcher = FakeFetcher(robots=POSTV_ROBOTS, pages=pages)
+    second = backfill_source(
+        make_source(),
+        second_fetcher,
+        FakeStore(),
+        start=START,
+        max_requests=3,
+        cursor_path=cursor,
+    )
+
+    assert second_fetcher.get_calls[0] == postv_url(97)
+    assert second.next_position == 94
+
+
+def test_fr8_postv_undated_article_is_counted_not_fatal(tmp_path: Path) -> None:
+    fetcher = FakeFetcher(
+        robots=POSTV_ROBOTS, pages={postv_url(100): "<h1>სათაური</h1><p>ტექსტი</p>"}
+    )
+
+    result = backfill_source(
+        make_source(),
+        fetcher,
+        FakeStore(),
+        start=START,
+        max_requests=1,
+        cursor_path=cursor_at(tmp_path, "postv", 100),
+    )
+
+    assert result.undated == 1
+    assert result.stopped is False
+    assert result.next_position == 99
+
+
+def test_fr8_postv_republished_article_counts_as_duplicate_not_undated(tmp_path: Path) -> None:
+    # The same article under two ids is one publication: it is a duplicate, and it is not undated — its date
+    # still tells the walk where in the id space it has arrived.
+    pages = {
+        postv_url(100): article_page("2026-10-09", headline="ერთი და იგივე სტატია"),
+        postv_url(99): article_page("2026-10-05", headline="ერთი და იგივე სტატია"),
+    }
+    store = DedupingStore()
+
+    result = backfill_source(
+        make_source(),
+        FakeFetcher(robots=POSTV_ROBOTS, pages=pages),
+        store,
+        start=START,
+        max_requests=2,
+        cursor_path=cursor_at(tmp_path, "postv", 100),
+    )
+
+    assert result.stored == 1
+    assert result.duplicates == 1
+    assert result.undated == 0
+    assert result.earliest == date(2026, 10, 5)
+    assert len(store.rows) == 1
+
+
+# --- FR-8: the Formula load-more walk ------------------------------------------
+
+
+def formula_source(**overrides: object) -> WebSource:
+    """Return a Formula source; ``make_source`` supplies the rest."""
+    defaults: dict[str, object] = dict(
+        source_id="formula",
+        name_en="Formula",
+        leaning="pro-government",
+        base_url="https://formulanews.ge",
+        access_mode="full",
+        kind="listing",
+        listing_url="https://formulanews.ge/Category/All",
+        link_pattern=r"News/\d+",
+        feasibility_verdict="feasible",
+    )
+    defaults.update(overrides)
+    return make_source(**defaults)
+
+
+def formula_pages(first_day: str, second_day: str) -> dict[str, str]:
+    """Return one block of two Formula cards plus the two article pages they point at."""
+    return {
+        formula_block_url(16): (
+            formula_card(135593, headline="პარლამენტმა მიიღო ახალი კანონი")
+            + formula_card(135592, headline="მთავრობის სხდომა გაიმართა დღეს")
+        ),
+        formula_article_url(135593): article_page(
+            first_day, headline="პარლამენტმა მიიღო ახალი კანონი"
+        ),
+        formula_article_url(135592): article_page(
+            second_day, headline="მთავრობის სხდომა გაიმართა დღეს"
+        ),
+    }
+
+
+def test_fr8_formula_stops_when_block_is_older_than_start(tmp_path: Path) -> None:
+    result = backfill_source(
+        formula_source(),
+        FakeFetcher(robots=FORMULA_ROBOTS, pages=formula_pages("2026-09-29", "2026-09-30")),
+        FakeStore(),
+        start=START,
+        max_requests=10,
+        cursor_path=cursor_at(tmp_path, "formula", 16),
+    )
+
+    assert result.complete is True
+    assert result.requests == 3
+    assert result.stored == 2
+    assert result.earliest == date(2026, 9, 29)
+    assert result.next_position == 16 + FORMULA_ROW_STEP
+
+
+def test_fr8_formula_resumes_on_block_boundary(tmp_path: Path) -> None:
+    cursor = cursor_at(tmp_path, "formula", 16)
+
+    result = backfill_source(
+        formula_source(),
+        FakeFetcher(robots=FORMULA_ROBOTS, pages=formula_pages("2026-10-20", "2026-10-19")),
+        FakeStore(),
+        start=START,
+        max_requests=2,
+        cursor_path=cursor,
+    )
+
+    # The budget ran out inside the block, so the cursor must not advance: the next run re-reads the block
+    # instead of silently skipping the articles this run never fetched.
+    assert result.requests == 2
+    assert result.stored == 1
+    assert result.complete is False
+    assert result.next_position == 16
+    assert load_cursor(cursor, source_id="formula", default_position=0).next_position == 16
+
+
+def test_fr8_formula_robots_change_halts_before_any_request(tmp_path: Path) -> None:
+    store = FakeStore()
+    fetcher = FakeFetcher(robots=FORMULA_ROBOTS)
+
+    result = backfill_source(
+        formula_source(robots_hash="stale"),
+        fetcher,
+        store,
+        start=START,
+        max_requests=10,
+        cursor_path=cursor_at(tmp_path, "formula", 16),
+    )
+
+    assert result.robots_changed is True
+    assert result.robots_action == "halt"
+    assert fetcher.get_calls == []
+    # The new hash is deliberately not written: it is the evidence George has to be asked about (FR-12).
+    assert store.run_calls == []
+
+
+def test_fr8_formula_robots_unchanged_proceeds(tmp_path: Path) -> None:
+    store = FakeStore()
+    current = robots_content_hash(FORMULA_ROBOTS)
+    pages = {formula_block_url(16): formula_card(135593, headline="პარლამენტმა მიიღო ახალი კანონი")}
+    fetcher = FakeFetcher(robots=FORMULA_ROBOTS, pages=pages)
+
+    result = backfill_source(
+        formula_source(robots_hash=current),
+        fetcher,
+        store,
+        start=START,
+        max_requests=10,
+        cursor_path=cursor_at(tmp_path, "formula", 16),
+    )
+
+    assert result.robots_changed is False
+    assert result.stopped is False
+    assert store.run_calls[0] == {"source_id": "formula", "robots_hash": current}
+    assert formula_block_url(16) in fetcher.get_calls
+
+
+# --- FR-8: guards ---------------------------------------------------------------
+
+
+def test_fr8_source_without_mechanism_refused(tmp_path: Path) -> None:
+    fetcher = FakeFetcher(robots="User-agent: *\nAllow: /\n")
+
+    result = backfill_source(
+        make_source(source_id="imedi", name_en="Imedi", base_url="https://imedi.ge"),
+        fetcher,
+        FakeStore(),
+        cursor_path=cursor_file(tmp_path, "imedi"),
+    )
+
+    assert result.refused_reason == "no backfill mechanism"
+    assert fetcher.get_calls == []
+
+
+def test_fr8_cursor_from_another_source_is_ignored(tmp_path: Path) -> None:
+    path = cursor_file(tmp_path, "formula")
+    save_cursor(path, BackfillCursor(source_id="postv", next_position=1234))
+
+    cursor = load_cursor(path, source_id="formula", default_position=16)
+
+    assert cursor.next_position == 16
+    assert cursor.source_id == "formula"

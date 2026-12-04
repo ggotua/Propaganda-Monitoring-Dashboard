@@ -22,7 +22,16 @@ TBILISI = timedelta(hours=4)
 
 
 class WebFetchError(RuntimeError):
-    """Base for web-fetch failures, so the application can distinguish outcomes without importing an adapter."""
+    """Base for web-fetch failures, so the application can distinguish outcomes without importing an adapter.
+
+    Attributes:
+        status: HTTP status code the failure carried, or None when there was no HTTP response at all (a timeout,
+            a transport failure) or the code did not matter to the caller.
+    """
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class HttpBlockedError(WebFetchError):
@@ -826,6 +835,89 @@ def parse_article_date(page: str) -> datetime | None:
             return parsed
 
     return parse_ka_abbrev_date(_visible_article_date(page))
+
+
+# ---------------------------------------------------------------- SPEC-020 FR-8 backfill discovery
+#
+# Two outlets expose no archive listing that reaches 2026-10-01 (measured 2026-12-04), so each needs its own
+# bounded discovery walk. POSTV is WordPress reached by numeric post id (`?p=<id>`); Formula exposes a
+# "load more" AJAX endpoint that returns twelve listing cards per call.
+
+# The newest POSTV post id measured 2026-12-04 was `?p=26108` (an article dated 2026-12-04 10:59), reached from the
+# front page's own `?p=` links. The walk starts slightly above it so a post published between that measurement and the
+# run is not skipped; the first run spends a few requests on empty ids above the head, which the gap rule absorbs.
+POSTV_BACKFILL_START_ID = 26200
+
+# POSTV ids are dense but not contiguous: `?p=25500` and `?p=25900` returned 404 while `?p=25200` did not.
+# A 404 is therefore a gap in the id space, not the end of the archive, and never a reason to stop. Any other
+# status does not mean "absent" — a 500 over an id that may hold an article has to stop the walk, not step over it.
+ABSENT_PAGE_HTTP = (404, 410)
+
+# Heading down a monotonically increasing id space, an article older than the window means every lower id is
+# older too. The walk still tolerates this many consecutive older-than-window articles before it stops, so one
+# back-dated publication cannot end the backfill early.
+POSTV_STOP_GRACE = 30
+
+# Formula's `index.php?module=news_category&category=all&row=<N>` returns twelve cards, and the block at
+# `row=N` is exactly contiguous with the block at `row=N+12` (measured 2026-12-04: row 16 → ids
+# 135593…135582, row 28 → 135581…135570, row 40 → 135569…135558). Stepping by 12 therefore loses nothing;
+# stepping by 16 (the number the page reports as its first block) skipped four articles per block.
+FORMULA_ROW_STEP = 12
+FORMULA_BACKFILL_START_ROW = 16
+
+
+def postv_article_url(base_url: str, post_id: int) -> str:
+    """Return the POSTV article URL for a numeric post id.
+
+    Args:
+        base_url: POSTV origin, e.g. ``https://postvmedia.ge``.
+        post_id: WordPress post id.
+
+    Returns:
+        ``<origin>/?p=<id>``, without a trailing slash before the query.
+
+    Notes:
+        POSTV's categories all render the same ``?p=<id>`` article, and there is no sitemap and no paginated
+        archive (both measured 404 on 2026-12-01), so the id space is the only discovery path SPEC-020 FR-8
+        allows for this outlet.
+    """
+    return f"{base_url.rstrip('/')}/?p={post_id}"
+
+
+def formula_load_more_url(base_url: str, row: int) -> str:
+    """Return the Formula ``load more`` AJAX URL for a row offset.
+
+    Args:
+        base_url: Formula origin, e.g. ``https://formulanews.ge``.
+        row: Row offset into ``/Category/All``.
+
+    Returns:
+        The AJAX URL that serves the listing cards starting at ``row``.
+
+    Notes:
+        Formula's ``robots.txt`` disallows ``/?m=46&kw`` and ``/index.php?m=46&kw`` (literal, no wildcard), so
+        this endpoint — a different query — is not disallowed. The walk still asks the fetcher before every
+        request, so a future robots change stops it.
+    """
+    return f"{base_url.rstrip('/')}/index.php?module=news_category&category=all&row={row}"
+
+
+def parse_formula_cards(fragment: str, *, base_url: str) -> tuple[RawItem, ...]:
+    """Parse one Formula ``load more`` fragment into listing cards.
+
+    Args:
+        fragment: HTML returned by the AJAX endpoint (or the ``/Category/All`` page itself).
+        base_url: Formula origin, used to resolve the relative ``News/<id>`` links.
+
+    Returns:
+        Cards in page order, de-duplicated by URL, with no dates.
+
+    Notes:
+        The cards carry a *relative* time ("1 დღის"), not a date, so ``published_at`` is left None and the
+        article page supplies the date (FR-9: the byline is the per-outlet source). The card headline is
+        parsed by the shared listing parser, whose minimum-length rule already drops image-only anchors.
+    """
+    return parse_listing(fragment, base_url=base_url, link_pattern=r"News/\d+")
 
 
 def is_browser_user_agent(value: str) -> bool:

@@ -227,7 +227,7 @@ class BrowserFetcher:
         except urllib.error.HTTPError as exc:
             if exc.code in (403, 429):
                 raise HttpBlockedError(f"HTTP {exc.code} for {url}") from exc
-            raise FetchError(f"HTTP {exc.code} for {url}") from exc
+            raise FetchError(f"HTTP {exc.code} for {url}", status=exc.code) from exc
         except TimeoutError as exc:
             raise RequestTimeoutError(f"timeout for {url}") from exc
         except urllib.error.URLError as exc:

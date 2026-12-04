@@ -30,6 +30,7 @@ from gtaf.application.actors import (
     scan_actors,
     spot_check_sample,
 )
+from gtaf.application.backfill import DEFAULT_COVERAGE_START, backfill_source, cursor_file
 from gtaf.application.collect import (
     ClientBlockedError,
     CollectPlan,
@@ -38,7 +39,7 @@ from gtaf.application.collect import (
 )
 from gtaf.application.concordance import compare
 from gtaf.application.config import ConfigError
-from gtaf.application.ingest_web import ingest_all, redate_undated
+from gtaf.application.ingest_web import DEFAULT_MAX_PAGES, ingest_all, redate_undated
 from gtaf.application.initialize import (
     SchemaVersionError,
     migrate_database,
@@ -88,6 +89,7 @@ from gtaf.domain.networks import top_by_jaccard
 from gtaf.domain.segment import MAX_S, MIN_S, TARGET_S
 from gtaf.domain.stance import PROMPT_VERSION
 from gtaf.domain.timeline import reportability
+from gtaf.domain.web import WebSource
 from gtaf.infrastructure.config_io import load_configuration
 from gtaf.infrastructure.db import (
     DatabaseLockedError,
@@ -367,6 +369,23 @@ def _build_parser() -> argparse.ArgumentParser:
         "--redate",
         action="store_true",
         help="re-fetch undated articles to fill their publication dates (SPEC-020 FR-9)",
+    )
+    ingest.add_argument(
+        "--backfill",
+        action="store_true",
+        help="walk one outlet's own discovery mechanism back to --start (SPEC-020 FR-8)",
+    )
+    ingest.add_argument(
+        "--max-requests",
+        type=int,
+        default=None,
+        help="hard cap on requests spent by a --backfill run (FR-10); default 200",
+    )
+    ingest.add_argument(
+        "--cursor-dir",
+        type=Path,
+        default=Path("data/backfill"),
+        help="directory holding resumable --backfill cursors",
     )
 
     stance_web = sub.add_parser("stance-web", help="label stance on web publications (SPEC-018)")
@@ -1721,6 +1740,79 @@ def _cmd_probe(
     return EXIT_OK
 
 
+def _run_backfill(
+    *,
+    source: WebSource | None,
+    fetcher_delay: float,
+    start: str | None,
+    max_requests: int | None,
+    cursor_dir: Path,
+    store: DuckDBRepository,
+) -> int:
+    """Walk one outlet's discovery mechanism back to the coverage window (SPEC-020 FR-8).
+
+    Args:
+        source: The single source to walk, or None when ``--source`` was not given.
+        fetcher_delay: Seconds between requests, as passed on the command line.
+        start: First day to reach (ISO date), or None for the FR-8 coverage start.
+        max_requests: Request cap for this run (FR-10), or None for the default.
+        cursor_dir: Directory holding resumable cursors.
+        store: Publication persistence.
+
+    Returns:
+        Process exit code — ``EXIT_CONFIG`` when the request is incoherent, else ``EXIT_OK``.
+
+    Notes:
+        A walk is per outlet: ``--source`` is required because each outlet has its own cursor and its own
+        mechanism, and a bare ``--backfill`` would otherwise crawl nothing while looking successful.
+    """
+    if source is None:
+        print("--backfill needs --source: each outlet has its own walk", file=sys.stderr)
+        return EXIT_CONFIG
+    if max_requests is not None and max_requests <= 0:
+        print("--max-requests must be positive", file=sys.stderr)
+        return EXIT_CONFIG
+
+    result = backfill_source(
+        source,
+        BrowserFetcher(delay_s=fetcher_delay),
+        store,
+        start=date.fromisoformat(start) if start else DEFAULT_COVERAGE_START,
+        max_requests=max_requests if max_requests is not None else DEFAULT_MAX_PAGES,
+        cursor_path=cursor_file(cursor_dir, source.source_id),
+    )
+
+    if result.refused_reason is not None:
+        print(
+            f"{source.source_id}: no backfill mechanism measured ({result.refused_reason})",
+            file=sys.stderr,
+        )
+        return EXIT_CONFIG
+
+    status = "ok"
+    if result.robots_action == "halt":
+        status = "robots changed — ask George (walk not started)"
+    elif result.complete:
+        status = "complete — reached the coverage start"
+    elif result.stopped:
+        status = f"stopped ({result.stopped_reason})"
+    elif result.robots_changed:
+        status = "robots changed (honoured)"
+
+    earliest = result.earliest.isoformat() if result.earliest else "-"
+    print(f"backfill {source.source_id} via {result.mechanism}")
+    print(
+        f"  requests {result.requests} | fetched {result.fetched} | stored {result.stored} | "
+        f"text {result.with_text} | duplicates {result.duplicates} | undated {result.undated} | "
+        f"gaps {result.gaps} | failed {result.failed} | robots-blocked {result.robots_blocked}"
+    )
+    print(f"  earliest {earliest} | next position {result.next_position} | {status}")
+    print(
+        "\nPublications are a separate corpus: counts here are never added to broadcast segments (D-034)."
+    )
+    return EXIT_OK
+
+
 def _cmd_ingest_web(
     *,
     db_path: Path,
@@ -1731,6 +1823,9 @@ def _cmd_ingest_web(
     start: str | None = None,
     end: str | None = None,
     redate: bool = False,
+    backfill: bool = False,
+    max_requests: int | None = None,
+    cursor_dir: Path = Path("data/backfill"),
 ) -> int:
     """Ingest web publications (SPEC-018).
 
@@ -1740,7 +1835,12 @@ def _cmd_ingest_web(
         limit: Maximum publications per source.
         delay: Seconds between requests to the same origin.
         sitemap: Backfill from each source's sitemap instead of its listing page.
+        start: First day to include (ISO date); required by ``backfill``.
+        end: Last day to include (ISO date).
         redate: Re-fetch undated articles to fill their publication dates (SPEC-020 FR-9).
+        backfill: Walk one outlet's own discovery mechanism back to ``start`` (SPEC-020 FR-8).
+        max_requests: Hard cap on requests for a ``backfill`` run (FR-10).
+        cursor_dir: Directory holding resumable backfill cursors.
 
     Returns:
         Process exit code.
@@ -1754,6 +1854,15 @@ def _cmd_ingest_web(
             if not sources:
                 print(f"unknown source {source_id!r}", file=sys.stderr)
                 return EXIT_CONFIG
+        if backfill:
+            return _run_backfill(
+                source=sources[0] if source_id else None,
+                fetcher_delay=delay,
+                start=start,
+                max_requests=max_requests,
+                cursor_dir=cursor_dir,
+                store=repo,
+            )
         if redate:
             fetcher = BrowserFetcher(delay_s=delay)
             print(f"{'source':12} {'redated':>7}")
@@ -2263,6 +2372,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 start=args.start,
                 end=args.end,
                 redate=args.redate,
+                backfill=args.backfill,
+                max_requests=args.max_requests,
+                cursor_dir=args.cursor_dir,
             )
         if args.command == "probe":
             return _cmd_probe(
