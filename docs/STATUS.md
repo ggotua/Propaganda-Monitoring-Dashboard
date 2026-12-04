@@ -36,7 +36,7 @@ Formula. Framing (M5) and narratives return to the plan; stance is one supportin
 
 ## Waiting for George
 
-1. **G1** — approve SPEC-014, SPEC-019 and SPEC-020.
+1. **G1** — approve SPEC-014 and SPEC-019 (SPEC-020 is approved and implemented).
 2. Confirm that the API key once pasted into `.env.example` (2026-11-13) has been **rotated**.
 
 ## API keys — standing reminder
