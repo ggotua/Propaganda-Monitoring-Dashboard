@@ -38,6 +38,16 @@ from gtaf.application.collect import (
 )
 from gtaf.application.concordance import compare
 from gtaf.application.config import ConfigError
+from gtaf.application.framing import (
+    FramingBudgetRefusedError,
+    FramingError,
+    FramingResult,
+    NoPublicationTopicsError,
+    ValidationSampleTooSmallError,
+    build_shares,
+    run_framing,
+    validate_frames,
+)
 from gtaf.application.ingest_web import ingest_all, redate_undated
 from gtaf.application.initialize import (
     SchemaVersionError,
@@ -73,6 +83,7 @@ from gtaf.application.topic_labels import label_topics
 from gtaf.application.topics import InsufficientDataError, run_topics
 from gtaf.application.validation import cumulative_agreement, validate_stance
 from gtaf.domain.actors import MATCHER_VERSION, Actor
+from gtaf.domain.framing import MIN_FRAME_SIZE, MIN_VALIDATION_SAMPLE
 from gtaf.domain.invariants import SUPPORTED_SCHEMA_VERSION
 from gtaf.domain.llm import (
     PRICES_CHECKED_ON,
@@ -320,6 +331,33 @@ def _build_parser() -> argparse.ArgumentParser:
         default=Path("reports/g8-stance-review.md"),
         help="where to write the G-8 review file",
     )
+
+    framing = sub.add_parser("framing", help="extract and cluster Entman frames (SPEC-014)")
+    framing.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
+    framing.add_argument("--env-file", type=Path, default=Path(".env"))
+    framing.add_argument("--provider", default="deepseek")
+    framing.add_argument("--limit", type=int, default=0, help="publications to frame; 0 for all")
+    framing.add_argument("--budget", type=float, default=None, help="monthly cap in USD")
+    framing.add_argument(
+        "--model",
+        default=DEFAULT_TOPIC_MODEL,
+        help="sentence-transformers model id used to cluster the frames",
+    )
+
+    frame_validate = sub.add_parser(
+        "frame-validate", help="check frames with a second vendor (SPEC-014)"
+    )
+    frame_validate.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
+    frame_validate.add_argument("--env-file", type=Path, default=Path(".env"))
+    frame_validate.add_argument(
+        "--run", default="", help="framing run id; empty means the most recent one"
+    )
+    frame_validate.add_argument("--primary", default="deepseek", help="provider that framed")
+    frame_validate.add_argument("--validator", default="gemini", help="provider that checks")
+    frame_validate.add_argument(
+        "--sample", type=int, default=MIN_VALIDATION_SAMPLE, help="publications judged per frame"
+    )
+    frame_validate.add_argument("--budget", type=float, default=None)
 
     timeline = sub.add_parser("timeline", help="daily topic or actor series (SPEC-015)")
     timeline.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
@@ -1657,6 +1695,194 @@ def _cmd_validate(
     return EXIT_OK
 
 
+def _cmd_framing(
+    *,
+    db_path: Path,
+    env_file: Path,
+    provider: str,
+    limit: int,
+    budget: float | None,
+    model: str,
+) -> int:
+    """Extract, cluster and label Entman frames (SPEC-014 FR-1…FR-7).
+
+    Args:
+        db_path: Database file, opened read-write.
+        env_file: Path to `.env`.
+        provider: Provider key used for extraction and labelling.
+        limit: Publications to frame; 0 for all.
+        budget: Monthly cap in USD, or None for the configured default.
+        model: Sentence-transformers model id used to cluster the frames.
+
+    Returns:
+        Process exit code.
+    """
+    resolved = budget if budget is not None else _budget_from_env(env_file)
+    conn = connect(db_path, read_only=False)
+    try:
+        repo = DuckDBRepository(conn)
+        gateway = _gateway(conn, env_file, budget)
+        try:
+            result = run_framing(
+                gateway,
+                repo,
+                BertopicEngine(model),
+                repo,
+                provider=provider,
+                limit=limit,
+                monthly_budget_usd=resolved,
+                spent_usd=repo.spent_between(month_start()),
+            )
+        except NoPublicationTopicsError as exc:
+            print(
+                f"refused: {exc}. Web publications are ingested (SPEC-018) but nothing assigns them "
+                "a topic yet; framing waits for the agenda stage rather than inferring one.",
+                file=sys.stderr,
+            )
+            return EXIT_CONFIG
+        except FramingBudgetRefusedError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return EXIT_CONFIG
+        except (BudgetExceededError, QuotaExceededError) as exc:
+            print(f"blocked: {exc}", file=sys.stderr)
+            return EXIT_BLOCKED
+    finally:
+        conn.close()
+
+    print(
+        f"run {result.run_id}: {result.method_version} | prompt {result.prompt_version} | "
+        f"cost ${result.cost_usd:.6f}"
+    )
+    print(
+        f"publications with a topic {result.publications_available} | framed {result.framed} | "
+        f"unparsable {result.unparsable} | no function {result.empty_frames} | "
+        f"outlets {result.outlet_count}"
+    )
+    if result.skipped:
+        reasons = ", ".join(f"{reason} {count}" for reason, count in result.skipped)
+        print(f"deferred: {reasons}")
+
+    if not result.clusters:
+        print("\nno frame was clustered: nothing to report for this window")
+        return EXIT_OK
+
+    print(f"\n{'frame':>7} {'size':>5}  label")
+    for cluster in result.clusters:
+        marker = f"c{cluster.cluster_id}" if cluster.cluster_id >= 0 else "OUTLIER"
+        caveat = "" if cluster.reportable else f"  (below {MIN_FRAME_SIZE}, not a frame)"
+        print(f"  {marker:>7} {cluster.size:>5}  {cluster.label_en or '(unlabelled)'}{caveat}")
+
+    if result.start is not None and result.end is not None:
+        _print_frame_shares(result)
+    print(
+        "\nNOT PUBLISHABLE until frame-validate reports agreement over a different vendor. A frame "
+        "share describes these publications, not the outlet's output."
+    )
+    return EXIT_OK
+
+
+def _print_frame_shares(result: FramingResult) -> None:
+    """Print the frame shares that cleared validation.
+
+    Args:
+        result: A framing run whose window is known.
+
+    Notes:
+        The window is required: a share without its dates cannot be read, so nothing is printed when
+        the run framed no publication.
+    """
+    start, end = result.start, result.end
+    if start is None or end is None:  # pragma: no cover - guarded by the caller
+        return
+    shares = build_shares(
+        result.clusters,
+        denominator=result.denominator,
+        outlet_count=result.outlet_count,
+        start=start,
+        end=end,
+        method_version=result.method_version,
+        prompt_version=result.prompt_version,
+    )
+    print(
+        f"\nshares over {result.denominator} framed publication(s) from "
+        f"{result.outlet_count} outlet(s), {start}…{end}"
+    )
+    if not shares:
+        print("  none: no frame has cleared validation yet (run frame-validate first)")
+    for share in shares:
+        partial = "  (partial frame: some functions absent)" if share.partial else ""
+        print(
+            f"  {share.label_en}: {share.publications}/{share.denominator} "
+            f"= {share.publications / share.denominator:.1%}{partial}"
+        )
+
+
+def _cmd_frame_validate(
+    *,
+    db_path: Path,
+    env_file: Path,
+    run_id: str,
+    primary: str,
+    validator: str,
+    sample: int,
+    budget: float | None,
+) -> int:
+    """Check stored frames with a different vendor (SPEC-014 FR-4, FR-5).
+
+    Args:
+        db_path: Database file, read-write for the validation rows.
+        env_file: Path to `.env`.
+        run_id: Framing run to validate; empty means the most recent one.
+        primary: Provider that framed.
+        validator: Provider that checks; must be a different vendor.
+        sample: Publications judged per frame.
+        budget: Monthly cap in USD, or None.
+
+    Returns:
+        Process exit code.
+    """
+    conn = connect(db_path, read_only=False)
+    try:
+        repo = DuckDBRepository(conn)
+        target = run_id or repo.latest_framing_run()
+        if not target:
+            print("no framing run to validate: run `gtaf framing` first", file=sys.stderr)
+            return EXIT_CONFIG
+        gateway = _gateway(conn, env_file, budget)
+        try:
+            result = validate_frames(
+                gateway,
+                repo,
+                run_id=target,
+                primary_provider=primary,
+                validator_provider=validator,
+                sample=sample,
+            )
+        except (VendorConflictError, ValidationSampleTooSmallError, FramingError) as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return EXIT_CONFIG
+        except (BudgetExceededError, QuotaExceededError) as exc:
+            print(f"blocked: {exc}", file=sys.stderr)
+            return EXIT_BLOCKED
+    finally:
+        conn.close()
+
+    print(
+        f"run {result.run_id}: validated by {result.validator_model} ({result.validator_provider}) | "
+        f"sample {result.sample_size} | agreement {result.agreement:.1%} | "
+        f"unparsable {result.unparsable} | cost ${result.cost_usd:.6f}"
+    )
+    if result.validated:
+        print(f"\npublished: {', '.join(result.validated)}")
+    if result.not_validated:
+        print(f"withheld: {', '.join(result.not_validated)}")
+    print(
+        "\nAn unvalidated frame stays out of every figure: printing its share with a caveat would "
+        "still be printing an unsupported number."
+    )
+    return EXIT_OK
+
+
 def _cmd_probe(
     *, config_dir: Path, channel: str, proxy: str | None, cookies: Path | None = None
 ) -> int:
@@ -2282,6 +2508,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 limit=args.limit,
                 budget=args.budget,
                 status_only=args.status,
+            )
+        if args.command == "framing":
+            return _cmd_framing(
+                db_path=args.db,
+                env_file=args.env_file,
+                provider=args.provider,
+                limit=args.limit,
+                budget=args.budget,
+                model=args.model,
+            )
+        if args.command == "frame-validate":
+            return _cmd_frame_validate(
+                db_path=args.db,
+                env_file=args.env_file,
+                run_id=args.run,
+                primary=args.primary,
+                validator=args.validator,
+                sample=args.sample,
+                budget=args.budget,
             )
         if args.command == "timeline":
             return _cmd_timeline(

@@ -14,6 +14,7 @@ from datetime import UTC, date, datetime
 import duckdb
 
 from gtaf.domain.collector import CaptionCue
+from gtaf.domain.framing import ClusterRecord, EntmanFunctions, FrameRow, TopicPublication
 from gtaf.domain.models import Channel, Programme, Video
 from gtaf.domain.segment import SegmentDraft
 from gtaf.domain.topics import TopicAssignment, TopicSummary
@@ -1136,6 +1137,18 @@ class DuckDBRepository:
         ).fetchone()
         return str(row[0]) if row else None
 
+    def latest_framing_run(self) -> str | None:
+        """Return the newest run that stored frame clusters (SPEC-014).
+
+        Returns:
+            The run id, or None when no framing run exists.
+        """
+        row = self._conn.execute(
+            "SELECT c.run_id FROM frame_clusters c JOIN runs r ON r.run_id = c.run_id "
+            "ORDER BY r.started_at DESC LIMIT 1"
+        ).fetchone()
+        return str(row[0]) if row else None
+
     def list_topics(self, run_id: str) -> tuple[tuple[int, str | None, tuple[str, ...], int], ...]:
         """Return topics of one run.
 
@@ -1354,3 +1367,326 @@ class DuckDBRepository:
             """,
             [status, _utc_now(), n_items, watermark, error, run_id],
         )
+
+    def list_topic_publications(self) -> tuple[TopicPublication, ...]:
+        """Return every publication that carries a topic, oldest first (SPEC-014 FR-1).
+
+        Returns:
+            One record per publication/topic assignment.
+
+        Notes:
+            An empty result is a real answer: nothing in the pipeline assigns topics to web publications
+            yet, so the framing stage must refuse rather than derive a topic from a headline.
+        """
+        rows = self._conn.execute(
+            """
+            SELECT t.topic_id, t.topic_label, p.publication_id, p.source_id, p.published_at,
+                   p.title, COALESCE(p.excerpt, p.title)
+              FROM publication_topics t
+              JOIN publications p ON p.publication_id = t.publication_id
+             ORDER BY p.published_at, p.publication_id
+            """
+        ).fetchall()
+        return tuple(
+            TopicPublication(
+                topic_id=_as_int(row[0]),
+                topic_label=str(row[1]),
+                publication_id=str(row[2]),
+                source_id=str(row[3]),
+                published_at=row[4],
+                title=str(row[5]),
+                excerpt=str(row[6]),
+            )
+            for row in rows
+        )
+
+    def store_framing(self, rows: Sequence[FrameRow], *, run_id: str) -> int:
+        """Write extracted frames.
+
+        Args:
+            rows: One frame per publication.
+            run_id: Owning run.
+
+        Returns:
+            Number of rows written.
+
+        Notes:
+            Keyed on ``(publication_id, prompt_version)``, so re-extracting a publication replaces its
+            earlier frame instead of leaving two answers for the same text.
+        """
+        if not rows:
+            return 0
+        moment = _utc_now()
+        self._conn.execute("BEGIN TRANSACTION")
+        try:
+            for row in rows:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO res_framing (
+                        run_id, publication_id, topic_id, source_id, published_on, problem, cause,
+                        moral_judgement, remedy, n_functions, partial, model, prompt_version,
+                        created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        run_id,
+                        row.publication_id,
+                        row.topic_id,
+                        row.source_id,
+                        row.published_on,
+                        row.functions.problem,
+                        row.functions.cause,
+                        row.functions.moral_judgement,
+                        row.functions.remedy,
+                        len(row.functions.present()),
+                        row.functions.is_partial(),
+                        row.model,
+                        row.prompt_version,
+                        moment,
+                    ],
+                )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+        return len(rows)
+
+    def store_topic_status(
+        self, rows: Sequence[tuple[int, date, str, int, str]], *, run_id: str
+    ) -> int:
+        """Write the outlet-week status marker for every topic cell (FR-1).
+
+        Args:
+            rows: ``(topic_id, week_start, source_id, n_publications, status)``.
+            run_id: Owning run.
+
+        Returns:
+            Number of cells written.
+        """
+        if not rows:
+            return 0
+        self._conn.executemany(
+            """
+            INSERT INTO framing_topic_status (
+                run_id, topic_id, week_start, source_id, n_publications, status
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [
+                [run_id, topic_id, week, source_id, count, status]
+                for topic_id, week, source_id, count, status in rows
+            ],
+        )
+        return len(rows)
+
+    def store_frame_clusters(self, rows: Sequence[ClusterRecord], *, run_id: str) -> int:
+        """Write the run's inductive frame clusters (FR-3).
+
+        Args:
+            rows: One record per cluster.
+            run_id: Owning run.
+
+        Returns:
+            Number of clusters written.
+        """
+        if not rows:
+            return 0
+        self._conn.executemany(
+            """
+            INSERT OR REPLACE INTO frame_clusters (
+                run_id, cluster_id, size, label_en, label_ka, functions_present, partial,
+                method_version, prompt_version, validation_sample, agreement, validator_model,
+                validated
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                [
+                    run_id,
+                    record.cluster_id,
+                    record.size,
+                    record.label_en,
+                    record.label_ka,
+                    list(record.functions_present),
+                    record.partial,
+                    record.method_version,
+                    record.prompt_version,
+                    record.validation_sample,
+                    record.agreement,
+                    record.validator_model,
+                    record.validated,
+                ]
+                for record in rows
+            ],
+        )
+        return len(rows)
+
+    def assign_frame_clusters(self, rows: Sequence[tuple[str, int]], *, run_id: str) -> int:
+        """Write ``(publication_id, cluster_id)`` for every framed publication.
+
+        Args:
+            rows: Assignments, including the outlier bucket ``-1``.
+            run_id: Owning run.
+
+        Returns:
+            Number of assignments written.
+
+        Notes:
+            Outliers are stored too. A publication nobody could place is still evidence about coverage,
+            and dropping it would make the run look cleaner than it was.
+        """
+        if not rows:
+            return 0
+        self._conn.executemany(
+            """
+            INSERT OR REPLACE INTO frame_cluster_members (run_id, publication_id, cluster_id)
+            VALUES (?, ?, ?)
+            """,
+            [[run_id, publication_id, cluster_id] for publication_id, cluster_id in rows],
+        )
+        return len(rows)
+
+    def frame_clusters(self, run_id: str) -> tuple[ClusterRecord, ...]:
+        """Return the clusters a run stored, in cluster order.
+
+        Args:
+            run_id: Framing run.
+
+        Returns:
+            One record per cluster.
+        """
+        rows = self._conn.execute(
+            """
+            SELECT cluster_id, size, label_en, label_ka, functions_present, partial,
+                   method_version, prompt_version, validation_sample, agreement, validator_model,
+                   validated
+              FROM frame_clusters
+             WHERE run_id = ?
+             ORDER BY cluster_id
+            """,
+            [run_id],
+        ).fetchall()
+        return tuple(
+            ClusterRecord(
+                cluster_id=_as_int(row[0]),
+                size=_as_int(row[1]),
+                label_en=None if row[2] is None else str(row[2]),
+                label_ka=None if row[3] is None else str(row[3]),
+                functions_present=tuple(str(name) for name in (row[4] or ())),
+                partial=bool(row[5]),
+                method_version=str(row[6]),
+                prompt_version=str(row[7]),
+                validation_sample=None if row[8] is None else _as_int(row[8]),
+                agreement=None if row[9] is None else float(row[9]),
+                validator_model=None if row[10] is None else str(row[10]),
+                validated=bool(row[11]),
+            )
+            for row in rows
+        )
+
+    def frame_cluster_members(self, run_id: str) -> tuple[tuple[int, str, str, str], ...]:
+        """Return ``(cluster_id, publication_id, source_id, frame_text)`` for every member.
+
+        Args:
+            run_id: Framing run to validate.
+
+        Returns:
+            The members of every cluster, outliers excluded.
+
+        Notes:
+            The frame text is the extracted functions, rebuilt from the stored columns, not the article
+            body: FR-4 checks whether the validator agrees with the *frame* the primary model read.
+        """
+        rows = self._conn.execute(
+            """
+            SELECT m.cluster_id, m.publication_id, f.source_id, f.problem, f.cause,
+                   f.moral_judgement, f.remedy
+              FROM frame_cluster_members m
+              JOIN res_framing f
+                ON f.publication_id = m.publication_id AND f.run_id = m.run_id
+             WHERE m.run_id = ? AND m.cluster_id >= 0
+             ORDER BY m.cluster_id, m.publication_id
+            """,
+            [run_id],
+        ).fetchall()
+        return tuple(
+            (
+                _as_int(row[0]),
+                str(row[1]),
+                str(row[2]),
+                EntmanFunctions(
+                    problem=None if row[3] is None else str(row[3]),
+                    cause=None if row[4] is None else str(row[4]),
+                    moral_judgement=None if row[5] is None else str(row[5]),
+                    remedy=None if row[6] is None else str(row[6]),
+                ).clustering_text(),
+            )
+            for row in rows
+        )
+
+    def store_frame_validation(
+        self,
+        rows: Sequence[tuple[str, int | None, bool]],
+        *,
+        run_id: str,
+        validator_model: str,
+    ) -> int:
+        """Write the validator's verdict for each sampled publication (FR-4, FR-5).
+
+        Args:
+            rows: ``(publication_id, validator_cluster_id, agreed)``.
+            run_id: Framing run being validated.
+            validator_model: Model that judged.
+
+        Returns:
+            Number of verdicts written.
+
+        Notes:
+            An unreadable reply is stored with a NULL choice and ``agreed = FALSE``: it counts against
+            agreement rather than silently leaving the sample.
+        """
+        if not rows:
+            return 0
+        moment = _utc_now()
+        self._conn.executemany(
+            """
+            INSERT OR REPLACE INTO frame_validation (
+                run_id, publication_id, validator_cluster_id, agreed, validator_model, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [
+                [run_id, publication_id, choice, agreed, validator_model, moment]
+                for publication_id, choice, agreed in rows
+            ],
+        )
+        return len(rows)
+
+    def update_cluster_validation(self, rows: Sequence[ClusterRecord], *, run_id: str) -> int:
+        """Write the validation state back onto the clusters (FR-5).
+
+        Args:
+            rows: Clusters carrying their sample, agreement, validator and verdict.
+            run_id: Owning run.
+
+        Returns:
+            Number of clusters updated.
+        """
+        if not rows:
+            return 0
+        self._conn.executemany(
+            """
+            UPDATE frame_clusters
+               SET validation_sample = ?, agreement = ?, validator_model = ?, validated = ?
+             WHERE run_id = ? AND cluster_id = ?
+            """,
+            [
+                [
+                    record.validation_sample,
+                    record.agreement,
+                    record.validator_model,
+                    record.validated,
+                    run_id,
+                    record.cluster_id,
+                ]
+                for record in rows
+            ],
+        )
+        return len(rows)

@@ -3,7 +3,8 @@
 Last updated: **2026-12-04** (SPEC-020 FR-9 redate pass run; FR-8 backfill reachability measured; branch pushed,
 not merged).
 Branch: **`spec-020-new-outlets`** (from `decisions-048-leanings`), not yet merged to `main`. Tracking `origin`
-(`github.com/ggotua/Propaganda-Monitoring-Dashboard`).
+(`github.com/ggotua/Propaganda-Monitoring-Dashboard`). SPEC-014 framing was built in the parallel worktree on branch
+**`spec-014-framing`** (also unmerged).
 
 ## Where the project stands
 
@@ -29,7 +30,8 @@ Formula. Framing (M5) and narratives return to the plan; stance is one supportin
 | D-047 (pivot + approval delegation ended) | **Recorded** (2026-12-01) |
 | D-048 (leanings + Formula robots + brief approval) | **Recorded** (2026-12-03) |
 | Analysis Brief v2.0 | **`approved`** by George (2026-12-03) |
-| SPEC-014 (framing) · SPEC-019 (narrative cards) | **`planning`** — drafts, awaiting George |
+| SPEC-014 (framing) | **`approved`** by George; **implemented** 2026-04-12 on branch `spec-014-framing` (schema v17, `gtaf framing` / `gtaf frame-validate`, 49 framing tests) — blocked on `publication_topics`, which no stage writes yet |
+| SPEC-019 (narrative cards) | **`planning`** — draft, awaiting George |
 | SPEC-020 (new-outlet ingest) | **`approved`** by George; **implemented** 2026-12-03 (schema v16, POSTV/GPB/Formula full text, D-048 leanings, Formula robots conditions); FR-9 redate run 2026-12-04 (all undated rows now dated) |
 | SPEC-021 (this replan) | **`approved`** by George; executed |
 | Analytical policy | In force (D-023); gates G-1…G-8 |
@@ -37,7 +39,10 @@ Formula. Framing (M5) and narratives return to the plan; stance is one supportin
 ## Waiting for George
 
 1. **G1** — approve SPEC-014, SPEC-019 and SPEC-020.
-2. Confirm that the API key once pasted into `.env.example` (2026-11-13) has been **rotated**.
+2. **Framing's input table is empty.** SPEC-014 is implemented, but `publication_topics` (migration 017) is written
+   by nothing: no stage assigns a topic to a web publication. `gtaf framing` refuses (exit 2) rather than infer a
+   topic from a title. Needs a decision: have the agenda stage write `publication_topics`, or keep framing blocked.
+3. Confirm that the API key once pasted into `.env.example` (2026-11-13) has been **rotated**.
 
 ## API keys — standing reminder
 
