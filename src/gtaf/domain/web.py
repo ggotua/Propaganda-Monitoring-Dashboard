@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import json
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -865,6 +866,16 @@ POSTV_STOP_GRACE = 30
 FORMULA_ROW_STEP = 12
 FORMULA_BACKFILL_START_ROW = 16
 
+# GPB (1tv.ge) declares its own news feed in the `/akhali-ambebi/` markup: `data-endpoint` points at
+# `https://1tv.ge/wp-json/witv/posts` and `data-query` binds it to `{"offset":0,"page_id":1426,"lang":"ge",...}`.
+# The feed ignores a larger `per_page` and always returns twelve items (measured 2026-12-04: `per_page=100` → 12),
+# is ordered newest first, and each item carries `post_permalink` and `post_date_gmt`. Measured depth: offset 0 →
+# 2026-12-04, 500 → 2026-11-28, 2000 → 2026-11-12, 6000 → 2026-09-29, i.e. roughly ninety articles a day.
+GPB_FEED_PATH = "/wp-json/witv/posts"
+GPB_FEED_PAGE_ID = 1426
+GPB_FEED_LANG = "ge"
+GPB_FEED_PAGE_SIZE = 12
+
 
 def postv_article_url(base_url: str, post_id: int) -> str:
     """Return the POSTV article URL for a numeric post id.
@@ -918,6 +929,109 @@ def parse_formula_cards(fragment: str, *, base_url: str) -> tuple[RawItem, ...]:
         parsed by the shared listing parser, whose minimum-length rule already drops image-only anchors.
     """
     return parse_listing(fragment, base_url=base_url, link_pattern=r"News/\d+")
+
+
+def parse_gpb_listing_date(value: str) -> datetime | None:
+    """Parse GPB's feed date ``11:18, 04.12.2026`` into a naive UTC datetime.
+
+    Args:
+        value: The feed item's ``post_date`` (Georgian local time).
+
+    Returns:
+        Naive UTC datetime, or None when unparseable.
+
+    Notes:
+        The feed also carries ``post_date_gmt``, which is preferred; this parse is the fallback so that a feed that
+        stops sending the GMT field does not silently lose every date.
+    """
+    match = re.search(r"(\d{1,2}):(\d{2}),\s*(\d{1,2})\.(\d{1,2})\.(\d{4})", value)
+    if not match:
+        return None
+    hour, minute, day, month, year = (int(part) for part in match.groups())
+    try:
+        local = datetime(year, month, day, hour, minute)
+    except ValueError:
+        return None
+    return local - TBILISI
+
+
+def gpb_feed_url(base_url: str, offset: int) -> str:
+    """Return the GPB news feed URL for an offset.
+
+    Args:
+        base_url: GPB origin, e.g. ``https://1tv.ge``.
+        offset: Number of items to skip, counted from the newest.
+
+    Returns:
+        The ``witv/posts`` URL that serves the twelve items starting at ``offset``.
+
+    Notes:
+        The endpoint and its parameters are the ones the outlet's own ``/akhali-ambebi/`` markup declares
+        (``data-endpoint`` plus ``data-query``), so this is the site's documented public interface rather than a
+        guessed URL. It ignores a larger ``per_page`` (measured 2026-12-04: 100 returned twelve), which is why the
+        walk steps by twelve.
+    """
+    return (
+        f"{base_url.rstrip('/')}{GPB_FEED_PATH}?offset={offset}"
+        f"&page_id={GPB_FEED_PAGE_ID}&lang={GPB_FEED_LANG}&per_page={GPB_FEED_PAGE_SIZE}"
+    )
+
+
+def parse_gpb_feed(body: str) -> tuple[RawItem, ...]:
+    """Parse one GPB ``witv/posts`` page into listing cards.
+
+    Args:
+        body: JSON body of the feed response.
+
+    Returns:
+        Cards in feed order, de-duplicated by URL; empty when the body is not the expected JSON.
+
+    Notes:
+        Items are ``post_type = news`` and carry ``post_permalink`` (the canonical ``/news/<slug>/`` URL) and
+        ``post_date_gmt``, so a card's date is the feed's own UTC timestamp — minute precision, which is what FR-9
+        records for GPB when the article page has no meta tag. Anything unparseable stays None rather than guessed.
+    """
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError:
+        return ()
+    if not isinstance(payload, dict):
+        return ()
+    items = payload.get("data")
+    if not isinstance(items, list):
+        return ()
+
+    cards: list[RawItem] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("post_permalink")
+        if not isinstance(url, str) or not url:
+            continue
+        if url in seen:
+            continue
+        seen.add(url)
+        title = item.get("post_title")
+        published = None
+        gmt = item.get("post_date_gmt")
+        if isinstance(gmt, str):
+            try:
+                published = datetime.strptime(gmt.strip(), "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                published = None
+        if published is None:
+            local = item.get("post_date")
+            if isinstance(local, str):
+                published = parse_gpb_listing_date(local)
+        cards.append(
+            RawItem(
+                url=url,
+                title=clean_text(title) if isinstance(title, str) else "",
+                published_at=published,
+            )
+        )
+    return tuple(cards)
 
 
 def is_browser_user_agent(value: str) -> bool:

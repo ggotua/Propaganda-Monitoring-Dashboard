@@ -1,14 +1,15 @@
 """SPEC-020 FR-8 backfill — walk an outlet's discovery mechanism back to the coverage window.
 
-Two outlets expose no sitemap and no working page-number listing (measured 2026-12-04), so reaching 2026-10-01
-needs a per-outlet walk:
+No outlet exposes a paginated archive that reaches 2026-10-01 (measured 2026-12-04), so each needs its own walk:
 
 * **POSTV** is WordPress with ``?p=<id>`` article URLs. The id space is walked downwards one id at a time
   because the ids are dense and the only honest way to skip one is to know it holds no article.
 * **Formula** exposes "load more" as ``index.php?module=news_category&category=all&row=<N>``, returning twelve
   listing cards per call; the article pages then supply the dates.
+* **GPB** declares an offset-paginated JSON feed in its own ``/akhali-ambebi/`` markup
+  (``wp-json/witv/posts``); twelve items per call, each carrying its publication timestamp.
 
-Both walks are **resumable** (a cursor file records the next position), **bounded** (a hard cap on requests per
+Every walk is **resumable** (a cursor file records the next position), **bounded** (a hard cap on requests per
 run, FR-10) and **polite** (the fetcher enforces a delay of at least two seconds and answers robots.txt before
 every request, FR-5). An HTTP 403/429 ends the run for that outlet and is reported, never retried by another
 route.
@@ -31,6 +32,7 @@ from gtaf.domain.web import (
     ABSENT_PAGE_HTTP,
     FORMULA_BACKFILL_START_ROW,
     FORMULA_ROW_STEP,
+    GPB_FEED_PAGE_SIZE,
     POSTV_BACKFILL_START_ID,
     POSTV_STOP_GRACE,
     ROBOTS_ABSENT_HASH,
@@ -40,7 +42,10 @@ from gtaf.domain.web import (
     WebFetchError,
     WebSource,
     formula_load_more_url,
+    gpb_feed_url,
+    parse_article_date,
     parse_formula_cards,
+    parse_gpb_feed,
     postv_article_url,
     robots_content_hash,
 )
@@ -48,8 +53,21 @@ from gtaf.domain.web import (
 # FR-8 names 2026-10-01 as the coverage window start; it is a constant rather than a magic number in the walk.
 DEFAULT_COVERAGE_START = date(2026, 10, 1)
 
-# Which walk serves which outlet (FR-8's table).
-MECHANISMS = {"postv": "postv-id", "formula": "formula-load-more"}
+# Which walk serves which outlet (FR-8's table). GPB's row said "archive pages and category sections", which do
+# not paginate; the outlet's own `/akhali-ambebi/` markup declares the `witv/posts` feed instead (see
+# ``domain.web.GPB_FEED_PATH``), and that feed is the only mechanism measured to reach 2026-10-01.
+MECHANISMS = {
+    "postv": "postv-id",
+    "formula": "formula-load-more",
+    "gpb": "gpb-feed",
+}
+
+# First position of each walk when no cursor exists yet.
+START_POSITIONS = {
+    "postv-id": POSTV_BACKFILL_START_ID,
+    "formula-load-more": FORMULA_BACKFILL_START_ROW,
+    "gpb-feed": 0,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +76,7 @@ class BackfillCursor:
 
     Attributes:
         source_id: Source the cursor belongs to.
-        next_position: Next POSTV post id, or next Formula row offset.
+        next_position: Next POSTV post id, next Formula row offset, or next GPB feed offset.
         requests_total: Requests this source has spent across every run of the walk.
         oldest_date: Earliest article date the walk has reached, or None.
         complete: True once the walk reached the window start (or the end of the archive).
@@ -173,7 +191,7 @@ class BackfillResult:
 
     Attributes:
         source_id: Source walked.
-        mechanism: ``postv-id`` or ``formula-load-more``.
+        mechanism: ``postv-id``, ``formula-load-more`` or ``gpb-feed``.
         requests: Requests spent this run (every GET counts, including a 404).
         fetched: Article pages that answered with content.
         stored: Publications written (new or updated).
@@ -256,9 +274,7 @@ def backfill_source(
             robots_action="halt",
         )
 
-    default_position = (
-        POSTV_BACKFILL_START_ID if mechanism == "postv-id" else FORMULA_BACKFILL_START_ROW
-    )
+    default_position = START_POSITIONS[mechanism]
     cursor = load_cursor(cursor_path, source_id=source.source_id, default_position=default_position)
     if cursor.complete:
         return BackfillResult(
@@ -272,7 +288,11 @@ def backfill_source(
 
     moment = now or datetime.now(UTC).replace(tzinfo=None)
     counters = _Counters()
-    walk = _walk_postv if mechanism == "postv-id" else _walk_formula
+    walk = {
+        "postv-id": _walk_postv,
+        "formula-load-more": _walk_formula,
+        "gpb-feed": _walk_gpb,
+    }[mechanism]
     next_position, complete = walk(
         source,
         fetcher,
@@ -574,3 +594,130 @@ def _walk_formula(
             break
 
     return row, complete
+
+
+def _walk_gpb(
+    source: WebSource,
+    fetcher: Fetcher,
+    store: PublicationStore,
+    *,
+    start: date,
+    max_requests: int,
+    position: int,
+    moment: datetime,
+    counters: _Counters,
+) -> tuple[int, bool]:
+    """Walk GPB's own news feed by offset.
+
+    Args:
+        source: Configured GPB source.
+        fetcher: Page fetcher.
+        store: Publication persistence.
+        start: Earliest day the walk must reach.
+        max_requests: Requests this run may spend.
+        position: First feed offset to read.
+        moment: Fetch timestamp written on stored rows.
+        counters: Per-run counters, updated in place.
+
+    Returns:
+        ``(next_position, complete)``.
+
+    Notes:
+        The feed pages by offset and ignores a larger ``per_page`` (12 items per call, measured 2026-12-04), so
+        the position is an item offset, not a page number, and a resumed run lands on the same twelve articles.
+
+        Each item already carries the publication timestamp, but FR-9 gives the article page's own meta tag
+        priority; the feed timestamp is the fallback when the page has none, which keeps a page without a date
+        from being counted as undated. The walk ends at a block boundary when the block's *newest* item is older
+        than ``start`` — the feed is newest first, so every later offset is older still.
+    """
+    offset = position
+    complete = False
+
+    while counters.requests < max_requests:
+        feed_url = gpb_feed_url(source.base_url, offset)
+        if not fetcher.allowed(feed_url):
+            counters.robots_blocked += 1
+            counters.stopped, counters.stopped_reason = True, f"robots.txt disallows {feed_url}"
+            return offset, False
+        try:
+            body = fetcher.get(feed_url)
+        except (HttpBlockedError, RequestTimeoutError, SiteDownError) as exc:
+            counters.stopped, counters.stopped_reason = True, str(exc)
+            return offset, False
+        except WebFetchError as exc:
+            counters.requests += 1
+            counters.failed += 1
+            counters.stopped, counters.stopped_reason = True, str(exc)
+            return offset, False
+        counters.requests += 1
+
+        cards = parse_gpb_feed(body)
+        if not cards:
+            # An empty page is the end of the feed: nothing older is published on this route.
+            complete = True
+            break
+
+        newest_in_block: date | None = None
+        budget_exhausted = False
+        for card in cards:
+            if counters.requests >= max_requests:
+                budget_exhausted = True
+                break
+            if not fetcher.allowed(card.url):
+                counters.robots_blocked += 1
+                continue
+            try:
+                page = fetcher.get(card.url)
+            except (HttpBlockedError, RequestTimeoutError, SiteDownError) as exc:
+                counters.stopped, counters.stopped_reason = True, str(exc)
+                return offset, False
+            except WebFetchError as exc:
+                counters.requests += 1
+                if exc.status in ABSENT_PAGE_HTTP:
+                    # An item the feed still lists but the site no longer serves: a deleted article.
+                    counters.gaps += 1
+                    continue
+                counters.failed += 1
+                counters.stopped, counters.stopped_reason = True, str(exc)
+                return offset, False
+            counters.requests += 1
+            counters.fetched += 1
+
+            published = parse_article_date(page) or card.published_at
+            outcome = store_article(
+                source,
+                url=card.url,
+                title=card.title,
+                page=page,
+                published_at=published,
+                moment=moment,
+                store=store,
+            )
+            if outcome.duplicate:
+                counters.duplicates += 1
+            else:
+                counters.stored += outcome.stored
+                if outcome.with_text:
+                    counters.with_text += 1
+
+            if outcome.published_at is None:
+                if not outcome.duplicate:
+                    counters.undated += 1
+                continue
+            day = outcome.published_at.date()
+            if counters.earliest is None or day < counters.earliest:
+                counters.earliest = day
+            if newest_in_block is None or day > newest_in_block:
+                newest_in_block = day
+
+        if budget_exhausted:
+            # Stop on a block boundary: this block is re-read next run rather than half-counted as advanced.
+            break
+
+        offset += GPB_FEED_PAGE_SIZE
+        if newest_in_block is not None and newest_in_block < start:
+            complete = True
+            break
+
+    return offset, complete

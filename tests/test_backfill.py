@@ -8,7 +8,8 @@ in an id space as the end of the archive, silently under-collects while reportin
 
 from __future__ import annotations
 
-from datetime import date
+import json
+from datetime import date, datetime
 from pathlib import Path
 
 from gtaf.application.backfill import (
@@ -23,6 +24,8 @@ from gtaf.domain.web import (
     POSTV_STOP_GRACE,
     WebFetchError,
     WebSource,
+    gpb_feed_url,
+    parse_gpb_feed,
     robots_content_hash,
 )
 
@@ -447,6 +450,186 @@ def test_fr8_formula_robots_unchanged_proceeds(tmp_path: Path) -> None:
     assert result.stopped is False
     assert store.run_calls[0] == {"source_id": "formula", "robots_hash": current}
     assert formula_block_url(16) in fetcher.get_calls
+
+
+# --- FR-8: the GPB feed walk ----------------------------------------------------
+
+
+def gpb_source(**overrides: object) -> WebSource:
+    """Return a GPB source; ``make_source`` supplies the rest."""
+    defaults: dict[str, object] = dict(
+        source_id="gpb",
+        name_en="GPB",
+        leaning="pro-government",
+        base_url="https://1tv.ge",
+        access_mode="full",
+        kind="listing",
+        listing_url="https://1tv.ge/akhali-ambebi/",
+        link_pattern=r"/news/[^/]+/",
+        feasibility_verdict="feasible",
+    )
+    defaults.update(overrides)
+    return make_source(**defaults)
+
+
+def gpb_block_url(offset: int) -> str:
+    """Return the feed URL the walk will request for an item offset."""
+    return gpb_feed_url("https://1tv.ge", offset)
+
+
+def gpb_item(post_id: int, *, published: str, headline: str) -> dict[str, object]:
+    """Return one item in the shape the ``witv/posts`` feed returns."""
+    slug = f"article-{post_id}"
+    day, clock = published[:10], published[11:16]
+    local = f"{clock}, {day[8:10]}.{day[5:7]}.{day[0:4]}"
+    return {
+        "ID": post_id,
+        "post_type": "news",
+        "post_title": headline,
+        "post_slug": slug,
+        "post_permalink": f"https://1tv.ge/news/{slug}",
+        "post_date_gmt": published,
+        "post_date": local,
+    }
+
+
+def gpb_block(*items: dict[str, object]) -> str:
+    """Return one feed page body carrying ``items`` in the order given."""
+    return json.dumps({"success": True, "data": list(items)}, ensure_ascii=False)
+
+
+def test_fr8_gpb_stops_when_block_is_older_than_start(tmp_path: Path) -> None:
+    fresh = [
+        gpb_item(2439751, published="2026-10-02 07:18:56", headline="ახალი ამბავი დღეს"),
+        gpb_item(2439750, published="2026-10-01 06:00:00", headline="სხვა ახალი ამბავი"),
+    ]
+    stale = [gpb_item(2439749, published="2026-09-30 20:00:00", headline="გუშინდელი ამბავი")]
+    pages = {gpb_block_url(0): gpb_block(*fresh), gpb_block_url(12): gpb_block(*stale)}
+    for item in (*fresh, *stale):
+        pages[str(item["post_permalink"])] = article_page(
+            str(item["post_date_gmt"])[:10], headline=str(item["post_title"])
+        )
+
+    result = backfill_source(
+        gpb_source(),
+        FakeFetcher(robots="User-agent: *\nAllow: /\n", pages=pages),
+        FakeStore(),
+        start=START,
+        max_requests=20,
+        cursor_path=cursor_at(tmp_path, "gpb", 0),
+    )
+
+    assert result.mechanism == "gpb-feed"
+    assert result.complete is True
+    assert result.requests == 5
+    assert result.stored == 3
+    assert result.earliest == date(2026, 9, 30)
+    assert result.next_position == 24
+
+
+def test_fr8_gpb_resumes_on_feed_block_boundary(tmp_path: Path) -> None:
+    cursor = cursor_at(tmp_path, "gpb", 0)
+    items = [
+        gpb_item(2439751, published="2026-10-20 07:00:00", headline="პირველი ამბავი"),
+        gpb_item(2439750, published="2026-10-19 07:00:00", headline="მეორე ამბავი"),
+    ]
+    pages = {gpb_block_url(0): gpb_block(*items)}
+    for item in items:
+        pages[str(item["post_permalink"])] = article_page(
+            str(item["post_date_gmt"])[:10], headline=str(item["post_title"])
+        )
+    fetcher = FakeFetcher(robots="User-agent: *\nAllow: /\n", pages=pages)
+
+    result = backfill_source(
+        gpb_source(),
+        fetcher,
+        FakeStore(),
+        start=START,
+        max_requests=2,
+        cursor_path=cursor,
+    )
+
+    # One budget unit went on the feed page itself, so only one article fitted: the cursor must stay on the
+    # block rather than step to offset 12 and drop the article this run never fetched.
+    assert result.requests == 2
+    assert result.stored == 1
+    assert result.complete is False
+    assert result.next_position == 0
+    assert load_cursor(cursor, source_id="gpb", default_position=0).next_position == 0
+
+
+def test_fr8_gpb_feed_date_is_stored_when_page_has_none(tmp_path: Path) -> None:
+    # FR-9 gives the article page's meta tag priority, but a GPB page without one must not become "undated"
+    # while the feed already carries the publication timestamp.
+    item = gpb_item(2439751, published="2026-10-11 05:30:00", headline="ამბავი თარიღის გარეშე")
+    pages = {
+        gpb_block_url(0): gpb_block(item),
+        str(item["post_permalink"]): (
+            "<h1>ამბავი თარიღის გარეშე</h1><p>ტექსტი საკმარისად გრძელია იმისთვის, რომ ამონაწერი შეიქმნას.</p>"
+        ),
+    }
+    store = FakeStore()
+
+    result = backfill_source(
+        gpb_source(),
+        FakeFetcher(robots="User-agent: *\nAllow: /\n", pages=pages),
+        store,
+        start=START,
+        max_requests=5,
+        cursor_path=cursor_at(tmp_path, "gpb", 0),
+    )
+
+    assert result.stored == 1
+    assert result.undated == 0
+    assert result.earliest == date(2026, 10, 11)
+    assert store.rows[0][4] == datetime(2026, 10, 11, 5, 30)
+
+
+def test_fr8_gpb_empty_feed_page_completes(tmp_path: Path) -> None:
+    pages = {gpb_block_url(0): gpb_block()}
+
+    result = backfill_source(
+        gpb_source(),
+        FakeFetcher(robots="User-agent: *\nAllow: /\n", pages=pages),
+        FakeStore(),
+        start=START,
+        max_requests=5,
+        cursor_path=cursor_at(tmp_path, "gpb", 0),
+    )
+
+    assert result.complete is True
+    assert result.requests == 1
+    assert result.stored == 0
+
+
+def test_gpb_feed_item_without_gmt_falls_back_to_local_date() -> None:
+    body = json.dumps(
+        {
+            "success": True,
+            "data": [
+                {
+                    "post_title": "ადგილობრივი დროის ამბავი",
+                    "post_permalink": "https://1tv.ge/news/local-time/",
+                    "post_date_gmt": "0000-00-00 00:00:00",
+                    "post_date": "11:18, 04.12.2026",
+                }
+            ],
+        },
+        ensure_ascii=False,
+    )
+
+    cards = parse_gpb_feed(body)
+
+    assert len(cards) == 1
+    # Tbilisi is a fixed UTC+4, so 11:18 local is 07:18 UTC.
+    assert cards[0].published_at == datetime(2026, 12, 4, 7, 18)
+    assert cards[0].url == "https://1tv.ge/news/local-time/"
+    assert cards[0].title == "ადგილობრივი დროის ამბავი"
+
+
+def test_gpb_feed_garbage_body_yields_no_cards() -> None:
+    assert parse_gpb_feed("<html>not the feed</html>") == ()
+    assert parse_gpb_feed('{"success": false, "data": null}') == ()
 
 
 # --- FR-8: guards ---------------------------------------------------------------
