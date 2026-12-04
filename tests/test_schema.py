@@ -173,6 +173,31 @@ def test_lock_collision_is_translated(monkeypatch, db_file: Path) -> None:
     assert calls["n"] == 1, "a lock collision must not be retried"
 
 
+def test_windows_sharing_violation_is_translated(monkeypatch, db_file: Path) -> None:
+    """FR-8 on Windows: the driver names the holder, never the word "lock".
+
+    The text below is a measured collision (2026-12-04, DuckDB on Windows: a read-only probe against
+    a database whose writer was still alive). It carries neither "could not set lock" nor
+    "conflicting lock", so it used to escape as ``duckdb.IOException`` and the CLI exited 1 — a
+    breach of the exit-code contract, and the workbench showed a traceback instead of its
+    "collection in progress" notice.
+    """
+    measured = (
+        'IO Error: Cannot open file "D:\\data\\gtaf.duckdb": The process cannot access the file '
+        "because it is being used by another process.\n\nFile is already open in\n"
+        "C:\\Python312\\python.exe (PID 19256)"
+    )
+
+    def fake_connect(*args: object, **kwargs: object) -> object:
+        raise duckdb.IOException(measured)
+
+    monkeypatch.setattr(db_module.duckdb, "connect", fake_connect)
+    with pytest.raises(DatabaseLockedError) as excinfo:
+        db_module.connect(db_file, read_only=False)
+    assert "locked by another process" in str(excinfo.value)
+    assert "No retry was attempted" in str(excinfo.value)
+
+
 def test_missing_read_only_database_is_reported(tmp_path: Path) -> None:
     """Opening a non-existent database read-only is an error, not an empty database."""
     from gtaf.infrastructure.db import DatabaseNotFoundError

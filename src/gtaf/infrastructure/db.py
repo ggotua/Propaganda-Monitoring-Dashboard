@@ -23,6 +23,12 @@ _LOCK_MARKERS: Final[tuple[str, ...]] = (
     "could not set lock",
     "conflicting lock",
     "database is locked",
+    # Windows reports the file-sharing violation instead of the word "lock", and names the process
+    # holding the handle. Measured 2026-12-04 on this machine: a read-only probe against a database
+    # whose writer was alive raised duckdb.IOException with exactly this wording, so without these
+    # markers it escaped the translation and the CLI exited 1 instead of 4 (SPEC-001 FR-8, D-005).
+    "being used by another process",
+    "file is already open in",
 )
 
 
