@@ -6,8 +6,9 @@ schema v18, `gtaf agenda` / `agenda-shares`, body cache and backfill; the §4.3 
 both pass; branch pushed, not merged).
 Branch: **`spec-020-new-outlets`** (from `decisions-048-leanings`), not yet merged to `main`. Tracking `origin`
 (`github.com/ggotua/Propaganda-Monitoring-Dashboard`). SPEC-014 framing was built in the parallel worktree on branch
-**`spec-014-framing`** (also unmerged), and SPEC-022 (web agenda — the writer of `publication_topics`) is drafted and
-revised on branch **`spec-022-web-agenda`**, cut from `spec-014-framing` so its migration is 018, not a second 017.
+**`spec-014-framing`** (also unmerged), and SPEC-022 (web agenda — the writer of `publication_topics`) is
+**implemented** on branch **`spec-022-web-agenda`**, cut from `spec-014-framing` so its migration is 018, not a
+second 017.
 
 ## Where the project stands
 
@@ -62,7 +63,7 @@ Formula. Framing (M5) and narratives return to the plan; stance is one supportin
 Keys belong only in `D:\Data analysis\Propaganda Dashboard2\.env` (gitignored, unreadable by the harness).
 `.env.example` must stay empty; `tests/test_env_template.py` fails otherwise. On 2026-11-13 a live key was pasted
 into `.env.example`; it never entered a commit, but it appeared in a session transcript and should be rotated
-(waiting item 4 above).
+(waiting item 5 above).
 
 ## Next
 
