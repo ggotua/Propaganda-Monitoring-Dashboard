@@ -1,6 +1,7 @@
 # STATUS — GTAF
 
-Last updated: **2026-12-03** (SPEC-020 implemented: POSTV, GPB and Formula added as full-text sources, schema v16).
+Last updated: **2026-12-04** (SPEC-020 FR-9 redate pass run; FR-8 backfill reachability measured; branch pushed,
+not merged).
 Branch: **`spec-020-new-outlets`** (from `decisions-048-leanings`), not yet merged to `main`. Tracking `origin`
 (`github.com/ggotua/Propaganda-Monitoring-Dashboard`).
 
@@ -29,7 +30,7 @@ Formula. Framing (M5) and narratives return to the plan; stance is one supportin
 | D-048 (leanings + Formula robots + brief approval) | **Recorded** (2026-12-03) |
 | Analysis Brief v2.0 | **`approved`** by George (2026-12-03) |
 | SPEC-014 (framing) · SPEC-019 (narrative cards) | **`planning`** — drafts, awaiting George |
-| SPEC-020 (new-outlet ingest) | **`approved`** by George; **implemented** 2026-12-03 (schema v16, POSTV/GPB/Formula full text, D-048 leanings, Formula robots conditions) |
+| SPEC-020 (new-outlet ingest) | **`approved`** by George; **implemented** 2026-12-03 (schema v16, POSTV/GPB/Formula full text, D-048 leanings, Formula robots conditions); FR-9 redate run 2026-12-04 (all undated rows now dated) |
 | SPEC-021 (this replan) | **`approved`** by George; executed |
 | Analytical policy | In force (D-023); gates G-1…G-8 |
 
@@ -45,9 +46,15 @@ Keys belong only in `D:\Data analysis\Propaganda Dashboard2\.env` (gitignored, u
 into `.env.example`; it never entered a commit, but it appeared in a session transcript and should be rotated
 (waiting item 2 above).
 
-## Next (after George's decisions)
+## Next
 
-1. Full backfill of POSTV, GPB and Formula back to **2026-10-01** (SPEC-020 FR-8) — the smoke run stored only
-   the listing's newest items; backfill uses each outlet's sitemap/archive path. GPB and Formula listings carry no
-   dates, so their articles are stored undated until article meta dates are read.
-2. Then SPEC-014 (framing) and SPEC-019 (narrative cards) on the approved brief (v2.0).
+1. **FR-9 redate is done** (2026-12-04): `gtaf ingest-web --redate` filled every undated row — GPB 7, Formula 18
+   (POSTV already 0) — so all three outlets now carry `published_at`. See the Implementation Status in
+   `docs/specs/SPEC-020-new-outlets.md` for the numbers.
+2. **FR-8 backfill to 2026-10-01** is the remaining SPEC-020 work. Reachability measured 2026-12-04:
+   - POSTV — reachable via `?p=<id>` range (2026-10-01 ≈ `?p≈20500`).
+   - Formula — reachable via `/Category/All` load-more (`index.php?module=news_category&category=all&row=<N>`).
+   - GPB — **not reachable** via any measured mechanism (sitemap 500, date archives 404, `/page/N/` inert, REST
+     API excludes the `news` post type); needs a new path before its backfill can run.
+   The walk itself has not been executed yet.
+3. Then SPEC-014 (framing) and SPEC-019 (narrative cards) on the approved brief (v2.0).

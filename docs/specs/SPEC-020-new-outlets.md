@@ -190,4 +190,54 @@ coverage_from). Never log article body text.
 
 ## Implementation Status
 
-STATUS: DRAFT — `SPEC-020.status` is `planning`. Nothing here authorises implementation until George approves it.
+STATUS: **`approved`** by George (2026-12-03); implemented (schema v16). This section records the FR-9 redate
+pass and the FR-8 backfill reachability measurements, both taken **2026-12-04** against the live sites.
+
+### FR-9 redate pass (undated → dated)
+
+`gtaf ingest-web --redate --delay 2` re-fetched every stored article whose `published_at` was NULL and wrote the
+date from the page (meta `article:published_time` for POSTV, JSON-LD `datePublished` for GPB, the visible
+`news__inner__images_created` byline for Formula).
+
+| Outlet | Undated before redate | Undated after redate |
+|---|---|---|
+| POSTV | 0 | 0 |
+| GPB | 7 | 0 |
+| Formula | 18 | 0 |
+
+### Corpus state after redate (numbers as of 2026-12-04)
+
+| Outlet | Publications | Yield (`sources.yield_pct`) | Earliest `published_at` reached | Backfill to 2026-10-01 |
+|---|---|---|---|---|
+| POSTV | 16 | 100 % (smoke run) | 2026-12-03 08:42 UTC | **reachable** — ID range `?p=<id>` |
+| GPB | 25 | 100 % (smoke run) | 2026-12-02 07:50 UTC | **not reachable** — see evidence below |
+| Formula | 18 | 100 % (smoke run) | 2026-12-02 16:00 UTC | **reachable** — `/Category/All` load-more |
+
+Yield is the recorded smoke-run value (`limit=20`, every discovered listing item stored full text). The earliest
+date is the listing/smoke result only: the FR-8 backfill has not yet been executed, so no outlet has actually been
+walked back to 2026-10-01 yet. The reachability column reports whether the outlet *exposes* a mechanism that can
+get there, with the evidence below.
+
+### FR-8 backfill reachability evidence
+
+- **POSTV — reachable via `?p=<id>` (WordPress numeric post ID).** No sitemap and no `robots.txt` (both 404), so
+  the ID range is the only discovery path. Probe of `article:published_time` across IDs: `p=26070 → 2026-12-03`,
+  `p=24000 → 2026-11-10`, `p=23500 → 2026-11-04`, `p=23000 → 2026-10-29`, `p=21500 → 2026-10-09`,
+  `p=21000 → 2026-10-05`, `p=20000 → 2026-09-24`. The sequence has 404 gaps (deleted/non-post IDs), but
+  2026-10-01 falls around `?p≈20500`, well within a bounded walk.
+- **GPB — not reachable via any measured mechanism.** The Yoast sitemap (`sitemap_index.xml`, `sitemap.xml`,
+  `wp-sitemap.xml`) returns HTTP 500; WordPress date archives (`/2026/12/03/`, `/2026/10/01/`) return 404; the
+  `/akhali-ambebi/` listing shows ~147 `/news/` links but `/akhali-ambebi/page/2/` and `/page/100/` return the
+  *same* 147 links (server-side pagination is inert); and the WP REST API exposes only 59 `posts`
+  (`/wp-json/wp/v2/posts`) — the `news` custom post type is not in the REST index (`/wp/v2/news`, `/wp/v2/post`,
+  `/wp/v2/article`, `/wp/v2/types` all 404). `/arqivi/` is a category index (`/akhali-ambebi/<category>/`) with no
+  direct article links. A backfill path for GPB needs a new mechanism (e.g. the news post type's archive/API) and
+  is left to a follow-up.
+- **Formula — reachable via `/Category/All` "load more".** The listing carries
+  `<button class="news-load-more" data-row="16" data-all="121001">`; its AJAX endpoint is
+  `index.php?module=news_category&category=all&row=<N>`. Probe: `row=16 → 2026-12-03`, `row=1500 → 2026-08-28`
+  (articles `News/134087`…). With 121,001 articles total, 2026-10-01 falls around `row≈900`.
+
+**Backfill not yet run.** POSTV and Formula expose working backfill mechanisms; GPB does not. Executing the
+actual walk to 2026-10-01 for POSTV and Formula, and deciding GPB's path, are the next steps (see
+`docs/STATUS.md`).
