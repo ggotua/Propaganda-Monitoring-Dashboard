@@ -45,6 +45,52 @@ def test_all_tables_exist(initialized_db: Path) -> None:
     } <= tables
 
 
+def test_web_agenda_tables_exist(initialized_db: Path) -> None:
+    """SPEC-022 §6: migration 018 adds the three agenda tables and the label index."""
+    conn = connect(initialized_db, read_only=True)
+    try:
+        tables = {
+            str(row[0])
+            for row in conn.execute("SELECT table_name FROM information_schema.tables").fetchall()
+        }
+        indexes = {
+            str(row[0])
+            for row in conn.execute("SELECT index_name FROM duckdb_indexes()").fetchall()
+        }
+    finally:
+        conn.close()
+    assert {"web_topics", "web_topic_metrics", "web_topic_outlet_metrics"} <= tables
+    assert "idx_web_topics_label" in indexes
+
+
+def test_web_topic_metrics_rejects_an_outlier_rate_above_one(initialized_db: Path) -> None:
+    """§6: the rate columns are gated by CHECK, so a computed rate of 1.5 cannot be stored."""
+    conn = connect(initialized_db)
+    try:
+        conn.execute(
+            "INSERT INTO runs (run_id, stage, started_at, status) "
+            "VALUES ('r1', 'web_topics', '2026-11-02 03:00:00', 'ok')"
+        )
+        with pytest.raises(duckdb.Error):
+            conn.execute(
+                "INSERT INTO web_topic_metrics VALUES "
+                "('r1', '2026-10-27', '2026-11-02', 10, 9, 9, 2, 1.5, 0.9, 0.1, 3, 0.0, "
+                "TRUE, 1, NULL, NULL)"
+            )
+    finally:
+        conn.close()
+
+
+def test_web_topic_row_requires_an_existing_run(initialized_db: Path) -> None:
+    """§6: ``web_topics`` is keyed by run, and the foreign key refuses an orphan topic."""
+    conn = connect(initialized_db)
+    try:
+        with pytest.raises(duckdb.Error):
+            conn.execute("INSERT INTO web_topics VALUES ('ghost', 1, 'თემა', 'topic', [], 3, 'v1')")
+    finally:
+        conn.close()
+
+
 def test_schema_version_is_supported(initialized_db: Path) -> None:
     """FR-1: a fresh database reports the supported version."""
     conn = connect(initialized_db, read_only=True)

@@ -13,6 +13,14 @@ from datetime import UTC, date, datetime
 
 import duckdb
 
+from gtaf.domain.agenda import (
+    AgendaRunInfo,
+    OutletCounts,
+    RunMetrics,
+    WebPublication,
+    WebTopicAssignment,
+    WebTopicRow,
+)
 from gtaf.domain.collector import CaptionCue
 from gtaf.domain.framing import ClusterRecord, EntmanFunctions, FrameRow, TopicPublication
 from gtaf.domain.models import Channel, Programme, Video
@@ -1518,6 +1526,281 @@ class DuckDBRepository:
             ],
         )
         return len(rows)
+
+    def list_window_publications(self, *, start: date, end: date) -> tuple[WebPublication, ...]:
+        """Return every stored publication dated inside the window, oldest first (SPEC-022 FR-1).
+
+        Args:
+            start: First day of the window.
+            end: Last day, inclusive.
+
+        Returns:
+            One record per publication. Publications without a stored date are excluded: a publication
+            whose date is unknown cannot be placed in an outlet-week, so counting it would inflate the
+            window.
+
+        Notes:
+            ``body_chars`` is the excerpt length the database knows; the agenda reads the full body from
+            the cache and never trusts this column as body text (FR-5).
+        """
+        rows = self._conn.execute(
+            """
+            SELECT publication_id, source_id, CAST(published_at AS DATE), title,
+                   body_chars, body_hash
+              FROM publications
+             WHERE published_at IS NOT NULL
+               AND CAST(published_at AS DATE) BETWEEN ? AND ?
+             ORDER BY published_at, publication_id
+            """,
+            [start, end],
+        ).fetchall()
+        return tuple(
+            WebPublication(
+                publication_id=str(row[0]),
+                source_id=str(row[1]),
+                published_on=row[2],
+                title=str(row[3]),
+                body_chars=_as_int(row[4]),
+                body_hash=None if row[5] is None else str(row[5]),
+            )
+            for row in rows
+        )
+
+    def list_publication_urls(
+        self, *, source_id: str, start: date | None = None, end: date | None = None
+    ) -> tuple[tuple[str, str, date], ...]:
+        """Return ``(publication_id, url, published_on)`` for a source's dated publications (§4.4).
+
+        Args:
+            source_id: Source whose publications are listed.
+            start: First publication day to include, or None for no lower bound.
+            end: Last publication day to include, or None for no upper bound.
+
+        Returns:
+            One triple per dated publication, oldest first. Undated publications are excluded: the
+            backfill is bounded by publication day, and a publication with no day cannot be placed.
+
+        Notes:
+            Only the URL is read — the body lives in the file cache, never in the database (FR-5).
+        """
+        clauses = ["source_id = ?", "published_at IS NOT NULL", "url IS NOT NULL"]
+        params: list[object] = [source_id]
+        if start is not None:
+            clauses.append("CAST(published_at AS DATE) >= ?")
+            params.append(start)
+        if end is not None:
+            clauses.append("CAST(published_at AS DATE) <= ?")
+            params.append(end)
+        rows = self._conn.execute(
+            f"SELECT publication_id, url, CAST(published_at AS DATE) FROM publications "
+            f"WHERE {' AND '.join(clauses)} ORDER BY published_at, publication_id",
+            params,
+        ).fetchall()
+        return tuple((str(row[0]), str(row[1]), row[2]) for row in rows)
+
+    def replace_publication_topics(
+        self,
+        assignments: Sequence[WebTopicAssignment],
+        *,
+        method_version: str,
+        labels: Mapping[int, str | None],
+    ) -> int:
+        """Replace the current web topic assignment with one fit's (SPEC-022 FR-17, D-013).
+
+        Args:
+            assignments: One assignment per modelled publication.
+            method_version: Version recorded on every row.
+            labels: ``topic_id -> Georgian label``, stored as ``topic_label``.
+
+        Returns:
+            Number of assignment rows written.
+
+        Notes:
+            Two transactions for the same reason as :meth:`replace_topic_results`: the previous
+            generation is deleted and committed before the new one is inserted, so a crash between the
+            two leaves an empty assignment rather than a mixture of two fits.
+        """
+        self._conn.execute("BEGIN TRANSACTION")
+        try:
+            self._conn.execute("DELETE FROM publication_topics")
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+        # Outliers are not written: a publication without a topic must stay absent, so a reader cannot
+        # mistake it for a topic member (SPEC-022 §3 Never).
+        members = [a for a in assignments if a.topic_id >= 0]
+        if not members:
+            return 0
+
+        moment = _utc_now()
+        self._conn.execute("BEGIN TRANSACTION")
+        try:
+            self._conn.executemany(
+                "INSERT INTO publication_topics "
+                "(publication_id, topic_id, topic_label, method_version, assigned_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        assignment.publication_id,
+                        assignment.topic_id,
+                        labels.get(assignment.topic_id) or f"topic {assignment.topic_id}",
+                        method_version,
+                        moment,
+                    )
+                    for assignment in members
+                ],
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+        return len(members)
+
+    def store_web_topics(self, rows: Sequence[WebTopicRow], *, run_id: str) -> int:
+        """Write one ``web_topics`` row per discovered topic (SPEC-022 §6).
+
+        Args:
+            rows: Topics that survived the size floor.
+            run_id: Owning run.
+
+        Returns:
+            Number of rows written.
+        """
+        if not rows:
+            return 0
+        self._conn.executemany(
+            "INSERT INTO web_topics "
+            "(run_id, topic_id, label_ka, label_en, keywords, n_publications, method_version) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    run_id,
+                    row.topic_id,
+                    row.label_ka,
+                    row.label_en,
+                    list(row.keywords),
+                    row.n_publications,
+                    row.method_version,
+                )
+                for row in rows
+            ],
+        )
+        return len(rows)
+
+    def store_web_topic_metrics(self, metrics: RunMetrics, *, run_id: str) -> None:
+        """Write the run's ``web_topic_metrics`` row (SPEC-022 §6, FR-14).
+
+        Args:
+            metrics: The figures the printer must show.
+            run_id: Owning run.
+        """
+        self._conn.execute(
+            """
+            INSERT INTO web_topic_metrics
+            (run_id, window_start, window_end, n_stored, n_with_body, n_modelled, n_outliers,
+             outlier_rate, body_coverage, duplicate_rate, embedding_window, truncation_share,
+             reportable, coherence_sample, label_agreement, label_validator_model)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                run_id,
+                metrics.window_start,
+                metrics.window_end,
+                metrics.n_stored,
+                metrics.n_with_body,
+                metrics.n_modelled,
+                metrics.n_outliers,
+                metrics.outlier_rate,
+                metrics.body_coverage,
+                metrics.duplicate_rate,
+                metrics.embedding_window,
+                metrics.truncation_share,
+                metrics.reportable,
+                metrics.coherence_sample,
+                metrics.label_agreement,
+                metrics.label_validator_model,
+            ],
+        )
+
+    def store_web_topic_outlet_metrics(self, rows: Sequence[OutletCounts], *, run_id: str) -> int:
+        """Write one ``web_topic_outlet_metrics`` row per outlet (SPEC-022 FR-6).
+
+        Args:
+            rows: Each outlet's counts.
+            run_id: Owning run.
+
+        Returns:
+            Number of rows written.
+        """
+        if not rows:
+            return 0
+        self._conn.executemany(
+            "INSERT INTO web_topic_outlet_metrics "
+            "(run_id, source_id, n_stored, n_with_body, n_modelled, n_outliers, outlier_rate) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    run_id,
+                    row.source_id,
+                    row.n_stored,
+                    row.n_with_body,
+                    row.n_modelled,
+                    row.n_outliers,
+                    row.outlier_rate,
+                )
+                for row in rows
+            ],
+        )
+        return len(rows)
+
+    def latest_agenda_run(self) -> AgendaRunInfo | None:
+        """Return the newest stored agenda figures, or None when the stage never ran."""
+        rows = self._conn.execute(
+            """
+            SELECT m.run_id, t.method_version, m.window_start, m.window_end, m.n_stored,
+                   m.n_with_body, m.n_modelled, m.n_outliers, m.outlier_rate, m.body_coverage,
+                   m.reportable
+              FROM web_topic_metrics m
+              JOIN (SELECT run_id, min(method_version) AS method_version
+                      FROM web_topics GROUP BY run_id) t
+                ON t.run_id = m.run_id
+             ORDER BY m.window_end DESC, m.run_id DESC
+             LIMIT 1
+            """
+        ).fetchall()
+        if not rows:
+            return None
+        row = rows[0]
+        return AgendaRunInfo(
+            run_id=str(row[0]),
+            method_version=str(row[1]),
+            window_start=row[2],
+            window_end=row[3],
+            n_stored=_as_int(row[4]),
+            n_with_body=_as_int(row[5]),
+            n_modelled=_as_int(row[6]),
+            n_outliers=_as_int(row[7]),
+            outlier_rate=float(row[8]),
+            body_coverage=float(row[9]),
+            reportable=bool(row[10]),
+        )
+
+    def agenda_topic_labels(self, run_id: str) -> dict[int, str | None]:
+        """Return ``topic_id -> label_ka`` for one run's topics (``None`` where no label survived)."""
+        rows = self._conn.execute(
+            "SELECT topic_id, label_ka FROM web_topics WHERE run_id = ? ORDER BY topic_id",
+            [run_id],
+        ).fetchall()
+        return {_as_int(row[0]): (None if row[1] is None else str(row[1])) for row in rows}
+
+    def list_publication_topics(self) -> tuple[tuple[str, int], ...]:
+        """Return ``(publication_id, topic_id)`` for every publication that carries a topic."""
+        rows = self._conn.execute(
+            "SELECT publication_id, topic_id FROM publication_topics ORDER BY publication_id"
+        ).fetchall()
+        return tuple((str(row[0]), _as_int(row[1])) for row in rows)
 
     def assign_frame_clusters(self, rows: Sequence[tuple[str, int]], *, run_id: str) -> int:
         """Write ``(publication_id, cluster_id)`` for every framed publication.

@@ -478,6 +478,51 @@ def extract_excerpt(page: str, *, max_chars: int = 1500) -> str:
     return joined[:max_chars]
 
 
+FULL_BODY_PARAGRAPH_MIN = 60
+"""Shortest paragraph the body cache keeps: below this it is a label, a credit or a teaser (see
+:func:`extract_excerpt`)."""
+
+
+def extract_body(page: str) -> str:
+    """Return the article's full prose, not the stored 1,500-character excerpt (§4.4, SPEC-022).
+
+    Args:
+        page: Article HTML.
+
+    Returns:
+        The article's paragraphs joined by blank lines, teasers and navigation excluded; an empty string
+        when nothing prose-like survives.
+
+    Notes:
+        The excerpt is a *preview*: it is capped at 1,500 characters because the database stores it, and it
+        stops after the lead paragraphs. The agenda's fit needs the whole article, so this function keeps
+        every prose paragraph up to the related-articles block and applies no character cap — the text is not
+        stored in the database, only in the git-ignored cache (§4.4).
+
+        A paragraph is dropped rather than truncated when it is markup, navigation, a teaser label or shorter
+        than :data:`FULL_BODY_PARAGRAPH_MIN`. Stopping at a teaser marker is the same rule
+        :func:`extract_excerpt` uses: everything after "მსგავსი"/"read also" belongs to another story.
+    """
+    region = _article_region(page)
+    paragraphs = [
+        clean_text(match) for match in re.findall(r"<p[^>]*>(.*?)</p>", region, re.DOTALL)
+    ]
+    kept: list[str] = []
+    for text in paragraphs:
+        lowered = text.lower()
+        if any(marker.lower() in lowered for marker in TEASER_MARKERS):
+            break
+        if (
+            len(text) <= FULL_BODY_PARAGRAPH_MIN
+            or _is_markup(text)
+            or _is_navigation(text)
+            or _is_teaser(text)
+        ):
+            continue
+        kept.append(text)
+    return "\n\n".join(kept)
+
+
 # Typographic quote marks normalised out of the dedupe key. Written as escapes so the linter does not read them
 # as ambiguous punctuation: U+201E, U+201C, U+201D, U+0022, U+0027, U+2018, U+2019, U+00AB, U+00BB.
 _QUOTE_MARKS = str.maketrans(

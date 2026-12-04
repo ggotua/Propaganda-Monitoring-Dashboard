@@ -25,6 +25,7 @@ from gtaf.domain.web import (
     canonical_url,
     dedupe_by_title,
     dedupe_key,
+    extract_body,
     extract_excerpt,
     looks_like_article,
     newest_first,
@@ -101,6 +102,53 @@ class PublicationStore(Protocol):
         ...
 
 
+class PublicationUrlStore(Protocol):
+    """The slice of the store the body backfill reads (SPEC-022 §4.4)."""
+
+    def list_publication_urls(
+        self, *, source_id: str, start: date | None = None, end: date | None = None
+    ) -> tuple[tuple[str, str, date], ...]:
+        """Return ``(publication_id, url, published_on)`` for a source's stored publications."""
+        ...
+
+
+class BodyCache(Protocol):
+    """The slice of the body cache the ingest and the backfill write (SPEC-022 §4.4)."""
+
+    def read(self, publication_id: str) -> str | None:
+        """Return the cached body, or None when the publication was never cached."""
+        ...
+
+    def write_once(self, publication_id: str, text: str) -> bool:
+        """Create the body file if it does not exist; False when it was already there."""
+        ...
+
+
+def _cache_body(body_cache: BodyCache | None, publication_id_value: str, page: str) -> int:
+    """Extract and cache one article body.
+
+    Args:
+        body_cache: Cache to write to, or None when the caller does not keep bodies.
+        publication_id_value: Publication identity, the cache key.
+        page: The article page HTML.
+
+    Returns:
+        1 when a body was written, 0 when the cache is absent, the page had no prose, or the body was
+        already cached.
+
+    Notes:
+        ``write_once`` is the invariant that makes a published figure reproducible: a second fetch of an
+        edited page must not change the text the fit used (§4.4).
+    """
+    if body_cache is None:
+        return 0
+    body = extract_body(page)
+    if not body:
+        return 0
+    return 1 if body_cache.write_once(publication_id_value, body) else 0
+
+
+
 def compute_yield(discovered: int, with_text: int) -> float | None:
     """Return the per-run yield as a percentage, or None when nothing was discovered (SPEC-020 FR-6).
 
@@ -154,6 +202,7 @@ class IngestResult:
         earliest_date: Earliest publication date reached this run (FR-8).
         yield_pct: ``with_text / discovered``, or None when nothing was discovered (FR-6).
         low_yield: True when the yield is below ``min_yield_pct``.
+        bodies_cached: Bodies written to the cache this run (SPEC-022 §4.4).
     """
 
     source_id: str
@@ -175,6 +224,7 @@ class IngestResult:
     earliest_date: date | None = None
     yield_pct: float | None = None
     low_yield: bool = False
+    bodies_cached: int = 0
 
 
 def backfill_dates(source: WebSource, fetcher: Fetcher, store: PublicationStore) -> int:
@@ -308,6 +358,7 @@ def ingest_source(
     start: date | None = None,
     end: date | None = None,
     max_pages: int = DEFAULT_MAX_PAGES,
+    body_cache: BodyCache | None = None,
 ) -> IngestResult:
     """Ingest one source.
 
@@ -321,13 +372,15 @@ def ingest_source(
         start: First day to include, for a windowed sitemap backfill.
         end: Last day to include.
         max_pages: Hard cap on pages fetched per source per run (FR-10).
+        body_cache: Cache that keeps each retrieved article's prose (SPEC-022 §4.4); None keeps nothing.
 
     Returns:
         Counts and status for the run.
 
     Notes:
         A source whose ``feasibility_verdict`` is not ``feasible`` or ``headline-only`` is refused before any
-        request (FR-1). A ``headline`` source never has its article pages requested (D-034 §6).
+        request (FR-1). A ``headline`` source never has its article pages requested (D-034 §6), so it also
+        writes no bodies — the agenda refuses to fit a title, and caching one would pretend otherwise.
     """
     moment = now or datetime.now(UTC).replace(tzinfo=None)
 
@@ -426,6 +479,7 @@ def ingest_source(
     blocked = 0
     failed = 0
     with_text = 0
+    bodies_cached = 0
     duplicates = 0
     undated = 0
     pages = 1  # the discovery request already happened
@@ -444,6 +498,7 @@ def ingest_source(
         digest: str | None = None
         chars = 0
         published_at = item.published_at
+        page: str | None = None
 
         if source.access_mode != "headline":
             if not fetcher.allowed(item.url):
@@ -504,6 +559,10 @@ def ingest_source(
             )
         )
         stored += created
+        if page is not None:
+            bodies_cached += _cache_body(
+                body_cache, publication_id(source.source_id, canonical), page
+            )
 
     yield_pct = compute_yield(len(items), with_text)
     store.record_source_run(source_id=source.source_id, coverage_from=earliest, yield_pct=yield_pct)
@@ -526,6 +585,7 @@ def ingest_source(
         earliest_date=earliest,
         yield_pct=yield_pct,
         low_yield=is_low_yield(yield_pct),
+        bodies_cached=bodies_cached,
     )
 
 
@@ -550,6 +610,114 @@ def _title_from_page(page: str, *, fallback: str) -> str:
     return fallback
 
 
+@dataclass(frozen=True, slots=True)
+class BackfillResult:
+    """Outcome of one source's body backfill (SPEC-022 §4.4).
+
+    Attributes:
+        source_id: Source processed.
+        attempted: Stored publications this run actually asked for.
+        recovered: Bodies recovered and written to the cache.
+        no_body: Pages that answered but yielded no prose.
+        blocked: URLs robots.txt forbade.
+        failed: Pages that could not be fetched.
+        already_cached: Publications whose body was already in the cache.
+
+    Notes:
+        ``no_body`` and ``failed`` are reported separately because they mean different things: a page that
+        answered with no prose is a change to the site, while a fetch failure is a change to the network. Only
+        the first is evidence that a publication can never enter the corpus.
+    """
+
+    source_id: str
+    attempted: int
+    recovered: int
+    no_body: int
+    blocked: int
+    failed: int
+    already_cached: int
+
+
+def backfill_bodies(
+    source: WebSource,
+    fetcher: Fetcher,
+    store: PublicationUrlStore,
+    cache: BodyCache,
+    *,
+    limit: int = 200,
+    pause: float = 2.0,
+    start: date | None = None,
+    end: date | None = None,
+) -> BackfillResult:
+    """Retrieve stored publications' bodies into the cache (SPEC-022 §4.4).
+
+    Args:
+        source: Configured source whose publications are re-read.
+        fetcher: Page fetcher, honouring robots and the caller's rate limit.
+        store: Publication reads.
+        cache: Body cache to fill.
+        limit: Maximum publications to consider this run.
+        pause: Seconds to wait between requests, so a backfill is not a burst (SPEC-020 FR-5 is per source,
+            and the backfill is the one operation that re-requests old pages in volume).
+        start: First publication day to include.
+        end: Last publication day to include.
+
+    Returns:
+        Counts for the run.
+
+    Notes:
+        Only publications with no cached body are requested, and a disallowed URL never is. Bodies are
+        write-once: a second backfill over the same corpus costs nothing and cannot change a published
+        figure.
+    """
+    import time
+
+    rows = store.list_publication_urls(source_id=source.source_id, start=start, end=end)
+    attempted = 0
+    recovered = 0
+    no_body = 0
+    blocked = 0
+    failed = 0
+    already_cached = 0
+    requested = 0
+
+    for publication, url, _day in rows[:limit]:
+        body = cache.read(publication)
+        if body is not None:
+            already_cached += 1
+            continue
+        attempted += 1
+        if not fetcher.allowed(url):
+            blocked += 1
+            continue
+        if requested and pause > 0:
+            time.sleep(pause)
+        requested += 1
+        try:
+            page = fetcher.get(url)
+        except WebFetchError:
+            failed += 1
+            continue
+        text = extract_body(page)
+        if not text:
+            no_body += 1
+            continue
+        if cache.write_once(publication, text):
+            recovered += 1
+        else:
+            already_cached += 1
+
+    return BackfillResult(
+        source_id=source.source_id,
+        attempted=attempted,
+        recovered=recovered,
+        no_body=no_body,
+        blocked=blocked,
+        failed=failed,
+        already_cached=already_cached,
+    )
+
+
 def ingest_all(
     sources: Sequence[WebSource],
     fetcher: Fetcher,
@@ -560,6 +728,7 @@ def ingest_all(
     start: date | None = None,
     end: date | None = None,
     max_pages: int = DEFAULT_MAX_PAGES,
+    body_cache: BodyCache | None = None,
 ) -> tuple[IngestResult, ...]:
     """Ingest every active source.
 
@@ -572,6 +741,7 @@ def ingest_all(
         start: First day to include, for a windowed sitemap backfill.
         end: Last day to include.
         max_pages: Hard cap on pages fetched per source per run (FR-10).
+        body_cache: Cache that keeps each retrieved article's prose (SPEC-022 §4.4).
 
     Returns:
         One result per source.
@@ -586,6 +756,7 @@ def ingest_all(
             start=start,
             end=end,
             max_pages=max_pages,
+            body_cache=body_cache,
         )
         for source in sources
     )
