@@ -14,6 +14,7 @@ from gtaf.domain.web import (
     clean_text,
     dedupe_by_title,
     extract_excerpt,
+    parse_ka_abbrev_date,
     parse_ka_date,
     parse_listing,
     parse_rss,
@@ -58,6 +59,19 @@ def test_parse_ka_date_shifts_tbilisi_to_utc() -> None:
 def test_parse_ka_date_rejects_garbage() -> None:
     """An unreadable date yields None rather than a wrong one."""
     assert parse_ka_date("no date here") is None
+
+
+def test_parse_ka_abbrev_date_shifts_tbilisi_to_utc() -> None:
+    """Formula's visible byline ``02 დეკ 2026 20:00`` is local time (D-012)."""
+    assert parse_ka_abbrev_date("02 დეკ 2026 20:00") == datetime(2026, 12, 2, 16, 0)
+
+
+def test_parse_ka_abbrev_date_without_time_defaults_to_midnight() -> None:
+    assert parse_ka_abbrev_date("02 დეკ 2026") == datetime(2026, 12, 1, 20, 0)
+
+
+def test_parse_ka_abbrev_date_rejects_garbage() -> None:
+    assert parse_ka_abbrev_date("no date here") is None
 
 
 def test_parse_sitemap_filters_by_pattern() -> None:

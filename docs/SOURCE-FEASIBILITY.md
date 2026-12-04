@@ -4,7 +4,7 @@
 **Method:** lightweight read-only `GET` requests via the workspace's web fetcher. Only paths that `robots.txt`
 allows were fetched; Formula's `/news/…` article pages were **not** fetched (see its row). At most 20 requests
 per site; no proxy, no header spoofing, no retry-by-another-route on a refusal.
-**Related:** `docs/steering/decisions.md` D-034, D-046, D-047 · `docs/specs/SPEC-020-new-outlets.md`
+**Related:** `docs/steering/decisions.md` D-034, D-046, D-047, D-048 · `docs/specs/SPEC-020-new-outlets.md`
 
 ## 1. Measurements
 
@@ -12,7 +12,7 @@ per site; no proxy, no header spoofing, no retry-by-another-route on a refusal.
 |---|---|---|---|---|---|---|---|---|---|
 | **POSTV** | `https://postvmedia.ge` | **200 OK** | `https://postvmedia.ge/?cat=18` (news), `?cat=19` (politics), `?cat=20` (economy); articles are `?p=<id>` | **No** — `/feed/` and `/feed` return `404` (WordPress feeds disabled) | **No `robots.txt`** (`/robots.txt` → `404`), so nothing is disallowed | **Yes** — 3 articles (`?p=25788`, `?p=25809`, `?p=25804`) each carry 2–3 paragraphs of Georgian prose | **No** — news articles plus video "სიუჟეტები" (`?siuzheti=<slug>`); shows are video/YouTube, no text programme pages | **feasible** | Official domain is `postvmedia.ge`, **not** `postv.ge` (which does not respond). Leaning not recorded. WordPress `?p=` URLs, no RSS, no paginated archive. |
 | **GPB (First Channel)** | `https://1tv.ge` | **200 OK** | `https://1tv.ge/akhali-ambebi/<category>/` sections; articles at `/news/<slug>`; archive at `/arqivi/` | **No** — `/feed` returns the HTML homepage (200), not an XML feed | **No `robots.txt`** (`/robots.txt` → `404`), so nothing is disallowed | **Yes** — 3 articles (`erovnuli-banki…`, `irakli-kobakhidze-sakonstitucio…`, `mark-rute…`) each carry full multi-paragraph prose with author attribution | **Yes** — `/show/moambe/` plus a full programme schedule (მოამბე, ახალი დღე, ბიზნესპარტნიორი, დღის თემა, …) | **feasible** | Leaning not recorded. Articles are clean `/news/<slug>` pages; the schedule list satisfies the political-programme priority. |
-| **Formula** | `https://formulanews.ge` | **200 OK** | `https://formulanews.ge/Category/All` (headlines with category + relative time, **no summaries**); articles at `/News/<id>` | **No** — `/feed` returns `404` | Present; disallows: `/?m=46&kw`, `/index.php?m=46&kw`, `/tag`, `/news/%`, `/video/%` (plus `User-agent: facebookexternalhit / Allow: /`) | **Not checked** — `Disallow: /news/%` is ambiguous and article pages were not fetched | **Yes** — `/programs` (გადაცემები) section exists; listing footer lists "საინფორმაციო გადაცემები", "ანალიტიკური სტატიები" | **needs George** | `robots.txt` `Disallow: /news/%` is ambiguous twice over: `%` is not the standard `*` wildcard, and the live article path is `/News/<id>` (capital **N**), so it is unclear whether the disallow covers article pages. D-034 set Formula to **headline-only**; whether full-text ingest at `/News/<id>` is permitted is the owner's call (G3). |
+| **Formula** | `https://formulanews.ge` | **200 OK** | `https://formulanews.ge/Category/All` (headlines with category + relative time, **no summaries**); articles at `/News/<id>` | **No** — `/feed` returns `404` | Present; disallows: `/?m=46&kw`, `/index.php?m=46&kw`, `/tag`, `/news/%`, `/video/%` (plus `User-agent: facebookexternalhit / Allow: /`) | **Full text permitted** — George decided (D-048) that `Disallow: /news/%` does not cover `/News/<id>` article pages | **Yes** — `/programs` (გადაცემები) section exists; listing footer lists "საინფორმაციო გადაცემები", "ანალიტიკური სტატიები" | **feasible (George, D-048)** | `robots.txt` `Disallow: /news/%` was ambiguous twice over: `%` is not the standard `*` wildcard, and the live article path is `/News/<id>` (capital **N**). George resolved it (D-048): the disallow does **not** cover article pages, so full-text ingest is permitted — obeying every other `robots.txt` line literally, at least 2 s between requests, re-reading `robots.txt` at every ingest, and stopping to ask George if it changes. D-034's "Formula starts headline-only" is superseded. |
 
 ## 2. Three ways these numbers could mislead
 
@@ -30,8 +30,9 @@ per site; no proxy, no header spoofing, no retry-by-another-route on a refusal.
 3. **The Formula `robots.txt` line read as a settled block.** `Disallow: /news/%` uses `%`, which is a literal
    percent character, not the standard `*` wildcard — and the live article path is `/News/<id>` (capital **N**).
    Depending on how the site's crawler rules are interpreted, the disallow may not cover article pages at all, or
-   it may cover all of them. This is exactly why the verdict is `needs George`, not `headline-only` forever:
-   the owner decides whether full-text ingest at `/News/<id>` is permitted.
+   it may cover all of them. George resolved this on 2026-12-03 (D-048): the disallow does **not** cover article
+   pages, so full-text ingest at `/News/<id>` is permitted, subject to the D-048 conditions (obey the other
+   `robots.txt` lines literally, at least 2 s between requests, re-read at every ingest, stop if it changes).
 
 ## 3. Request log (appendix, per SPEC-021 §9)
 

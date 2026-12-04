@@ -14,11 +14,28 @@ import html
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from urllib.parse import urljoin
 
 # Georgia is UTC+4 year-round (D-012); a listing timestamp is read as local and converted to UTC.
 TBILISI = timedelta(hours=4)
+
+
+class WebFetchError(RuntimeError):
+    """Base for web-fetch failures, so the application can distinguish outcomes without importing an adapter."""
+
+
+class HttpBlockedError(WebFetchError):
+    """HTTP 403/429 — a permission or rate block, not a transient failure (SPEC-020 FR-10)."""
+
+
+class SiteDownError(WebFetchError):
+    """The host could not be reached at the transport level (SPEC-020 FR-10)."""
+
+
+class RequestTimeoutError(WebFetchError):
+    """A request exceeded its timeout (SPEC-020 FR-10)."""
+
 
 KA_MONTHS = {
     "იანვარი": 1,
@@ -33,6 +50,22 @@ KA_MONTHS = {
     "ოქტომბერი": 10,
     "ნოემბერი": 11,
     "დეკემბერი": 12,
+}
+
+# Abbreviated Georgian month names, as used in a visible byline such as Formula's ``02 დეკ 2026 20:00``.
+KA_MONTHS_ABBR = {
+    "იან": 1,
+    "თებ": 2,
+    "მარ": 3,
+    "აპრ": 4,
+    "მაი": 5,
+    "ივნ": 6,
+    "ივლ": 7,
+    "აგვ": 8,
+    "სექ": 9,
+    "ოქტ": 10,
+    "ნოე": 11,
+    "დეკ": 12,
 }
 
 
@@ -64,6 +97,10 @@ class WebSource:
     sitemap_url: str | None = None
     leaning_assigned: bool = True
     link_pattern: str = r"/ka/siaxleebi/|/ge/"
+    feasibility_verdict: str | None = None
+    robots_hash: str | None = None
+    coverage_from: date | None = None
+    yield_pct: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +171,39 @@ def parse_ka_date(value: str) -> datetime | None:
         return None
     try:
         local = datetime(int(year), month, int(day), int(hour), int(minute))
+    except ValueError:
+        return None
+    return local - TBILISI
+
+
+def parse_ka_abbrev_date(value: str) -> datetime | None:
+    """Parse a Georgian abbreviated byline date such as ``02 დეკ 2026 20:00`` (Formula, SPEC-020 FR-9).
+
+    Args:
+        value: Text containing the date.
+
+    Returns:
+        Naive UTC datetime, or None.
+
+    Notes:
+        Formula's article page carries no meta tag; its only date is a visible byline with an abbreviated
+        month and a clock time. The listing's "similar articles" write the same date with a comma
+        (``02 დეკ, 2026``), which the ``\\s+`` between month and year deliberately does not match, so a
+        whole-page fallback does not read a neighbour's date.
+    """
+    match = re.search(
+        r"(\d{1,2})\s+(იან|თებ|მარ|აპრ|მაი|ივნ|ივლ|აგვ|სექ|ოქტ|ნოე|დეკ)\s+(\d{4})"
+        r"(?:[^\d]*(\d{1,2}):(\d{2}))?",
+        value,
+    )
+    if not match:
+        return None
+    day, month_abbr, year, hour, minute = match.groups()
+    month = KA_MONTHS_ABBR.get(month_abbr)
+    if month is None:
+        return None
+    try:
+        local = datetime(int(year), month, int(day), int(hour or 0), int(minute or 0))
     except ValueError:
         return None
     return local - TBILISI
@@ -232,9 +302,7 @@ def parse_listing(
             # A card whose text is a thumbnail or a nav label is not an article.
             continue
         seen.add(url)
-        items.append(
-            RawItem(url=url, title=title, published_at=parse_ka_date(clean_text(body)))
-        )
+        items.append(RawItem(url=url, title=title, published_at=parse_ka_date(clean_text(body))))
     return tuple(items)
 
 
@@ -276,7 +344,7 @@ def _is_navigation(text: str) -> bool:
 # A paragraph that is mostly markup rather than prose: measured 2026-11-26, a TV Pirveli article's first
 # "paragraph" was 12,858 characters of `<path d="M18.759,7.066...">` SVG data. It passed every length and
 # punctuation check, so the stored excerpt for that publication was icon geometry, and stance was labelled on it.
-_MARKUP_MARKERS = ('data-name=', 'd="M', "<path", "svg", "&nbsp;")
+_MARKUP_MARKERS = ("data-name=", 'd="M', "<path", "svg", "&nbsp;")
 _GEORGIAN = re.compile(r"[\u10A0-\u10FF]")
 # Related-article blocks carry a heading like this; everything after it belongs to another story.
 TEASER_MARKERS = ("ასევე", "მსგავსი", "სხვა სიახლე", "read also", "related")
@@ -316,7 +384,13 @@ def _is_teaser(text: str) -> bool:
 # Article bodies live in one container on each CMS. Restricting extraction to it removes related-article teasers,
 # which sit outside: measured 2026-11-27, TV Pirveli wraps the body in `<div class="page__usercontent">` and puts
 # "მსგავსი" blocks elsewhere on the page, yet a teaser sentence still reached the stored excerpt.
-BODY_CONTAINERS = ("page__usercontent", "article-body", "post-content", "entry-content", "news-text")
+BODY_CONTAINERS = (
+    "page__usercontent",
+    "article-body",
+    "post-content",
+    "entry-content",
+    "news-text",
+)
 
 # A container ends at the next block that is not the article: related items, comments, footer.
 _CONTAINER_END_MARKERS = (
@@ -352,7 +426,9 @@ def _article_region(page: str) -> str:
         body_start = start + len(marker)
         ends = [
             position
-            for position in (page.find(marker_text, body_start) for marker_text in _CONTAINER_END_MARKERS)
+            for position in (
+                page.find(marker_text, body_start) for marker_text in _CONTAINER_END_MARKERS
+            )
             if position > 0
         ]
         end = min(ends) if ends else len(page)
@@ -429,8 +505,10 @@ def dedupe_key(title: str, excerpt: str, *, prefix_chars: int = 200) -> str:
         characters („ოცნების” vs „ოცნების“) and the excerpts only in the leading timestamp.
     """
     body = f"{title}|{excerpt[:prefix_chars]}".translate(_QUOTE_MARKS)
-    body = _LEADING_STAMP.sub("", body.split("|", 1)[0]) + "|" + _LEADING_STAMP.sub(
-        "", body.split("|", 1)[1]
+    body = (
+        _LEADING_STAMP.sub("", body.split("|", 1)[0])
+        + "|"
+        + _LEADING_STAMP.sub("", body.split("|", 1)[1])
     )
     return _EXTRA_SPACE.sub(" ", body).strip().casefold()
 
@@ -467,19 +545,23 @@ def looks_like_article(url: str) -> bool:
         url: Absolute URL.
 
     Returns:
-        True when a path segment begins with digits, which is how these CMSs name articles
-        (``/ka/siaxleebi/politika/139842-slug``).
+        True when the URL carries an article-shaped path or query.
 
     Notes:
-        Measured 2026-11-26: the section page also links to sibling sections (``/ka/siaxleebi/teqnologiebi``),
-        and those were being stored as publications with a category name as their title.
+        Three CMSs name articles with a numeric id in the path; POSTV is WordPress with ``?p=<id>`` in the
+        query, and GPB writes ``/news/<slug>`` with no number at all. The three shapes are recognised together
+        so a listing that links to a sibling section is still dropped.
     """
     from urllib.parse import urlparse
 
-    path = urlparse(url).path
-    # Three shapes measure the same thing: TV Pirveli writes `/139842-slug`, Imedi writes `/484181/slug`, and
-    # Rustavi 2 writes `/ka/news/372678` with nothing after the number.
-    return re.search(r"/\d{3,}(?:-|/|$)", path) is not None
+    parsed = urlparse(url)
+    path = parsed.path
+    if re.search(r"/\d{3,}(?:-|/|$)", path) is not None:
+        return True
+    if re.search(r"(?:^|[?&])p=\d{3,}", parsed.query) is not None:
+        return True
+    # GPB article pages live at `/news/<slug>` with no numeric id; `/news/` alone is the section root.
+    return re.match(r"^/news/.+", path) is not None
 
 
 def parse_sitemap_dates(xml: str) -> dict[str, datetime | None]:
@@ -561,3 +643,203 @@ def dedupe_by_title(items: Iterable[RawItem]) -> tuple[RawItem, ...]:
         seen.add(key)
         kept.append(item)
     return tuple(kept)
+
+
+# DL-3 verdicts a source must carry before ingest proceeds (SPEC-020 FR-1); anything else is refused.
+FEASIBILITY_INGESTIBLE = frozenset({"feasible", "headline-only"})
+
+# POSTV's official domain (SPEC-020 FR-7); ``postv.ge`` does not answer and must be rejected at config load.
+POSTV_OFFICIAL_HOST = "postvmedia.ge"
+
+# The precision attached to a date read from a sitemap ``lastmod`` (SPEC-020 FR-9): it records the last edit,
+# not necessarily the publication (the existing report decision of 2026-11-28).
+SITEMAP_DATE_PRECISION_LABEL = "sitemap lastmod (last edit, not publication)"
+
+
+def is_postv_official_base(base_url: str) -> bool:
+    """Return True when a POSTV base URL uses the official host (SPEC-020 FR-7).
+
+    Args:
+        base_url: Configured base URL.
+
+    Returns:
+        True only for ``postvmedia.ge``; ``postv.ge`` (which does not respond) is False.
+    """
+    from urllib.parse import urlparse
+
+    host = urlparse(base_url).netloc.lower().split(":")[0]
+    return host == POSTV_OFFICIAL_HOST
+
+
+def canonical_url(url: str) -> str:
+    """Return a normalised form of a URL for deduplication (SPEC-020 FR-13).
+
+    Args:
+        url: Absolute URL.
+
+    Returns:
+        Scheme and host lower-cased, the fragment and a default port dropped, one trailing slash removed from
+        the path, and the query preserved verbatim.
+
+    Notes:
+        POSTV's categories all link the same ``?p=<id>`` article, so one article is reachable from several
+        listing pages. The identity is the URL itself, normalised so incidental differences (fragment, case,
+        trailing slash) cannot create a second row.
+    """
+    from urllib.parse import urlsplit, urlunsplit
+
+    scheme, netloc, path, query, _fragment = urlsplit(url)
+    if scheme == "http" and netloc.endswith(":80"):
+        netloc = netloc[:-3]
+    elif scheme == "https" and netloc.endswith(":443"):
+        netloc = netloc[:-4]
+    if len(path) > 1 and path.endswith("/"):
+        path = path[:-1]
+    return urlunsplit((scheme.lower(), netloc.lower(), path, query, ""))
+
+
+def robots_content_hash(text: str) -> str:
+    """Return a stable hash of a robots.txt body, for change detection (SPEC-020 FR-12).
+
+    Args:
+        text: robots.txt content.
+
+    Returns:
+        Hex sha256.
+
+    Notes:
+        Line endings differ across fetches; normalising them makes the hash a statement about the rules rather
+        than the transport, so a spurious newline change does not read as a policy change.
+    """
+    normalised = "\n".join(text.replace("\r\n", "\n").replace("\r", "\n").splitlines())
+    return hashlib.sha256(normalised.encode("utf-8")).hexdigest()
+
+
+# Browsers treat a bare `robots.txt` as a 404; the two share one outcome (allow-all) so a missing file is not
+# mistaken for a block. This sentinel is the hash stored for an absent file, so its later appearance reads as a
+# change.
+ROBOTS_ABSENT_HASH = "absent"
+
+
+def _parse_iso_datetime(raw: str) -> datetime | None:
+    """Parse an ISO-8601 timestamp into a naive UTC datetime, or None.
+
+    Args:
+        raw: Timestamp string, with or without an offset.
+
+    Returns:
+        Naive UTC datetime, or None when the string is not a recognised shape.
+    """
+    for pattern in (
+        "%Y-%m-%dT%H:%M:%S%z",
+        "%Y-%m-%dT%H:%M:%S.%f%z",
+        "%Y-%m-%dT%H:%M:%SZ",
+        "%Y-%m-%dT%H:%M:%S.%fZ",
+        "%Y-%m-%d",
+    ):
+        try:
+            parsed = datetime.strptime(raw.strip(), pattern)
+        except ValueError:
+            continue
+        if parsed.tzinfo is not None:
+            return parsed.astimezone(UTC).replace(tzinfo=None)
+        return parsed
+    return None
+
+
+def _visible_article_date(page: str) -> str:
+    """Return the visible byline text, scoped to the article's own date container when present.
+
+    Args:
+        page: Article HTML.
+
+    Returns:
+        Cleaned text of the article's date container, or the whole page when the container is absent.
+
+    Notes:
+        Formula puts its byline in ``news__inner__images_created`` and lists "similar articles" with their
+        own dates lower down; scoping to that container stops a similar article's date being read as this
+        article's.
+    """
+    match = re.search(
+        r'<div[^>]+class=["\'][^"\']*news__inner__images_created[^"\']*["\'][^>]*>(.*?)</div>',
+        page,
+        re.DOTALL | re.IGNORECASE,
+    )
+    return clean_text(match.group(1)) if match else clean_text(page)
+
+
+def parse_article_date(page: str) -> datetime | None:
+    """Return the article's publication timestamp from the page, or None (SPEC-020 FR-9).
+
+    Args:
+        page: Article HTML.
+
+    Returns:
+        Naive UTC datetime, or None when the page carries no parseable publication date.
+
+    Notes:
+        The outlets differ in how they expose a date, so the function checks several mechanisms in
+        precedence order: the ``article:published_time`` meta tag (POSTV), a JSON-LD ``datePublished``
+        (GPB), a ``<time datetime>`` element, the ``article:modified_time`` meta tag, then a visible
+        Georgian abbreviated byline (Formula). A page with none of these means "no reliable date", which
+        is stored and counted, never guessed.
+    """
+    published = re.search(
+        r'<meta[^>]+(?:property|name)=["\']article:published_time["\'][^>]*content=["\']([^"\']+)["\']',
+        page,
+        re.IGNORECASE,
+    ) or re.search(
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]*(?:property|name)=["\']article:published_time["\']',
+        page,
+        re.IGNORECASE,
+    )
+    if published:
+        parsed = _parse_iso_datetime(published.group(1))
+        if parsed is not None:
+            return parsed
+
+    json_ld = re.search(r'["\']datePublished["\']\s*:\s*["\']([^"\']+)["\']', page)
+    if json_ld:
+        parsed = _parse_iso_datetime(json_ld.group(1))
+        if parsed is not None:
+            return parsed
+
+    time_tag = re.search(r'<time[^>]+datetime=["\']([^"\']+)["\']', page, re.IGNORECASE)
+    if time_tag:
+        parsed = _parse_iso_datetime(time_tag.group(1))
+        if parsed is not None:
+            return parsed
+
+    modified = re.search(
+        r'<meta[^>]+(?:property|name)=["\']article:modified_time["\'][^>]*content=["\']([^"\']+)["\']',
+        page,
+        re.IGNORECASE,
+    ) or re.search(
+        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]*(?:property|name)=["\']article:modified_time["\']',
+        page,
+        re.IGNORECASE,
+    )
+    if modified:
+        parsed = _parse_iso_datetime(modified.group(1))
+        if parsed is not None:
+            return parsed
+
+    return parse_ka_abbrev_date(_visible_article_date(page))
+
+
+def is_browser_user_agent(value: str) -> bool:
+    """Return True when a User-Agent string identifies a browser (SPEC-020 FR-11).
+
+    Args:
+        value: User-Agent string.
+
+    Returns:
+        True for a browser string such as Chrome/Firefox/Safari; False for an honest project UA.
+
+    Notes:
+        SPEC-018 sent browser headers because one site refused a bare client; SPEC-020 overrides that with an
+        honest UA naming the project and a contact. A browser string is rejected at config validation, never sent.
+    """
+    lowered = value.lower()
+    return any(token in lowered for token in ("mozilla/", "applewebkit", "chrome/", "gecko"))

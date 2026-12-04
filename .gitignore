@@ -49,3 +49,6 @@ pip-unpack-*/
 Thumbs.db
 .idea/
 .vscode/
+
+.opencode/
+opencode.json

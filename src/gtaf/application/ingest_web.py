@@ -13,20 +13,34 @@ from datetime import UTC, date, datetime
 from typing import Protocol
 
 from gtaf.domain.web import (
+    FEASIBILITY_INGESTIBLE,
+    ROBOTS_ABSENT_HASH,
+    HttpBlockedError,
     RawItem,
+    RequestTimeoutError,
+    SiteDownError,
+    WebFetchError,
     WebSource,
     body_fingerprint,
+    canonical_url,
     dedupe_by_title,
     dedupe_key,
     extract_excerpt,
     looks_like_article,
     newest_first,
+    parse_article_date,
     parse_listing,
     parse_rss,
     parse_sitemap,
     parse_sitemap_dates,
     publication_id,
+    robots_content_hash,
 )
+
+# SPEC-020 Defaults: these are proposals George may change at approval, recorded here so the flag and the cap
+# are one named value rather than a magic number in the loop.
+MIN_YIELD_PCT = 40.0
+DEFAULT_MAX_PAGES = 200
 
 
 class Source(Protocol):
@@ -51,6 +65,10 @@ class Fetcher(Protocol):
         """Return whether robots.txt permits the URL."""
         ...
 
+    def robots_text(self, url: str) -> str | None:
+        """Return the raw robots.txt body for a URL's origin, or None when absent."""
+        ...
+
 
 class PublicationStore(Protocol):
     """Persistence for publications."""
@@ -63,9 +81,53 @@ class PublicationStore(Protocol):
         """Write a publication's timestamp; returns rows written."""
         ...
 
+    def undated_publication_urls(self, *, source_id: str) -> tuple[tuple[str, str], ...]:
+        """Return ``(publication_id, url)`` for stored publications that have no date."""
+        ...
+
     def duplicate_by_body(self, *, source_id: str, body_hash: str, url: str) -> str | None:
         """Return an existing publication with the same body text, if any."""
         ...
+
+    def record_source_run(
+        self,
+        *,
+        source_id: str,
+        robots_hash: str | None = None,
+        coverage_from: date | None = None,
+        yield_pct: float | None = None,
+    ) -> None:
+        """Update a source's ingest bookkeeping columns."""
+        ...
+
+
+def compute_yield(discovered: int, with_text: int) -> float | None:
+    """Return the per-run yield as a percentage, or None when nothing was discovered (SPEC-020 FR-6).
+
+    Args:
+        discovered: Publications the discovery step found.
+        with_text: Of those, how many had retrievable body text.
+
+    Returns:
+        ``with_text / discovered * 100``, or None when ``discovered`` is zero.
+    """
+    if discovered <= 0:
+        return None
+    return with_text / discovered * 100.0
+
+
+def is_low_yield(yield_pct: float | None, *, min_pct: float = MIN_YIELD_PCT) -> bool:
+    """Return True when a yield is below the low-yield threshold (SPEC-020 FR-6).
+
+    Args:
+        yield_pct: Computed yield, or None when nothing was discovered.
+        min_pct: Threshold; a yield strictly below it is "low".
+
+    Returns:
+        True only for a measured yield below the threshold — a source with nothing to measure is not
+        "low", it is "empty", and is reported differently.
+    """
+    return yield_pct is not None and yield_pct < min_pct
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +141,19 @@ class IngestResult:
         blocked_by_robots: URLs skipped because robots.txt disallowed them.
         failed: Pages that could not be fetched.
         with_text: Publications whose body text was retrieved.
+        duplicates: Publications skipped because their body already existed under another URL.
+        refused: True when the DL-3 verdict forbids ingest (FR-1).
+        refused_reason: The stored verdict, when refused.
+        robots_changed: True when the robots.txt hash differs from the stored one (FR-12).
+        robots_action: ``halt`` for Formula (ask George), ``honour`` for every other outlet.
+        stopped: True when an HTTP block or timeout ended this source's run (FR-10).
+        stopped_reason: The block that ended the run.
+        skipped: True when the site could not be reached (FR-10).
+        skipped_reason: The transport reason.
+        undated: Publications stored with no reliable date (FR-9).
+        earliest_date: Earliest publication date reached this run (FR-8).
+        yield_pct: ``with_text / discovered``, or None when nothing was discovered (FR-6).
+        low_yield: True when the yield is below ``min_yield_pct``.
     """
 
     source_id: str
@@ -88,6 +163,18 @@ class IngestResult:
     failed: int
     with_text: int
     duplicates: int = 0
+    refused: bool = False
+    refused_reason: str | None = None
+    robots_changed: bool = False
+    robots_action: str | None = None
+    stopped: bool = False
+    stopped_reason: str | None = None
+    skipped: bool = False
+    skipped_reason: str | None = None
+    undated: int = 0
+    earliest_date: date | None = None
+    yield_pct: float | None = None
+    low_yield: bool = False
 
 
 def backfill_dates(source: WebSource, fetcher: Fetcher, store: PublicationStore) -> int:
@@ -113,9 +200,38 @@ def backfill_dates(source: WebSource, fetcher: Fetcher, store: PublicationStore)
     for url, published_at in dates.items():
         if published_at is None or not looks_like_article(url):
             continue
-        written += store.set_publication_date(
-            publication_id(source.source_id, url), published_at
-        )
+        written += store.set_publication_date(publication_id(source.source_id, url), published_at)
+    return written
+
+
+def redate_undated(source: WebSource, fetcher: Fetcher, store: PublicationStore) -> int:
+    """Fill missing publication dates by re-fetching each undated article page (SPEC-020 FR-9 repair).
+
+    Args:
+        source: Configured source.
+        fetcher: Page fetcher, honouring robots and the caller's rate limit.
+        store: Publication persistence.
+
+    Returns:
+        Number of dates written.
+
+    Notes:
+        The article date lives in the page's metadata or visible byline, not in the stored excerpt, so a row
+        ingested before the date parsers existed must be re-fetched once. Only rows whose ``published_at`` is
+        still NULL are touched, and a disallowed URL is never requested.
+    """
+    undated = store.undated_publication_urls(source_id=source.source_id)
+    written = 0
+    for pub_id, url in undated:
+        if not fetcher.allowed(url):
+            continue
+        try:
+            page = fetcher.get(url)
+        except WebFetchError:
+            continue
+        published_at = parse_article_date(page)
+        if published_at is not None:
+            written += store.set_publication_date(pub_id, published_at)
     return written
 
 
@@ -158,16 +274,11 @@ def discover(
             and (
                 start is None
                 or end is None
-                or (
-                    published_at is not None
-                    and start <= published_at.date() <= end
-                )
+                or (published_at is not None and start <= published_at.date() <= end)
             )
         ]
         chosen = newest_first(wanted, limit=limit)
-        return tuple(
-            RawItem(url=url, title="", published_at=dates.get(url)) for url in chosen
-        )
+        return tuple(RawItem(url=url, title="", published_at=dates.get(url)) for url in chosen)
 
     if not fetcher.allowed(source.listing_url):
         return ()
@@ -180,9 +291,7 @@ def discover(
         urls = parse_sitemap(body, base_url=source.base_url, pattern=pattern)
         items = tuple(RawItem(url=url, title="") for url in urls)
     else:
-        items = parse_listing(
-            body, base_url=source.base_url, link_pattern=source.link_pattern
-        )
+        items = parse_listing(body, base_url=source.base_url, link_pattern=source.link_pattern)
     # A listing also links to sibling sections; only article URLs are publications.
     items = tuple(item for item in items if looks_like_article(item.url))
     return dedupe_by_title(items)[:limit]
@@ -198,6 +307,7 @@ def ingest_source(
     sitemap: bool = False,
     start: date | None = None,
     end: date | None = None,
+    max_pages: int = DEFAULT_MAX_PAGES,
 ) -> IngestResult:
     """Ingest one source.
 
@@ -207,28 +317,133 @@ def ingest_source(
         store: Publication persistence.
         limit: Maximum publications to process.
         now: Fetch timestamp, injectable for tests.
+        sitemap: Backfill from the source sitemap instead of its listing page.
+        start: First day to include, for a windowed sitemap backfill.
+        end: Last day to include.
+        max_pages: Hard cap on pages fetched per source per run (FR-10).
 
     Returns:
-        Counts for the run.
+        Counts and status for the run.
 
     Notes:
-        When a source is configured ``headline``, its article pages are never requested — the access mode is a
-        permission decision recorded in the database, not a performance tweak.
+        A source whose ``feasibility_verdict`` is not ``feasible`` or ``headline-only`` is refused before any
+        request (FR-1). A ``headline`` source never has its article pages requested (D-034 §6).
     """
     moment = now or datetime.now(UTC).replace(tzinfo=None)
-    items = discover(source, fetcher, limit=limit, sitemap=sitemap, start=start, end=end)
+
+    if source.feasibility_verdict not in FEASIBILITY_INGESTIBLE:
+        return IngestResult(
+            source_id=source.source_id,
+            discovered=0,
+            stored=0,
+            blocked_by_robots=0,
+            failed=0,
+            with_text=0,
+            refused=True,
+            refused_reason=source.feasibility_verdict,
+        )
+
+    robots_changed = False
+    robots_action: str | None = None
+    try:
+        raw = fetcher.robots_text(source.listing_url or source.base_url)
+    except WebFetchError:
+        raw = None
+    current_hash = robots_content_hash(raw) if raw is not None else ROBOTS_ABSENT_HASH
+    if source.robots_hash is not None and source.robots_hash != current_hash:
+        robots_changed = True
+        robots_action = "halt" if source.source_id == "formula" else "honour"
+        if robots_action == "halt":
+            # FR-12: a Formula robots change halts ingest and asks George; the new hash is not recorded yet.
+            return IngestResult(
+                source_id=source.source_id,
+                discovered=0,
+                stored=0,
+                blocked_by_robots=0,
+                failed=0,
+                with_text=0,
+                robots_changed=True,
+                robots_action="halt",
+            )
+    store.record_source_run(source_id=source.source_id, robots_hash=current_hash)
+
+    try:
+        items = discover(source, fetcher, limit=limit, sitemap=sitemap, start=start, end=end)
+    except HttpBlockedError as exc:
+        return IngestResult(
+            source_id=source.source_id,
+            discovered=0,
+            stored=0,
+            blocked_by_robots=0,
+            failed=0,
+            with_text=0,
+            stopped=True,
+            stopped_reason=str(exc),
+            robots_changed=robots_changed,
+            robots_action=robots_action,
+        )
+    except RequestTimeoutError as exc:
+        return IngestResult(
+            source_id=source.source_id,
+            discovered=0,
+            stored=0,
+            blocked_by_robots=0,
+            failed=0,
+            with_text=0,
+            stopped=True,
+            stopped_reason=str(exc),
+            robots_changed=robots_changed,
+            robots_action=robots_action,
+        )
+    except SiteDownError as exc:
+        return IngestResult(
+            source_id=source.source_id,
+            discovered=0,
+            stored=0,
+            blocked_by_robots=0,
+            failed=0,
+            with_text=0,
+            skipped=True,
+            skipped_reason=str(exc),
+            robots_changed=robots_changed,
+            robots_action=robots_action,
+        )
+    except WebFetchError as exc:
+        return IngestResult(
+            source_id=source.source_id,
+            discovered=0,
+            stored=0,
+            blocked_by_robots=0,
+            failed=0,
+            with_text=0,
+            skipped=True,
+            skipped_reason=str(exc),
+            robots_changed=robots_changed,
+            robots_action=robots_action,
+        )
 
     stored = 0
     blocked = 0
     failed = 0
     with_text = 0
     duplicates = 0
+    undated = 0
+    pages = 1  # the discovery request already happened
+    earliest: date | None = None
+    stopped = False
+    stopped_reason: str | None = None
+    skipped = False
+    skipped_reason: str | None = None
 
     for item in items:
+        if pages >= max_pages:
+            break
+        canonical = canonical_url(item.url)
         title = item.title
         excerpt = ""
         digest: str | None = None
         chars = 0
+        published_at = item.published_at
 
         if source.access_mode != "headline":
             if not fetcher.allowed(item.url):
@@ -236,7 +451,17 @@ def ingest_source(
                 continue
             try:
                 page = fetcher.get(item.url)
-            except Exception:  # noqa: BLE001 - one dead page must not sink the run
+                pages += 1
+            except HttpBlockedError as exc:
+                stopped, stopped_reason = True, str(exc)
+                break
+            except RequestTimeoutError as exc:
+                stopped, stopped_reason = True, str(exc)
+                break
+            except SiteDownError as exc:
+                skipped, skipped_reason = True, str(exc)
+                break
+            except WebFetchError:
                 failed += 1
                 continue
             excerpt = extract_excerpt(page)
@@ -247,7 +472,7 @@ def ingest_source(
                 chars = len(excerpt)
                 with_text += 1
                 duplicate = store.duplicate_by_body(
-                    source_id=source.source_id, body_hash=digest, url=item.url
+                    source_id=source.source_id, body_hash=digest, url=canonical
                 )
                 if duplicate:
                     # Republished under a second URL: storing it twice would double one opinion's weight
@@ -255,15 +480,22 @@ def ingest_source(
                     duplicates += 1
                     continue
             if not title:
-                title = _title_from_page(page, fallback=item.url)
+                title = _title_from_page(page, fallback=canonical)
+            if published_at is None:
+                published_at = parse_article_date(page)
+
+        if published_at is None:
+            undated += 1
+        elif earliest is None or published_at.date() < earliest:
+            earliest = published_at.date()
 
         created = store.upsert_publication(
             (
-                publication_id(source.source_id, item.url),
+                publication_id(source.source_id, canonical),
                 source.source_id,
-                item.url,
+                canonical,
                 title,
-                item.published_at,
+                published_at,
                 item.programme,
                 excerpt,
                 digest,
@@ -273,6 +505,9 @@ def ingest_source(
         )
         stored += created
 
+    yield_pct = compute_yield(len(items), with_text)
+    store.record_source_run(source_id=source.source_id, coverage_from=earliest, yield_pct=yield_pct)
+
     return IngestResult(
         source_id=source.source_id,
         discovered=len(items),
@@ -281,6 +516,16 @@ def ingest_source(
         failed=failed,
         with_text=with_text,
         duplicates=duplicates,
+        robots_changed=robots_changed,
+        robots_action=robots_action,
+        stopped=stopped,
+        stopped_reason=stopped_reason,
+        skipped=skipped,
+        skipped_reason=skipped_reason,
+        undated=undated,
+        earliest_date=earliest,
+        yield_pct=yield_pct,
+        low_yield=is_low_yield(yield_pct),
     )
 
 
@@ -314,6 +559,7 @@ def ingest_all(
     sitemap: bool = False,
     start: date | None = None,
     end: date | None = None,
+    max_pages: int = DEFAULT_MAX_PAGES,
 ) -> tuple[IngestResult, ...]:
     """Ingest every active source.
 
@@ -325,13 +571,21 @@ def ingest_all(
         sitemap: Backfill from each source's sitemap.
         start: First day to include, for a windowed sitemap backfill.
         end: Last day to include.
+        max_pages: Hard cap on pages fetched per source per run (FR-10).
 
     Returns:
         One result per source.
     """
     return tuple(
         ingest_source(
-            source, fetcher, store, limit=limit, sitemap=sitemap, start=start, end=end
+            source,
+            fetcher,
+            store,
+            limit=limit,
+            sitemap=sitemap,
+            start=start,
+            end=end,
+            max_pages=max_pages,
         )
         for source in sources
     )

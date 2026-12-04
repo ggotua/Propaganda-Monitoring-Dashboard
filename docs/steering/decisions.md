@@ -1948,3 +1948,55 @@ until George approves it. The five "waiting for George" items are listed in `doc
 reopens broadcast collection, in which case D-034 §2's "while blocked" condition returns and the
 primary/secondary split is re-argued.
 
+---
+
+## D-048: Six outlet leanings recorded; Formula full-text ingest permitted; Analysis Brief v2.0 approved
+
+Status: Accepted (2026-12-03). Recorded by the agent at George's direction. The leanings are George's
+editorial judgements (the owner's), not the agent's; the agent recorded them without deciding them.
+
+Context: three questions from the SPEC-021 waiting list were open to George: the leaning for Rustavi 2,
+POSTV, GPB and Formula (D-046 left Rustavi 2 unassigned, and the SPEC-021 DL-3 feasibility table left
+POSTV, GPB and Formula unrecorded); the Formula `robots.txt` `Disallow: /news/%` ambiguity; and the
+Analysis Brief v2.0. George resolved all three on 2026-12-03.
+
+Decision:
+
+1. **Outlet leanings — George's editorial judgement:**
+
+   | Outlet | Leaning |
+   |---|---|
+   | Imedi | pro-government (existing) |
+   | TV Pirveli | opposition (existing) |
+   | Rustavi 2 | pro-government |
+   | POSTV | pro-government |
+   | GPB (1tv.ge) | pro-government |
+   | Formula | opposition |
+
+   Rustavi 2's `leaning_assigned` flag may become `true` once SPEC-020 implements the field; recorded here
+   so the implementation can set it without a further decision.
+
+2. **Formula `robots.txt`.** George decides that `Disallow: /news/%` does not cover article pages at
+   `/News/<id>`. Full-text ingest of `/News/<id>` is permitted. This supersedes D-034 §6 "Formula starts
+   headline-only". Conditions:
+   - obey every other `robots.txt` line literally (`/tag`, `/video/%`, `/?m=46&kw`, `/index.php?m=46&kw`);
+   - at least 2 s between requests;
+   - re-read `robots.txt` at every ingest;
+   - stop and ask George if `robots.txt` changes.
+
+3. **Analysis Brief v2.0** was approved by George on 2026-12-03.
+
+Rejected:
+- **A pooled pro-vs-opposition share.** With four pro-government outlets and two opposition, one pooled
+  share averages the majority side and hides the 4:2 imbalance; comparisons stay per outlet, or per side
+  with the outlet counts shown.
+- **The agent assigning any leaning.** Leanings are editorial judgements and remain George's; the agent
+  only records them.
+
+Consequences: the six outlets now split **four pro-government (Imedi, Rustavi 2, POSTV, GPB) against two
+opposition (TV Pirveli, Formula)**, so side comparisons must be per outlet, or per side with outlet counts
+shown — never a pooled share that hides the 4:2 imbalance. Formula moves from headline-only to full text
+subject to the conditions above. SPEC-020 implements the new outlets, their leanings, and Rustavi 2's
+leaning; it stays in `planning` until George approves it. Revisit if: Formula objects to full-text ingest,
+or its `robots.txt` is clarified.
+
