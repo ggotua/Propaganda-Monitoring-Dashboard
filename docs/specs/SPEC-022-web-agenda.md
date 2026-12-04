@@ -644,11 +644,30 @@ corpus.
 
 ## Implementation Status
 
-STATUS: **DRAFT (revised 2026-12-04)** — `SPEC-022.status` is `planning`, awaiting George's approval.
-Nothing here authorises implementation and no code or migration exists. George's answers to §16 are
-recorded: thresholds provisional and re-checked after the backfill, G3 as written, body backfill
-authorised at 2 s including Formula full text, no pooled cohort share, republished copy kept with a
-duplication rate. The tables in §1 and §8 are an **illustrative pre-backfill snapshot** of the
-stored-corpus counts from `docs/STATUS.md`; the run computes per-outlet window counts and the
-reachability of `MIN_TOPIC_PUBLICATIONS` from the corpus at run time.
+STATUS: **IMPLEMENTED, with two gates left to the human** (2026-12-04). `SPEC-022.status` reads
+`approved`; that approval was given by George (commit `docs(spec): approve SPEC-022 web agenda (George)`),
+and every answer in §16 stands as recorded there.
+
+| §18 task | State |
+|---|---|
+| 1. Body cache (`ingest-web` writes `data/web-body/<id>.txt`) | done — `infrastructure/web_body_cache.py`, git-ignored, cache hit/miss tested |
+| 2. Backfill command + reachability report | command done (`gtaf ingest-web --bodies`, 2 s per source); **report not measured** — see `docs/WEB-TOPIC-EVAL.md` §2 |
+| 3. `domain/agenda.py` pure functions, E1–E9, E17–E23, E30–E36 | done — no database, no model |
+| 4. Migration `018_web_topics.sql` + store methods + round-trip | done — `web_topics`, `web_topic_metrics`, `web_topic_outlet_metrics`, FK and CHECK covered by tests |
+| 5. Web topic adapter, `EMBED_STRATEGY`, `spikes/web_topic_eval.py` | adapter and switch done; **§4.3 measurement not run** (needs the backfilled corpus) |
+| 6. `application/agenda.py` + `gtaf agenda` (fit, write, print, refuse) | done — E1–E3, E7–E9 refusal paths tested |
+| 7. Labels (ka + en) + cross-vendor validation, `agenda.label` / `agenda.validated` | done — §10 two-line reply, NULL on an unparsable reply, E26/E27 sample floor |
+| 8. `gtaf agenda-shares --week` (read-only, own denominators, no pooling) | done — E20–E23, E36 |
+| 9. Coherence-sample writer → `docs/WEB-TOPIC-COHERENCE.md` → G3 handover | done — `presentation/agenda_md.py` + `--coherence-out`; the file states `G3 status: PENDING` |
+| 10. Gates and docs | `ruff`, `mypy`, `pytest` green; `docs/WEB-TOPIC-EVAL.md` written; this table and `STATUS.md` updated |
+
+**Two gates are George's, and neither is recorded here:**
+
+1. **The §4.3 measurement.** `EMBED_STRATEGY = "title_lead"` and `FIT_SAMPLE = "pooled"` are provisional
+   values, not results: the measurement that settles them needs the backfilled body corpus and the live
+   sites. No figure may be published as if the choice were measured until `docs/WEB-TOPIC-EVAL.md` §4–§5
+   are filled in and a `decisions.md` entry records the winner (§4.3 step 6).
+2. **G3.** The coherence sample is written by every fit; the verdict, per topic and for the whole run, is
+   George's and is recorded as a `decisions.md` entry. Until then FR-19 holds: the web report presents no
+   topic figure as a finding.
 
