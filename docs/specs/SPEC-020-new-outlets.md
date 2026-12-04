@@ -6,7 +6,7 @@ Rigor tier:   Structured
 Priority:     P0 — widens coverage back to the six channels (D-047)
 Status:       See `SPEC-020.status`. This line is for human reference only.
 Dependencies: SPEC-018 (web corpus + `sources` schema), SPEC-021 DL-3 (`docs/SOURCE-FEASIBILITY.md`)
-Related docs: D-047 (pivot), D-046 (leaning unassigned), D-048 (leanings + Formula robots), `docs/SOURCE-FEASIBILITY.md` (2026-12-01)
+Related docs: D-047 (pivot), D-046 (leaning unassigned), D-048 (leanings + Formula robots), D-049 (GPB's feed as its FR-8 mechanism), `docs/SOURCE-FEASIBILITY.md` (2026-12-01), `docs/COVERAGE-REPORT1.md` (2026-12-04)
 
 ---
 
@@ -73,11 +73,18 @@ leaning.
   | Outlet | Discovery back to 2026-10-01 | Request cap |
   |---|---|---|
   | POSTV | bounded `?p=<id>` ranges (no RSS; no paginated archive measured) | `max_pages_per_source_per_run` |
-  | GPB | archive pages (`/arqivi/`) and category sections (`/akhali-ambebi/<category>/`) | `max_pages_per_source_per_run` |
+  | GPB | the outlet's own `witv/posts` offset feed (**D-049**; it supersedes "archive pages (`/arqivi/`) and category sections (`/akhali-ambebi/<category>/`)", neither of which paginates) | `max_pages_per_source_per_run` |
   | Formula | category pagination (`/Category/All` → `/News/<id>`) | `max_pages_per_source_per_run` |
 
   WHEN an outlet cannot reach 2026-10-01, THE SYSTEM SHALL record the earliest date reached (`coverage_from`) and
   the report SHALL state the gap. Never fill a gap by guessing.
+
+  **The GPB row was amended by D-049 (2026-12-04).** The archive/category mechanism this row originally named
+  cannot reach 2026-10-01 — measured, `/arqivi/` is a category index with no direct article links,
+  `/akhali-ambebi/page/N/` re-serves one page, the sitemaps return HTTP 500, the date archives return 404, and
+  `wp/v2/news` returns 404 — while the feed the outlet's own markup declares (`wp-json/witv/posts`, twelve items
+  per offset, `post_date_gmt` on every item) does. George accepted the substitution; the requirement's *intent* (a
+  bounded, polite, resumable walk back to the window start) is unchanged.
 - **FR-9** THE SYSTEM SHALL record `published_at` from a named per-outlet source and SHALL store its precision; the
   precedence is (a) an article meta publication tag where the page exposes one, (b) the sitemap `lastmod`, (c) the
   listing time — following the existing decision that a sitemap date records the last edit, not necessarily the
@@ -213,10 +220,10 @@ date from the page (meta `article:published_time` for POSTV, JSON-LD `datePublis
 | GPB | 25 | 100 % (smoke run) | 2026-12-02 07:50 UTC | **reachable** — `witv/posts` feed (offset walk) |
 | Formula | 18 | 100 % (smoke run) | 2026-12-02 16:00 UTC | **reachable** — `/Category/All` load-more |
 
-Yield is the recorded smoke-run value (`limit=20`, every discovered listing item stored full text). The earliest
-date is the listing/smoke result only: the FR-8 backfill has not yet been executed, so no outlet has actually been
-walked back to 2026-10-01 yet. The reachability column reports whether the outlet *exposes* a mechanism that can
-get there, with the evidence below.
+Both columns of the earliest date and the reachability verdict are the **pre-backfill** state (measured 2026-12-04,
+before the walks ran) and are kept as the redate record; the walks have since completed — see *Corpus state after the
+FR-8 backfill* below. The smoke-run yield shown there does not survive in the database: `sources.yield_pct` is NULL
+for every source today (see the FR-6 note below).
 
 ### FR-8 backfill reachability evidence
 
@@ -239,17 +246,36 @@ get there, with the evidence below.
   **This substitutes a mechanism for FR-8's GPB row.** The row names "archive pages (`/arqivi/`) and category
   sections (`/akhali-ambebi/<category>/`)", and neither paginates — the archive is a category index and the category
   sections re-serve the same first page. The feed is the outlet's own published interface (declared in its own
-  markup), which is why the backfill walk uses it; George may veto the substitution.
+  markup), which is why the backfill walk uses it. **Accepted by George on 2026-12-04 (D-049); the substitution is
+  no longer outstanding for veto.**
 - **Formula — reachable via `/Category/All` "load more".** The listing carries
   `<button class="news-load-more" data-row="16" data-all="121001">`; its AJAX endpoint is
   `index.php?module=news_category&category=all&row=<N>`. Probe: `row=16 → 2026-12-03`, `row=1500 → 2026-08-28`
   (articles `News/134087`…). With 121,001 articles total, 2026-10-01 falls around `row≈900`.
 
-**Backfill implemented, walks running.** All three outlets now have a resumable walk in
+**Backfill implemented and completed.** All three outlets have a resumable walk in
 `src/gtaf/application/backfill.py` (`postv-id`, `formula-load-more`, `gpb-feed`), driven by
 `gtaf ingest-web --backfill --source <id> --max-requests <n>` with a cursor in `data/backfill/<id>.json`. At the
 politeness floor of one request per two seconds the walks are hours long — POSTV alone is one request per post id
-across ~5,600 ids, and the 2 s floor cannot be traded for speed — so they run in `--max-requests`-bounded chunks
-and resume from the cursor. `docs/COVERAGE-REPORT1.md` (the 2026-10-01 … 2026-11-30 six-outlet table) is written
-from the completed walks; until a cursor says `complete`, a table drawn from the database would describe the
-backfill's progress rather than the outlets' coverage.
+across ~5,600 ids, and the 2 s floor cannot be traded for speed — so they ran in `--max-requests`-bounded chunks and
+resumed from their cursors.
+
+### Corpus state after the FR-8 backfill (2026-12-04)
+
+All three cursors report `complete`:
+
+| Outlet | Mechanism | Cursor `next_position` | Requests spent | `coverage_from` | Earliest `published_at` | Stored publications |
+|---|---|---|---|---|---|---|
+| POSTV | `postv-id` | 20542 | 5,658 | 2026-09-30 | 2026-09-30 07:34 | 2,247 |
+| GPB | `gpb-feed` | 5904 | 6,556 | 2026-09-30 | 2026-09-30 16:38 | 5,876 |
+| Formula | `formula-load-more` | 1012 | 1,078 | 2026-09-29 | 2026-09-29 12:06 | 976 |
+
+Each outlet reached the window start with margin (2026-09-29 … 2026-09-30), so FR-8's gap clause is not triggered for
+any of them: none needs a `coverage_from` gap statement. The corpus now holds **10,847 publications**; the
+2026-10-01 … 2026-11-30 window holds **10,239** of them across all nine sources — including the six that were never
+backfilled (Imedi, TV Pirveli, Rustavi 2 and the three independents), whose stored coverage starts in November.
+Per-week counts, the thin-week flag and the caveats are in `docs/COVERAGE-REPORT1.md`.
+
+**FR-6's yield is not recorded.** `sources.yield_pct` is NULL for all nine sources, before and after the walks: a
+backfill run stores publications and does not compute discovered-versus-stored yield. The body-text share in the
+coverage report is a different measure (an excerpt exists at all) and must not be read as yield.
