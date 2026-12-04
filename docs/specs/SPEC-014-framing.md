@@ -142,8 +142,13 @@ nothing below claims an outcome the gates did not produce.
 | CLI | `gtaf framing`, `gtaf frame-validate` | `test_cli_refuses_a_run_the_budget_cannot_afford` |
 
 Gates on that branch: `ruff check .` clean, `ruff format --check` clean for every touched file, `pytest` 444 passed
-with `tests/test_app.py` ignored (`streamlit` is not installed in the venv; pre-existing). `mypy` reports one
-pre-existing error in `presentation/app.py:32` (untouched by this work: `st.stop()` is not typed `NoReturn`).
+with `tests/test_app.py` ignored, and `mypy` reporting one error in `presentation/app.py:32`.
+
+**Both of those were environment gaps, not code defects, and they are closed (2026-04-12).** `streamlit` was
+imported by `presentation/app.py` but absent from `requirements.lock`, so the file could not be collected and mypy
+saw `st.stop()` as an untyped call — hence the `_open_read_only` implicit-return error. `streamlit==1.68.0` and its
+21 transitive dependencies are now pinned in the lock; with the declared stack installed, `mypy` reports
+`Success: no issues found in 61 source files` and `tests/test_app.py` passes (5 tests). No source line changed.
 
 ### Dependency gap that must be closed before this stage can run on real data
 
