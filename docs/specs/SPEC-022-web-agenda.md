@@ -40,7 +40,14 @@ Three design decisions carry the spec:
    a new run with a new `method_version`, because a topic model's clusters are not stable objects across
    corpus growth (§15, risk 1).
 
-### Volume at hand (measured, `docs/STATUS.md`, 2026-12-04)
+### Volume at hand — an illustrative *pre-backfill* snapshot (`docs/STATUS.md`, 2026-12-04)
+
+> **Illustrative only.** The table below is a point-in-time snapshot taken *before* the body backfill
+> (§4.4). It is here to show the shape of the corpus — two large outlets, four small ones, a 4:2 leaning
+> split — and **no figure in this spec is computed from it**. The stage reads the corpus and computes the
+> numbers at run time (§7 FR-6, FR-20): every outlet's publication count over the window, its with-body
+> count, and the reachability of SPEC-014's `MIN_TOPIC_PUBLICATIONS`. Each row below is replaced by a
+> measured row on the first run, and the whole table is re-checked once the backfill completes (§16).
 
 | Outlet | Leaning (D-048) | Publications stored | Share of corpus |
 |---|---|---|---|
@@ -57,11 +64,12 @@ Two facts in that table drive requirements and must not be smoothed away:
 
 - **The leaning split is 4:2 and the volume split is 1,029 : 688.** Any pooled "pro-government vs
   opposition" share would be Imedi's share with a cohort label on it. §9 forbids the pooled figure.
-- **Four outlets carry 16–25 publications each.** A topic model fitted on 1,807 publications will find
-  topics for the two large outlets and assign the small ones to whatever few topics match, or to
-  outliers. The per-outlet outlier rate is therefore a *reported* figure (§7 FR-6), and an outlet whose
-  entire window is smaller than one topic's floor is a fact about coverage, not a finding about the
-  outlet.
+- **Four outlets carry a few dozen publications each, against more than a thousand for the largest.** A
+  single model fitted on the pooled corpus will find topics for the two large outlets and assign the
+  small ones to whatever few topics match, or to outliers. The per-outlet outlier rate is therefore a
+  *reported* figure (§7 FR-6), and an outlet whose entire window is smaller than one topic's floor is a
+  fact about coverage, not a finding about the outlet. Which outlets those are is measured at run time
+  from the per-outlet window counts, not read off the snapshot above.
 
 The success test is one sentence: *a reader can see, for a named week and a named outlet, how many
 publications carried each topic, out of how many publications that outlet stored that week, with the
@@ -157,9 +165,20 @@ topics?* Protocol, recorded in `docs/WEB-TOPIC-EVAL.md`:
    assignments has not improved the model, it has moved the noise.
 4. **Read the labels.** The 20-topic coherence sample (§10) is inspected under the winning strategy for
    the format-cluster failure of §4.2.2.
-5. **Record the decision.** The winner and all numbers go into `docs/WEB-TOPIC-EVAL.md` and a
-   `decisions.md` entry; the losing strategies stay in the document with their numbers.
-   `EMBED_STRATEGY` is the single switch, in `application/methods.py` beside `ACTIVE_SEG_METHOD`.
+5. **Compare a balanced fit with the unbalanced one.** The corpus is uneven (§1), so a pooled fit is
+   largely the vocabulary of the largest outlet. Fit the winning strategy **twice**: (a) *unbalanced* —
+   every publication with a body; (b) *balanced* — a sample with an **equal cap per outlet**
+   (`FIT_BALANCED_CAP`, §5), taking each outlet's most recent publications up to the cap, and then
+   assign **all** publications against the fitted model. Compare the two on **outlier rate per outlet**
+   and **assignment stability** (the share of publications whose topic assignment is identical between
+   the two fits). Neither is automatically better: a balanced fit can lift a small outlet's coverage at
+   the cost of moving a large outlet's assignments, and a fit that reshuffles assignments without
+   reducing outliers per outlet has moved noise, not improved the model. The winner — and the cap it
+   used — is recorded in `docs/WEB-TOPIC-EVAL.md` and a `decisions.md` entry. `FIT_SAMPLE` is the single
+   switch, in `application/methods.py` beside `ACTIVE_SEG_METHOD` and `EMBED_STRATEGY`.
+6. **Record the decision.** The winning strategy, the winning fit sample and all numbers go into
+   `docs/WEB-TOPIC-EVAL.md` and a `decisions.md` entry; the losing options stay in the document with
+   their numbers. `EMBED_STRATEGY` is the single switch for the text, in `application/methods.py`.
 
 `title_only` (S3) is fitted **as a control only**. It never writes `publication_topics`: D-042 already
 established that labelling a publication from its title measures the headline, not the article.
@@ -171,30 +190,38 @@ redistributed*. That cache was never built: `publications` stores `excerpt`, `bo
 `body_chars`, and the body itself is discarded at ingest. **A topic fit on titles alone is refused
 (§4.3, D-042), so the cache is this stage's dependency and this stage builds it.**
 
-- `gtaf ingest-web` writes each retrieved body to `data/web-body/<publication_id>.txt` (git-ignored,
-  alongside `data/raw`), once, and never redistributes it.
-- **Backfill is a first-class task, not a footnote.** The 1,807 publications already stored have no
-  cached body. Recovering them means re-requesting article pages under SPEC-018's rules — `robots.txt`
-  honoured, at most one request per second per source, never a disallowed path — so the backfill is
-  bounded, logged, and reports a count of bodies it could **not** recover (page gone, blocked,
-  headline-only source, no body on the page). Formula is headline-only (D-048 condition); its
-  publications cannot enter a fit at all, and that is a stated limitation (§9), not an omission.
+- `gtaf ingest-web` writes each retrieved body to `data/web-body/<publication_id>.txt` (git-ignored —
+  listed in `.gitignore` alongside `data/raw`), once, and never redistributes it.
+- **Backfill is a first-class task, not a footnote.** The publications already stored when this spec was
+  drafted have no cached body. Recovering them means re-requesting article pages under SPEC-018's rules
+  and SPEC-020 FR-5 — `robots.txt` honoured, **at least 2 s between requests per source**, never a
+  disallowed path — so the backfill is bounded, logged, and reports a count of bodies it could **not**
+  recover (page gone, blocked, no body on the page).
+- **Formula is full text, like every other outlet.** D-048 permits article pages at `/News/<id>` (capital
+  `N`, which `Disallow: /news/%` does not cover) and supersedes D-034's decision to start Formula with
+  headlines only. Formula bodies enter this cache, this fit and the framing gate exactly as the other
+  outlets' do, at the same 2 s rate; where the backfill cannot recover a body, Formula is counted like
+  any other outlet (FR-5, FR-6).
 - A publication without a cached body is **left without a topic**, counted, and reported
   (`body_coverage`). It is not guessed from its title and it is not silently dropped.
 
 ## 5. Configuration
 
 Proposed values. Every one is a policy knob: George may change any of them at approval, and after that
-changing one is an Ask-First act (§3).
+changing one is an Ask-First act (§3). All of them are **provisional**: each is re-checked against the
+per-outlet counts the first real run measures and again once the body backfill completes (§16, answer 1),
+and no rationale below depends on a snapshot number.
 
 | Parameter | Proposed | Why this number |
 |---|---|---|
-| `MIN_TOPIC_SIZE_WEB` | **25** | SPEC-007 used 15 for 2,355 short segments. Web publications are longer and more heterogeneous, and 1,807 is a smaller pool of units, so a cluster must be bigger before it is a topic rather than a coincidence. |
-| `MIN_PUBLICATIONS` | **200** | SPEC-007's refusal floor (its FR-6) applied to the corpus that exists. Below 200 publications, clustering produces a confident-looking model of nothing. |
+| `MIN_TOPIC_SIZE_WEB` | **25** | SPEC-007 used 15 for 2,355 short segments. Web publications are longer and more heterogeneous, and a web window holds *fewer units* than a broadcast corpus of that kind, so a cluster must be bigger before it is a topic rather than a coincidence. The rationale is about unit count and heterogeneity, not any snapshot figure: it is re-checked against the per-outlet window counts the run measures (§1). |
+| `MIN_PUBLICATIONS` | **200** | SPEC-007's refusal floor (its FR-6), applied to the publications the run actually finds with body text. Below this order of magnitude, clustering produces a confident-looking model of nothing. Provisional: re-checked after the backfill, when the window count is measured. |
 | `MIN_BODY_COVERAGE` | **0.75** | Below three quarters the agenda would describe a minority of stored publications; the run still writes assignments but marks shares non-reportable. |
 | `MAX_OUTLIER_RATE` | **0.50** | ANALYTICAL-POLICY G-2, applied at the run level: above half unclassified, the output is coverage, not shares. |
 | `EMBED_STRATEGY` | `title_lead` (provisional — §4.3 decides) | The switch is settled by measurement, and the measurement is a gate on the first fit. |
 | `TITLE_LEAD_CHARS` | **1,200** | A title plus roughly the first three paragraphs: enough to carry the article's subject, short enough to sit inside the model window for most articles. Checked against the measured length distribution (§4.3 step 1). |
+| `FIT_SAMPLE` | `pooled` (provisional — §4.3 decides) | `pooled` fits every publication with a body; `balanced` fits an equal per-outlet sample and then assigns all publications. Settled by the comparison in §4.3 step 5, never by preference. |
+| `FIT_BALANCED_CAP` | **the largest outlet's window count divided by the number of outlets, floored** (provisional — §4.3 decides) | The cap that makes `balanced` balanced: it is derived from the per-outlet counts measured at run time (§1), not from a fixed number, and it is recorded on the run so the fit is reproducible. |
 | UMAP / HDBSCAN | 15 / 5 components, `min_dist=0.0`, cosine, `eom`, seed 42 | SPEC-007 §3, unchanged. |
 | Outliers | stored as a count on the run; **not** written to `publication_topics` | §3 Never. |
 | `method_version` | `webtopic-<model>-<strategy>-1` | D-009: a re-run with a different strategy must not look like the same method. |
@@ -316,29 +343,40 @@ still carries the full parameter set and the model names, as SPEC-007 FR-4 requi
 
 **The input to SPEC-014**
 
-- **FR-20** THE SYSTEM SHALL NOT define its own prevalence floor. It SHALL write assignments so that
-  SPEC-014's `MIN_TOPIC_PUBLICATIONS = 30` per outlet-week can be evaluated, and SHALL report how many
-  `(topic, outlet, week)` cells clear it and how many outlets cannot reach 30 publications in the whole
-  window.
+- **FR-20** THE SYSTEM SHALL NOT define its own prevalence floor. It SHALL compute every outlet's
+  publication count over the window **from the corpus at run time** (never from a stored snapshot), SHALL
+  write assignments so that SPEC-014's `MIN_TOPIC_PUBLICATIONS = 30` per outlet-week can be evaluated,
+  and SHALL report how many `(topic, outlet, week)` cells clear it and which outlets cannot reach 30
+  publications in the whole window.
 
 ## 8. The threshold that feeds SPEC-014
 
 SPEC-014's prevalence rule is `MIN_TOPIC_PUBLICATIONS = 30` publications of one topic, in one outlet, in
 one week (`domain/framing.py`). This stage does not revisit that number; it makes it *evaluable* and it
-reports the arithmetic honestly, because on web data the floor is demanding:
+reports the arithmetic honestly, because on web data the floor is demanding. **The stage computes the
+arithmetic, it does not recite it.**
 
-| Outlet | Publications in the whole window | Can an outlet-week reach 30? |
+The table below is the same **pre-backfill snapshot** as §1 and is **illustrative only**: it shows the
+shape of the problem — how far the smaller outlets' whole-window volume sits below one week's floor — and
+it is not an input to any figure. The run computes each outlet's window count, its with-body count, and
+whether an outlet-week can reach 30 **from the corpus at run time** (FR-6, FR-20) and prints the result;
+after the backfill the measured counts replace every number in this table.
+
+| Outlet | Publications in the whole window (snapshot) | Can an outlet-week reach 30? |
 |---|---|---|
 | Imedi | 1,029 | yes — a topic with 3 % of a 120-publication week clears it |
 | TV Pirveli | 670 | yes, for a large topic |
 | GPB | 25 | **no** — the entire window is below the floor |
-| Formula | 18 | **no**, and headline-only (D-048) |
+| Formula | 18 | **no** — the snapshot count is below the floor; Formula is full text (D-048), so the run measures it like any other outlet |
 | Rustavi 2 | 16 | **no** |
 | POSTV | 16 | **no** |
 
-So the expected output of the first real fit is: framing becomes possible for **Imedi and TV Pirveli**,
-and stays impossible for four outlets for a reason that has nothing to do with framing. That must be
-printed, not discovered later. It is also the honest answer to "why is framing only on two outlets?".
+So the expected output of the first real fit is a **per-outlet reachability line computed at run time**:
+for each outlet, its window count and whether 30 publications of one topic in one week is arithmetically
+possible at all. Outlets for which it is not are named, with the reason — a coverage fact that has
+nothing to do with framing — and that is printed by the run, never hard-coded from this snapshot and
+never discovered later. It is also the honest answer to "why is framing only on some outlets?" — whatever
+that set turns out to be once the counts are measured.
 
 ## 9. Weekly shares per outlet
 
@@ -352,7 +390,7 @@ imedi       2026-10-05  China visit           41    118           34.7 %   28.0 
 imedi       2026-10-05  (unclassified)        33    118           28.0 %
 tvpirveli   2026-10-05  EU / US / Russia      29     96           30.2 %   21.9 %
 stored 1,807 · with body 1,240 · modelled 1,205 · outliers 331 (27.5 %) · method webtopic-… · window …
-per-outlet yield: imedi 96 % · tvpirveli 88 % · gpb 0 % (no body) · formula headline-only · …
+per-outlet yield: imedi 96 % · tvpirveli 88 % · gpb 0 % (no body) · formula 84 % · …
 ```
 
 Rules the output obeys:
@@ -516,14 +554,14 @@ secret.
 
 | Event | Fields |
 |---|---|
-| `agenda.fit` | run_id, window, strategy, model, method_version, n_stored, n_with_body, n_modelled, topics, outliers, outlier_rate, body_coverage, duplicate_rate, embedding_window, truncation_share, reportable, cost_usd, seconds |
+| `agenda.fit` | run_id, window, strategy, model, method_version, fit_sample, fit_balanced_cap, n_stored, n_with_body, n_modelled, topics, outliers, outlier_rate, body_coverage, duplicate_rate, embedding_window, truncation_share, reportable, cost_usd, seconds |
 | `agenda.refused` | reason (`below_publications`, `budget`, `no_body_cache`, `no_publications`), the numbers behind it |
-| `agenda.outlet` | run_id, source_id, n_stored, n_with_body, n_modelled, n_outliers, outlier_rate |
+| `agenda.outlet` | run_id, source_id, n_stored, n_with_body, n_modelled, n_outliers, outlier_rate, reaches_min_topic_publications (bool) |
 | `agenda.label` | topic_id, labelled (bool), vendor, model, cached, cost_usd — never the label prompt |
 | `agenda.validated` | sample_size, agreement, vendor, model, short_of_floor (bool) |
 | `agenda.g3_sample` | path, topics, headlines_per_topic |
 | `agenda.shares` | week, outlets, cells, reportable |
-| `agenda.body_missing` | publication_id, source_id, reason (`not_cached`, `headline_only`, `gone`) |
+| `agenda.body_missing` | publication_id, source_id, reason (`not_cached`, `blocked`, `gone`) |
 
 ## 15. Stage 6 validity: three ways this could mislead or break
 
@@ -548,28 +586,39 @@ stopwords produced a beautiful model of Georgian grammar. Both were invisible in
 in the labels — which is why §4.1 keeps the stopwords, §4.3 samples across outlets instead of taking the
 first N rows, and §10 reads the labels.
 
-## 16. Open decisions for George at approval
+## 16. Decisions for George at approval — answered 2026-12-04
 
 Each of these is a human decision; the spec proposes a default and will not proceed quietly past one.
+George answered all five on 2026-12-04. The answers are recorded here as given; the spec stays in
+`planning` until George approves it, and the agent does not record the approval.
 
-1. **The threshold table (§5)**: `MIN_TOPIC_SIZE_WEB = 25`, `MIN_PUBLICATIONS = 200`,
+1. **The threshold table (§5)** — `MIN_TOPIC_SIZE_WEB = 25`, `MIN_PUBLICATIONS = 200`,
    `MIN_BODY_COVERAGE = 0.75`, `MAX_OUTLIER_RATE = 0.50`, `TITLE_LEAD_CHARS = 1,200`.
-2. **G3**: confirm the name and the mechanics in §10 — sample size 20, three headlines each, verdict
-   recorded as a `decisions.md` entry, and G3 pending blocks topic findings in reports (FR-19).
-3. **The body backfill (§4.4)**: authorise re-requesting the article pages of the 1,807 stored
-   publications under SPEC-018's robots and rate rules, and confirm that Formula stays headline-only
-   (and therefore out of the fit) under D-048.
-4. **Grouped cohort figures (§7 FR-13)**: confirm that no pooled pro-government/opposition share is
-   wanted. If one is ever wanted, it needs its own weighted definition and a decision entry.
-5. **Cross-outlet duplication (§4.2.3)**: confirm that republished wire copy is kept as evidence for
-   both outlets (reported as a duplication rate) rather than collapsed to one row.
+   **Answer: accepted as provisional.** They hold for the first fit and are **re-checked after the body
+   backfill completes**, against the per-outlet counts the run measures (§1, §8) rather than against any
+   snapshot; changing one afterwards remains an Ask-First act (§3).
+2. **G3** — the name and the mechanics in §10: sample size 20, three headlines each, verdict recorded as a
+   `decisions.md` entry, and G3 pending blocks topic findings in reports (FR-19).
+   **Answer: accepted as written.**
+3. **The body backfill (§4.4)** — re-requesting the stored publications' article pages under SPEC-018's
+   robots rules and **at least 2 s between requests per source** (SPEC-020 FR-5).
+   **Answer: authorised, Formula included and on the same terms.** D-048 permits `/News/<id>`, so
+   Formula's bodies are backfilled, cached, fitted and framed like the other outlets' — Formula is never
+   restricted to its headlines in this spec.
+4. **Grouped cohort figures (§7 FR-13)** — no pooled pro-government/opposition share.
+   **Answer: confirmed, no pooled cohort share.** If one is ever wanted it needs its own weighted
+   definition and a decision entry.
+5. **Cross-outlet duplication (§4.2.3)** — republished wire copy kept as evidence for both outlets rather
+   than collapsed to one row.
+   **Answer: confirmed — kept for both outlets, with the duplication rate reported** (FR-10) beside the
+   figures it affects.
 
 ## 17. Scalability
 
-1,807 publications embed in seconds on CPU; a two-month window at the current rate (~900/month) is
-~1,800, so the whole fit is minutes, dominated by UMAP/HDBSCAN rather than embedding. `chunk_mean`
-(§4.3 S2) multiplies embedding work by roughly the article-length ratio; that is the strategy to
-re-check first if the window grows. **Revisit if** a window exceeds ~10,000 publications: at that point
+A corpus of the size in §1 embeds in seconds on CPU; at the current rate (~900 publications/month) a
+two-month window is ~1,800, so the whole fit is minutes, dominated by UMAP/HDBSCAN rather than embedding.
+`chunk_mean` (§4.3 S2) multiplies embedding work by roughly the article-length ratio; that is the strategy
+to re-check first if the window grows. **Revisit if** a window exceeds ~10,000 publications: at that point
 the fit needs batching and a `n_neighbors` sweep, exactly as SPEC-007 §8 recorded for the broadcast
 corpus.
 
@@ -577,8 +626,8 @@ corpus.
 
 1. Body cache: `ingest-web` writes `data/web-body/<publication_id>.txt`; cache hit/miss and
    git-ignore tested. (FR-5's precondition.)
-2. Backfill command + measured reachability report (how many of the 1,807 bodies can still be
-   recovered, per outlet), recorded in `docs/WEB-TOPIC-EVAL.md`.
+2. Backfill command + measured reachability report (how many of the stored publications' bodies can
+   still be recovered, per outlet, and each outlet's window count), recorded in `docs/WEB-TOPIC-EVAL.md`.
 3. `domain/agenda.py`: thresholds, `weekly_shares`, reportability, duplication rate — pure functions,
    tests E1–E9, E17–E23, E30–E36, no database and no model.
 4. Migration `018_web_topics.sql`, repository store methods, round-trip test against a migrated
@@ -595,7 +644,11 @@ corpus.
 
 ## Implementation Status
 
-STATUS: **DRAFT** — `SPEC-022.status` is `planning`. Nothing here authorises implementation, no code or
-migration exists, and the numbers in §1 are the stored-corpus counts from `docs/STATUS.md`
-(2026-12-04), not measurements produced by this stage.
+STATUS: **DRAFT (revised 2026-12-04)** — `SPEC-022.status` is `planning`, awaiting George's approval.
+Nothing here authorises implementation and no code or migration exists. George's answers to §16 are
+recorded: thresholds provisional and re-checked after the backfill, G3 as written, body backfill
+authorised at 2 s including Formula full text, no pooled cohort share, republished copy kept with a
+duplication rate. The tables in §1 and §8 are an **illustrative pre-backfill snapshot** of the
+stored-corpus counts from `docs/STATUS.md`; the run computes per-outlet window counts and the
+reachability of `MIN_TOPIC_PUBLICATIONS` from the corpus at run time.
 
