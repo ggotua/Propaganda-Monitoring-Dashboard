@@ -423,12 +423,12 @@ day with no collection and a body with no text are still recorded as absent.
 
 ## Implementation Status
 
-STATUS: **`planning`** (see `SPEC-023.status`). Drafted 2026-12-05 from the read-only probe in §8; §9's five questions
-were answered by George the same day (A1–A5, above) and are folded into FR-1, FR-5, FR-7, FR-8, FR-13, FR-14 and
-§7 risk 4. **No backfill has been run, no code has been written for this spec, and nothing was written to
-`data/gtaf.duckdb`.** The three outlets' corpora are unchanged: Imedi 1,029 rows (9 days of the window), TV Pirveli 670
-(2 days, all at 00:00), Rustavi 2 16 (2 days). The body cache stands at 333 of 10,847, all pre-change (version
-`unknown`).
+STATUS: **`approved`** (George, 2026-12-05) and **implemented the same day**. §9's five answers (A1–A5) are
+folded into FR-1, FR-5, FR-7, FR-8, FR-13, FR-14 and §7 risk 4. Steps 1–4 of the required order below are done
+(extractor + tests, versioned cache, measurement, re-fetch tooling); steps 5–7 are the walks and the body pass,
+which the chained script `scripts/run_spec023_backfill.ps1` runs unattended, followed by the coverage refresh.
+The measurement that A3 demanded is in §9 of this section, and in full in `docs/WEB-BODY-EXTRACT.md` with the
+25 ids per source.
 
 Prerequisites this draft relies on, both true today: `sources.coverage_from` and `sources.yield_pct` exist (schema v18),
 and the FR-6 yield repair of 2026-12-05 means a walk now writes `yield_pct` instead of leaving it NULL.
@@ -449,3 +449,36 @@ and the FR-6 yield repair of 2026-12-05 means a walk now writes `yield_pct` inst
 
 Steps 1–4 change stored text; steps 5–6 add rows; step 7 re-measures. A failure in 1–4 stops the sequence — the walks
 must not start on a mixed cache.
+
+## Implementation record (2026-12-05)
+
+What landed, in the order the section above requires, with the gate results in `docs/STATUS.md`.
+
+| Step | State | Where |
+|---|---|---|
+| 1. FR-7 extractor + tests | **done** — teaser break fires on position/short label after the first kept paragraph; `id="nw_txt"` and `itemprop="articleBody"` containers; `EXTRACTOR_VERSION = 2` | `src/gtaf/domain/web.py`, `tests/test_web_extract.py` (E9–E17) |
+| 2. FR-13 versioned cache | **done** — `.ver` sidecar, `write_once` still refuses to overwrite, `replace()` is the single re-fetch path, `publication_topics` guard, `--bodies` refuses a mixed cache | `src/gtaf/infrastructure/web_body_cache.py`, `src/gtaf/application/ingest_web.py`, `tests/test_web_body_versions.py` (E22–E25) |
+| 3. FR-14 measurement | **done** — 25-per-source sample fetched once, saved, both columns on the same HTML | `scripts/fr14_measure.py`, `scripts/…`, `docs/WEB-BODY-EXTRACT.md`, `tests/test_body_eval.py` (E26–E27) |
+| 4. Re-fetch of the 333 | **tooling done, run pending** — `gtaf ingest-web --refetch-bodies`, looped by the chained script until the cache is single-version | `scripts/run_spec023_backfill.ps1` |
+| 5. The three walks | **implemented, run started** — `imedi-archive-pages`, `tvpirveli-id-walk`, `rustavi2-id-walk`, 400 requests per run, bodies cached as they store | `src/gtaf/application/backfill.py`, `tests/test_backfill_core_outlets.py` (E1–E8, E12–E14, E18–E21) |
+| 6. The rest of the body pass | **started** by the same script | `gtaf ingest-web --bodies` |
+| 7. Coverage-report refresh | **pending** the walks | `docs/COVERAGE-REPORT1.md` |
+
+### The FR-14 measurement (E26, E27)
+
+Same saved HTML, pre-change extractor loaded from commit `c14826e`, current extractor from the working tree:
+
+| Source | before (v1) | after (v2) |
+|---|---|---|
+| formula | 8/25 | **3/25** |
+| gpb | 9/25 | **0/25** |
+| imedi | 12/25 | **11/25** |
+| netgazeti | 1/1 | **0/1** |
+| postv | 9/25 | **0/25** |
+| tvpirveli | 0/25 | 0/25 |
+
+Rustavi 2, Publika and Civil.ge have no uncached publication to sample and are not measured here. The numbers are
+reported as they stand: Imedi's eleven no-body pages did not change, and the document says so rather than
+averaging them into an "improvement". The 2026-12-05 batch baseline in §8.4 measures *different* publications
+(the body pass had already cached the first 50 uncached rows per source) and is not this table's before-column.
+

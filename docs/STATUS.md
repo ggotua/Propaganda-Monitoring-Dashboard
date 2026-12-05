@@ -1,13 +1,13 @@
 # STATUS — GTAF
 
-Last updated: **2026-12-05** (branch `report1-prep`, cut from `main`: environment synced from `requirements.lock`;
-the database migrated **v16 → v18** (two migrations, `017` + `018`); the **SPEC-020 FR-6 yield repair** — a walk now
-writes `sources.yield_pct` and a bookkeeping call no longer erases a measured yield, four named regression tests; the
-**body cache started** (`gtaf ingest-web --bodies`, 333 of 10,847 publications cached, and its limit fixed so a re-run
-advances); **SPEC-023 drafted** at `planning` from a read-only probe of Imedi, TV Pirveli and Rustavi 2, with its five
-open questions answered by George the same day (**D-050**: Rustavi 2's `*/date/*` honoured anyway, Imedi card-only,
-the extractor change approved behind a single-version body cache, bodies cached inside the walks, window start
-unchanged). Not merged to `main`).
+Last updated: **2026-12-05, later the same day** (branch `report1-prep`, cut from `main`: environment synced from
+`requirements.lock`; the database migrated **v16 → v18** (two migrations, `017` + `018`); the **SPEC-020 FR-6 yield
+repair** — a walk now writes `sources.yield_pct` and a bookkeeping call no longer erases a measured yield, four named
+regression tests; the **body cache started** (`gtaf ingest-web --bodies`, 333 of 10,847 publications cached, and its
+limit fixed so a re-run advances); **SPEC-023 approved by George and implemented the same day** — the three core-outlet
+walks, the FR-7 extractor change behind `EXTRACTOR_VERSION = 2`, the single-version body cache with its re-fetch, and
+the FR-14 before/after measurement recorded in [`WEB-BODY-EXTRACT.md`](WEB-BODY-EXTRACT.md); **D-051** recorded (both
+Windows tasks disabled); **SPEC-024 drafted** at `planning` (a daily web collection). Not merged to `main`).
 Branch: **`report1-prep`** (from `main`, which carries the SPEC-014 framing + SPEC-022 web-agenda merge and the
 completed FR-8 backfill), not yet merged to `main`. Tracking `origin`
 (`github.com/ggotua/Propaganda-Monitoring-Dashboard`). SPEC-014 framing (schema v17) and SPEC-022 (web agenda — the
@@ -27,7 +27,7 @@ Formula. Framing (M5) and narratives return to the plan; stance is one supportin
 | Broadcast corpus | **263 videos**, Imedi only, 2026-11-03 … 2026-11-13 — **frozen** |
 | Web corpus | **10,847 publications** across 9 sources — GPB 5,876 · POSTV 2,247 · Imedi 1,029 · Formula 976 · TV Pirveli 670 · Netgazeti 32 · Rustavi 2 16 · Publika 1 · Civil.ge 0; **10,239** of them inside the 2026-10-01 … 2026-11-30 window |
 | Web sources configured | imedi, tvpirveli, rustavi2, postv, gpb, formula (all `full`), publika, netgazeti, civil |
-| Body cache (SPEC-022 §4.4) | **333 of 10,847** publications cached — Publika 1/1 and Rustavi 2 16/16 complete, Netgazeti 30/32, TV Pirveli 65/670, GPB 59/5,876, Formula 57/976, Imedi 54/1,029, POSTV 51/2,247; resumable (`--bodies-limit` now bounds *requests*, so a re-run continues) |
+| Body cache (SPEC-022 §4.4) | **333 of 10,847** publications cached, **all written before the extractor change** — so all read as version `unknown` and are being re-fetched at `EXTRACTOR_VERSION = 2` (SPEC-023 FR-13). Publika 1/1 and Rustavi 2 16/16 complete, Netgazeti 30/32, TV Pirveli 65/670, GPB 59/5,876, Formula 57/976, Imedi 54/1,029, POSTV 51/2,247; every body now carries a `.ver` sidecar naming the extractor that produced it, and `--bodies` refuses to run on a mixed cache |
 | New outlets measured | POSTV (`postvmedia.ge`) **feasible** · GPB (`1tv.ge`) **feasible** · Formula **feasible (George, D-048)** — see [`SOURCE-FEASIBILITY.md`](SOURCE-FEASIBILITY.md) |
 | Leaning | recorded by George (D-048): Imedi / Rustavi 2 / POSTV / GPB **pro-government**, TV Pirveli / Formula **opposition** |
 | Stance (supporting) | model-labelled, G-8 conditional; `supportive` structurally rare (6 rows) |
@@ -40,12 +40,14 @@ Formula. Framing (M5) and narratives return to the plan; stance is one supportin
 | D-048 (leanings + Formula robots + brief approval) | **Recorded** (2026-12-03) |
 | D-049 (GPB's `witv/posts` feed is its FR-8 mechanism) | **Recorded** (2026-12-04) |
 | D-050 (SPEC-023's five answers; extractor change approved, cache made single-version) | **Recorded** (2026-12-05) |
+| D-051 (both Windows scheduled tasks disabled while broadcast collection is frozen) | **Recorded** (2026-12-05); verified `Disabled` — `GTAF daily collection`, `GTAF daily validation` |
 | Analysis Brief v2.0 | **`approved`** by George (2026-12-03) |
 | SPEC-014 (framing) | **`approved`** by George; **implemented** 2026-04-12 on branch `spec-014-framing` (schema v17, `gtaf framing` / `gtaf frame-validate`, 49 framing tests) — blocked on `publication_topics`, which SPEC-022 (below) writes; the table stays empty until the first agenda fit runs |
 | SPEC-019 (narrative cards) | **`planning`** — draft, awaiting George |
 | SPEC-020 (new-outlet ingest) | **`approved`** by George; **implemented** 2026-12-03 (schema v16, POSTV/GPB/Formula full text, D-048 leanings, Formula robots conditions); FR-9 redate run 2026-12-04 (all undated rows now dated); FR-8 backfill **complete** 2026-12-04 — POSTV 5,658 requests to 2026-09-30, GPB 6,556 to 2026-09-30 (feed route accepted, D-049), Formula 1,078 to 2026-09-29, all three cursors `complete`; `docs/COVERAGE-REPORT1.md` written from the completed walks |
 | SPEC-021 (this replan) | **`approved`** by George; executed |
-| SPEC-023 (core-outlet backfill) | **`planning`** — drafted 2026-12-05 (`.status` = `planning`; no code, no backfill run). Measured read-only with 16 / 14 / 20 requests: Imedi's `/archive` **does** paginate (`?page=N`, 20 dated cards, 2026-11-07 at page 300), TV Pirveli's `_cmssitemap` carries **one `lastmod` for all 13,708 URLs** and its article JSON-LD has no seconds, Rustavi 2 resolves any `/ka/news/<id>` with a JSON-LD date but has no pagination and a 2017 sitemap. Its five open questions were answered by George on 2026-12-05 (**D-050**, recorded in §9) and are folded into the spec: FR-1/FR-5 (Rustavi 2's Googlebot-only `robots.txt` honoured anyway; Imedi card-only, bodies via the shared pass), FR-7 (**the extractor change is approved** — teaser-marker fix plus Rustavi 2's body container, tested offline against the probe pages), FR-13 (cache made **single-version**: `EXTRACTOR_VERSION`, a `.ver` sidecar per cached body, one re-fetch of the 333 existing bodies, refused for any publication holding a `publication_topics` row) and FR-14 (no-body rate per source on the same pinned 25-article sample, before and after — the 2026-12-05 baseline is Imedi 7/25, POSTV 8/25). The window start stays 2026-10-01; a shortfall is reported as `coverage_from`. **Binding order:** extractor change + its tests → versioned cache → FR-14 measurement → re-fetch of the 333 → the three walks → the rest of the body pass → coverage-report refresh. Awaiting George's `approved`; no code written, no backfill run |
+| SPEC-023 (core-outlet backfill) | **`approved`** by George and **implemented** 2026-12-05. Code: `imedi-archive-pages` (cards only, A2), `tvpirveli-id-walk` and `rustavi2-id-walk` in `application/backfill.py`; FR-4's seconds-less ISO form and TV Pirveli's dotted byline in `domain/web.py`; FR-7's extractor change behind **`EXTRACTOR_VERSION = 2`**; FR-13's `.ver` sidecar, `replace()` as the single re-fetch path, the `publication_topics` guard and `--bodies` refusing a mixed cache; FR-11's `ingest.*` events; FR-14's measurement. Tests: `test_backfill_core_outlets.py` (E1–E8, E12–E14, E18–E21), `test_web_extract.py` (E9–E17), `test_web_body_versions.py` (E22–E25), `test_body_eval.py` (E26–E27) — **606 pass**, `mypy` 70 files clean, `ruff check` clean. **FR-14 result** ([`WEB-BODY-EXTRACT.md`](WEB-BODY-EXTRACT.md), same saved HTML both columns): GPB **9/25 → 0/25**, POSTV **9/25 → 0/25**, Formula **8/25 → 3/25**, Imedi **12/25 → 11/25**, Netgazeti 1/1 → 0/1, TV Pirveli 0/25 → 0/25; Rustavi 2, Publika and Civil.ge have no uncached row to sample. The walks and the body pass run unattended through `scripts/run_spec023_backfill.ps1` (re-fetch → Imedi → TV Pirveli → Rustavi 2 → body pass, one step at a time, resumable, never overlapping) |
+| SPEC-024 (daily web collection) | **`planning`** — drafted 2026-12-05 at George's direction; docs only, nothing scheduled. A daily `gtaf ingest-web --daily` for the six outlets that caches bodies at ingest (SPEC-022 §4.4), treats a lock collision as a normal outcome (exit 0, `collect.skipped_locked`) so it cannot kill a running walk, catches up the days missed since 2026-12-05 through each outlet's own walk, caps the run at 600 requests, and ships `scripts/run_daily_web_collection.ps1` with a Task Scheduler entry modelled on `run_daily_collection.ps1`. Awaiting George's review |
 | SPEC-020 FR-6 (yield recorded) | **fixed** 2026-12-05, in two parts. (1) `record_source_run` set `yield_pct = ?` unconditionally, so the FR-8 walk's robots-only and coverage-only calls overwrote a measured yield with NULL; it is now `coalesce(?, yield_pct)`, matching its own docstring. (2) The walk never computed a yield at all: it now does (`text ÷ fetched`), writes it, and the CLI prints it. A duplicate counts as text in the numerator (its prose is stored under the first URL), otherwise a nightly listing re-read computes 0 %. Regression tests: `test_fr6_walk_records_yield_for_the_run`, `test_fr6_walk_that_discovered_nothing_records_no_yield`, `test_fr6_walk_flags_a_low_yield`, `test_fr6_duplicate_article_still_counts_as_text_in_the_yield`, `test_fr6_yield_survives_a_run_that_does_not_measure_it`, `test_fr6_repeat_ingest_of_one_listing_is_not_a_zero_yield`. **No completed run's yield could be backfilled**, and that is stated rather than estimated: the cursors kept `requests_total` only, `ingest-web` writes no `runs` row and emits no `ingest.*` event, so no discovered count survives for 2026-12-04's walks. Rustavi 2's documented 16/43 ≈ 37 % (D-046) is left out of the column for the same reason — it was measured on a listing read *before* the run that stored the 16 rows |
 | SPEC-022 (web agenda) | **`approved`** by George; **implemented** 2026-12-04 on branch `spec-022-web-agenda` (schema v18, migration `018_web_topics.sql`; `gtaf agenda` / `gtaf agenda-shares`, `ingest-web --bodies`, the git-ignored body cache at `data/web-body/`). It fits **one** topic model across all six outlets (unit = publication, title + cached body) and writes `publication_topics`, which framing reads. Two gates stay with George: the §4.3 strategy measurement (needs the backfilled body corpus — `docs/WEB-TOPIC-EVAL.md` is protocol-only until then, and `EMBED_STRATEGY` / `FIT_SAMPLE` are provisional) and **G3**, the coherence verdict over `docs/WEB-TOPIC-COHERENCE.md`. FR-19 keeps topic figures out of reports while G3 is pending |
 | Presentation stack | **fixed** 2026-04-12: `streamlit` was imported by `presentation/app.py` but absent from `requirements.lock`, so `tests/test_app.py` could not be collected and `mypy` reported an `app.py:32` implicit-return error. With the stack pinned, `mypy` reports *Success: no issues found in 68 source files* and `tests/test_app.py` passes (5 tests) |
@@ -66,14 +68,17 @@ Formula. Framing (M5) and narratives return to the plan; stance is one supportin
 4. **The §4.3 strategy measurement.** `EMBED_STRATEGY` and `FIT_SAMPLE` are provisional values in
    `application/methods.py`; `docs/WEB-TOPIC-EVAL.md` holds the protocol and the empty tables, and the winner
    needs both the backfilled corpus and a `decisions.md` entry.
-5. **Whether to chase the coverage gaps.** Imedi's October and Nov 15–22, TV Pirveli's real publication dates, and the
-   two independent sites' one-to-three-day feeds are each a *new mechanism* per outlet — a spec before code, as with
-   every other ingest route. `docs/COVERAGE-REPORT1.md` §5 and §7 say why re-querying cannot close them. **SPEC-023 now
-   holds those three mechanisms at `planning`**, and its five questions are answered (**D-050**, 2026-12-05): Rustavi 2's
-   `*/date/*` honoured anyway, Imedi walked card-only, the extractor change approved with a single-version body cache,
-   bodies cached inside the walks, the 2026-10-01 start unchanged. What remains is George's own act: setting
-   `SPEC-023.status` to `approved`. Nothing in the spec is implementable before that.
+5. **The coverage gaps are being closed.** SPEC-023 was approved and implemented on 2026-12-05: Imedi's archive
+   pages, TV Pirveli's ids and Rustavi 2's ids are walked back to 2026-10-01, with the FR-7 extractor change and
+   the single-version body cache that George's A3 made binding. Nothing here needs another decision from George:
+   the walks are running. What he *does* owe the project is item 7 (SPEC-024's review) — a daily collection is the
+   only thing that stops the corpus from freezing again the moment the walks finish.
 6. Confirm that the API key once pasted into `.env.example` (2026-11-13) has been **rotated**.
+7. **Review SPEC-024 (daily web collection)** — `docs/specs/SPEC-024-daily-web-collection.md`, `.status` =
+   `planning`. Docs only: nothing is scheduled and no code exists for it. It is the answer to "the corpus only
+   grows when someone types a command", and its FR-6 ships the Task Scheduler entry point, so approving it is the
+   act that puts web collection on a clock (D-051 keeps the other two tasks off).
+
 
 ## API keys — standing reminder
 
@@ -118,14 +123,13 @@ into `.env.example`; it never entered a commit, but it appeared in a session tra
    `record_source_run`; the completed 2026-12-04 walks kept no discovered count, so `sources.yield_pct` stays NULL for
    them and for every source until its next run. The next `ingest-web` or `--backfill` run per outlet fills it, and
    `test_fr6_*` pins both halves. Do not read the excerpt share as a yield substitute (SPEC-020 FR-6, §7 of this file).
-7. **The body cache is being filled** (2026-12-05): `gtaf ingest-web --bodies --bodies-limit 40 --delay 2` then a second
-   pass at `25` cached **333 of 10,847** publications (Publika 1/1 and Rustavi 2 16/16 complete, Netgazeti 30/32,
-   TV Pirveli 65/670, GPB 59/5,876, Formula 57/976, Imedi 54/1,029, POSTV 51/2,247). Not-recovered reasons, both runs:
-   **41 no-body pages** (the page answered but had no prose — for Rustavi 2 partly the `ასევე` teaser-marker defect
-   SPEC-023 FR-7 measures) and **2 fetch failures**, 0 robots-blocked. The run is resumable: `--bodies-limit` now bounds
-   *requests* instead of rows, so the second pass advanced instead of re-reading the first 40 per source (regression
-   test `test_backfill_limit_bounds_requests_not_cached_rows`). Repeat the command until every source reports
-   `attempted 0`; a full pass is ≈ 6 h at the 2 s floor. **Wait before spending those hours:** SPEC-023 FR-13/FR-14
-   (D-050) change the extractor and re-fetch the 333 existing bodies first, so the remaining pass runs once, on one
-   extractor version — see Waiting for George, item 5.
+7. **The body cache is single-version and being filled** (2026-12-05). `gtaf ingest-web --bodies --bodies-limit 40
+   --delay 2` then a second pass at `25` cached **333 of 10,847** publications (Publika 1/1 and Rustavi 2 16/16
+   complete, Netgazeti 30/32, TV Pirveli 65/670, GPB 59/5,876, Formula 57/976, Imedi 54/1,029, POSTV 51/2,247);
+   the earlier passes leave no-body and failure counts in `docs/WEB-BODY-EXTRACT.md`. **All 333 are pre-change
+   bodies**, so FR-13 re-fetches them at `EXTRACTOR_VERSION = 2` before the pass continues — that is why
+   `scripts/run_spec023_backfill.ps1` runs the re-fetch first and refuses to go on if the cache is still mixed.
+   `--bodies` now also refuses a mixed cache outright (FR-13.4), and `--bodies-limit` bounds *requests* rather than
+   rows, so every run advances (regression `test_backfill_limit_bounds_requests_not_cached_rows`). A full pass is
+   ≈ 6 h at the 2 s floor; the chained script runs it to `attempted 0` per source.
 

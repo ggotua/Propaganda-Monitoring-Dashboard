@@ -1,0 +1,574 @@
+"""SPEC-023 FR-1 … FR-11 tests: the three core-outlet walks.
+
+Every test is named from the requirement row it covers in SPEC-023 §4 and none touches the network: the
+fetcher and the store are fakes, and the pages are inline strings. What these tests defend is the property a
+walk is judged on — that it is *resumable*, *bounded*, and never reports success for a day it did not see.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import date, datetime
+from pathlib import Path
+
+from gtaf.application.backfill import backfill_source, cursor_file, load_cursor
+from gtaf.domain.web import (
+    HttpBlockedError,
+    WebFetchError,
+    WebSource,
+    path_is_forbidden,
+    publication_id,
+)
+from gtaf.infrastructure.web_body_cache import WebBodyCache
+
+START = date(2026, 10, 1)
+MOMENT = datetime(2026, 12, 5, 12, 0)
+PERMISSIVE_ROBOTS = "User-agent: *\nAllow: /\n"
+
+
+def article_page(day: str, *, body: str | None = None) -> str:
+    """Return an article page carrying a JSON-LD date and one prose paragraph."""
+    text = body or (
+        "ეს არის სტატიის ტექსტი, რომელიც შეიცავს მნიშვნელოვან ინფორმაციას დღევანდელი დღისთვის და "
+        "საკმარისად გრძელია იმისთვის, რომ ამონაწერის წესები მას სრულ ტექსტად აღიარებდეს."
+    )
+    return (
+        '<script type="application/ld+json">'
+        f'{{"@type": "NewsArticle", "datePublished": "{day}T15:40:00+04:00"}}'
+        f'</script><div class="page__usercontent"><p>{text}</p></div>'
+    )
+
+
+# Imedi stamps its cards in Georgian with a full month name, e.g. "უკან 05 ოქტომბერი 2026, 10:13".
+IMEDI_MONTHS = {
+    "09": "სექტემბერი",
+    "10": "ოქტომბერი",
+    "11": "ნოემბერი",
+}
+
+
+def imedi_card(
+    article_id: int, stamp: str, *, headline: str = "იმედის სიახლე დღის განმავლობაში"
+) -> str:
+    """Return one Imedi archive card, with the stamp the listing shows."""
+    return (
+        f'<a href="/ge/politika/{article_id}/story"><h3>{headline}</h3>'
+        f"<span>უკან {stamp}</span></a>"
+    )
+
+
+def imedi_page(day: str, count: int = 2) -> str:
+    """Return an Imedi archive page whose cards all carry one day."""
+    stamp = f"{day[8:10]} {IMEDI_MONTHS[day[5:7]]} {day[0:4]}, 10:13"
+    return "".join(imedi_card(476276 + index, stamp) for index in range(count))
+
+
+def tvpirveli_sitemap(entries: tuple[tuple[int, str], ...]) -> str:
+    """Return a CMS sitemap listing ``(id, path)`` pairs."""
+    urls = "".join(
+        f"<url><loc>https://tvpirveli.ge{path}</loc><lastmod>2026-12-05</lastmod></url>"
+        for _identifier, path in entries
+    )
+    return f"<urlset>{urls}</urlset>"
+
+
+def source(source_id: str, base_url: str, **overrides: object) -> WebSource:
+    """Return a configured source for one of the three outlets."""
+    values: dict[str, object] = {
+        "source_id": source_id,
+        "name_en": source_id.title(),
+        "leaning": "pro-government",
+        "base_url": base_url,
+        "access_mode": "full",
+        "kind": "listing",
+        "listing_url": base_url,
+        "active": True,
+        "feasibility_verdict": "feasible",
+        "link_pattern": "/ge/",
+    }
+    values.update(overrides)
+    return WebSource(**values)  # type: ignore[arg-type]
+
+
+class FakeFetcher:
+    """Fetcher over canned pages, with robots rules and a record of every request."""
+
+    def __init__(
+        self,
+        robots: str = PERMISSIVE_ROBOTS,
+        pages: dict[str, str] | None = None,
+        *,
+        blocked_paths: tuple[str, ...] = (),
+        raise_on: dict[str, Exception] | None = None,
+    ) -> None:
+        self._robots = robots
+        self.pages = pages or {}
+        self.blocked_paths = blocked_paths
+        self.raise_on = raise_on or {}
+        self.get_calls: list[str] = []
+
+    def get(self, url: str, *, timeout: int = 30) -> str:
+        self.get_calls.append(url)
+        if url in self.raise_on:
+            raise self.raise_on[url]
+        if url not in self.pages:
+            raise WebFetchError(f"no canned page for {url}", status=404)
+        return self.pages[url]
+
+    def allowed(self, url: str) -> bool:
+        return not any(path in url for path in self.blocked_paths)
+
+    def robots_text(self, url: str) -> str | None:
+        return self._robots
+
+
+class RecordingStore:
+    """Store that records rows and the bookkeeping calls a walk makes."""
+
+    def __init__(self, *, dedupe: bool = False) -> None:
+        self.rows: list[tuple[object, ...]] = []
+        self.run_calls: list[dict[str, object]] = []
+        self._dedupe = dedupe
+        self._seen: set[str] = set()
+
+    def upsert_publication(self, row: tuple[object, ...]) -> int:
+        self.rows.append(row)
+        return 1
+
+    def duplicate_by_body(self, *, source_id: str, body_hash: str, url: str) -> str | None:
+        if not self._dedupe:
+            return None
+        if body_hash in self._seen:
+            return "an earlier publication"
+        self._seen.add(body_hash)
+        return None
+
+    def record_source_run(self, **kwargs: object) -> None:
+        self.run_calls.append(kwargs)
+
+    def coverage_from(self) -> date | None:
+        """Return the last coverage_from the walk recorded."""
+        values = [call.get("coverage_from") for call in self.run_calls if call.get("coverage_from")]
+        return values[-1] if values else None  # type: ignore[return-value]
+
+
+def test_fr1_imedi_archive_mechanism(tmp_path: Path) -> None:
+    """E1: Imedi is walked through `/archive?page=N` cards, and no article page is requested (A2)."""
+    pages = {
+        "https://imedi.ge/archive?page=1": imedi_page("2026-10-05"),
+        "https://imedi.ge/archive?page=2": imedi_page("2026-10-04"),
+        "https://imedi.ge/archive?page=3": imedi_page("2026-09-30"),
+        "https://imedi.ge/archive?page=4": imedi_page("2026-09-29"),
+        "https://imedi.ge/archive?page=5": imedi_page("2026-09-28"),
+    }
+    store = RecordingStore()
+    fetcher = FakeFetcher(pages=pages)
+
+    result = backfill_source(
+        source("imedi", "https://imedi.ge"),
+        fetcher,
+        store,
+        start=START,
+        max_requests=10,
+        cursor_path=cursor_file(tmp_path, "imedi"),
+        now=MOMENT,
+    )
+
+    assert result.mechanism == "imedi-archive-pages"
+    assert fetcher.get_calls[0] == "https://imedi.ge/archive?page=1"
+    # Cards only: an archive URL is requested, an article URL never is.
+    assert all("/archive?page=" in url for url in fetcher.get_calls)
+    assert result.stored == len(store.rows) > 0
+    assert store.rows[0][4] is not None  # the card's own stamp is the stored date
+    # No article page was read, so there is no yield to report — not a 0 % one.
+    assert result.yield_pct is None
+
+
+def test_fr1_tvpirveli_id_mechanism(tmp_path: Path) -> None:
+    """E2: TV Pirveli's ids come from `_cmssitemap`, and each article page is requested for its date."""
+    sitemap = tvpirveli_sitemap(((136300, "/ka/siaxleebi/politika/136300-a"),))
+    pages = {
+        "https://tvpirveli.ge/_cmssitemap": sitemap,
+        "https://tvpirveli.ge/ka/siaxleebi/politika/136300-a": article_page("2026-10-05"),
+    }
+    fetcher = FakeFetcher(pages=pages)
+
+    result = backfill_source(
+        source("tvpirveli", "https://tvpirveli.ge", link_pattern="/ka/siaxleebi/"),
+        fetcher,
+        RecordingStore(),
+        start=START,
+        max_requests=5,
+        cursor_path=cursor_file(tmp_path, "tvpirveli"),
+        now=MOMENT,
+    )
+
+    assert result.mechanism == "tvpirveli-id-walk"
+    assert fetcher.get_calls == [
+        "https://tvpirveli.ge/_cmssitemap",
+        "https://tvpirveli.ge/ka/siaxleebi/politika/136300-a",
+    ]
+    assert result.earliest == date(2026, 10, 5)
+
+
+def test_fr1_rustavi2_id_mechanism(tmp_path: Path) -> None:
+    """E3: Rustavi 2's head id is read from `/ka/news`, then the ids are walked downwards."""
+    listing = (
+        '<a href="/ka/news/373643"><h3>პირველი სიახლე დღის განმავლობაში</h3></a>'
+        '<a href="/ka/news/373642"><h3>მეორე სიახლე დღის განმავლობაში</h3></a>'
+    )
+    pages = {
+        "https://rustavi2.ge/ka/news": listing,
+        "https://rustavi2.ge/ka/news/373643": article_page("2026-10-05"),
+    }
+    fetcher = FakeFetcher(pages=pages)
+
+    result = backfill_source(
+        source("rustavi2", "https://rustavi2.ge", link_pattern=r"/ka/news/\d"),
+        fetcher,
+        RecordingStore(),
+        start=START,
+        max_requests=2,
+        cursor_path=cursor_file(tmp_path, "rustavi2"),
+        now=MOMENT,
+    )
+
+    assert result.mechanism == "rustavi2-id-walk"
+    assert fetcher.get_calls[0] == "https://rustavi2.ge/ka/news"
+    assert fetcher.get_calls[1] == "https://rustavi2.ge/ka/news/373643"
+    assert result.next_position == 373642
+
+
+def test_fr2_reaches_window(tmp_path: Path) -> None:
+    """E5: the walk stops at the window, and `coverage_from` records the earliest day it saw."""
+    pages = {
+        "https://imedi.ge/archive?page=1": imedi_page("2026-10-02"),
+        "https://imedi.ge/archive?page=2": imedi_page("2026-10-01"),
+    }
+    store = RecordingStore()
+
+    result = backfill_source(
+        source("imedi", "https://imedi.ge"),
+        FakeFetcher(pages=pages),
+        store,
+        start=START,
+        max_requests=10,
+        grace_stop=2,
+        cursor_path=cursor_file(tmp_path, "imedi"),
+        now=MOMENT,
+    )
+
+    assert result.complete is True
+    assert result.earliest == date(2026, 10, 1)
+    assert store.coverage_from() == date(2026, 10, 1)
+
+
+def test_fr2_gap_recorded_and_reported(tmp_path: Path) -> None:
+    """E6: an exhausted archive records the earliest day actually reached, never the day it wanted."""
+    pages = {
+        "https://imedi.ge/archive?page=1": imedi_page("2026-10-04", count=1),
+        "https://imedi.ge/archive?page=2": imedi_page("2026-10-03", count=1),
+    }
+    store = RecordingStore()
+
+    result = backfill_source(
+        source("imedi", "https://imedi.ge"),
+        FakeFetcher(pages=pages),
+        store,
+        start=START,
+        max_requests=10,
+        grace_stop=2,
+        cursor_path=cursor_file(tmp_path, "imedi"),
+        now=MOMENT,
+    )
+
+    assert result.complete is True
+    assert result.earliest == date(2026, 10, 3)
+    assert store.coverage_from() == date(2026, 10, 3)
+    assert result.earliest > START  # the shortfall is stated, not estimated
+
+
+def test_fr3_single_old_article_does_not_stop(tmp_path: Path) -> None:
+    """E7: one back-dated card among newer ones does not end the walk."""
+    pages = {
+        "https://imedi.ge/archive?page=1": imedi_page("2026-10-05", count=1)
+        + imedi_card(999, "20 სექტემბერი 2026, 10:13"),
+        "https://imedi.ge/archive?page=2": imedi_page("2026-10-04", count=1),
+    }
+    fetcher = FakeFetcher(pages=pages)
+
+    result = backfill_source(
+        source("imedi", "https://imedi.ge"),
+        fetcher,
+        RecordingStore(),
+        start=START,
+        max_requests=10,
+        grace_stop=2,
+        cursor_path=cursor_file(tmp_path, "imedi"),
+        now=MOMENT,
+    )
+
+    assert "https://imedi.ge/archive?page=2" in fetcher.get_calls
+    assert result.earliest == date(2026, 9, 20)
+    assert result.complete is True  # page 3 answers 404, which is the archive's end
+
+
+def test_fr3_grace_stop_completes(tmp_path: Path) -> None:
+    """E8: `grace_stop` consecutive old articles end the walk; the next page is never requested."""
+    pages = {
+        "https://imedi.ge/archive?page=1": imedi_page("2026-09-30"),
+        "https://imedi.ge/archive?page=2": imedi_page("2026-09-29"),
+    }
+    fetcher = FakeFetcher(pages=pages)
+
+    result = backfill_source(
+        source("imedi", "https://imedi.ge"),
+        fetcher,
+        RecordingStore(),
+        start=START,
+        max_requests=10,
+        grace_stop=2,
+        cursor_path=cursor_file(tmp_path, "imedi"),
+        now=MOMENT,
+    )
+
+    assert result.complete is True
+    assert fetcher.get_calls == ["https://imedi.ge/archive?page=1"]
+
+
+def test_fr1_source_without_mechanism_refused(tmp_path: Path) -> None:
+    """E4: an outlet with no measured walk is refused before it spends a request."""
+    fetcher = FakeFetcher()
+
+    result = backfill_source(
+        source("civil", "https://civil.ge"),
+        fetcher,
+        RecordingStore(),
+        cursor_path=cursor_file(tmp_path, "civil"),
+    )
+
+    assert result.refused_reason == "no backfill mechanism"
+    assert fetcher.get_calls == []
+
+
+def test_fr5_imedi_api_not_requested(tmp_path: Path) -> None:
+    """E12: a card pointing at a robots-disallowed path is counted, never requested.
+
+    The source is given a broad ``link_pattern`` here on purpose: the guard is what must hold when a listing
+    offers a URL the outlet's own robots.txt forbids, not the pattern that happens to exclude it today.
+    """
+    page = (
+        '<a href="/api/getnews/1"><h3>აპის გვერდი, რომელიც არ უნდა იქნას მოთხოვნილი</h3></a>'
+        + imedi_page("2026-10-05", count=1)
+    )
+    fetcher = FakeFetcher(pages={"https://imedi.ge/archive?page=1": page}, blocked_paths=("/api/",))
+
+    result = backfill_source(
+        source("imedi", "https://imedi.ge", link_pattern="/"),
+        fetcher,
+        RecordingStore(),
+        start=START,
+        max_requests=1,
+        cursor_path=cursor_file(tmp_path, "imedi"),
+        now=MOMENT,
+    )
+
+    assert result.robots_blocked == 1
+    assert result.stored == 1
+    assert not any("/api/" in url for url in fetcher.get_calls)
+
+
+def test_fr5_rustavi2_date_path_honoured_without_star_group(tmp_path: Path) -> None:
+    """E13: `*/date/*` is honoured although no robots group names this agent (A1)."""
+    sitemap = tvpirveli_sitemap(
+        ((136400, "/ka/date/136400-x"), (136300, "/ka/siaxleebi/politika/136300-a"))
+    )
+    pages = {
+        "https://tvpirveli.ge/_cmssitemap": sitemap,
+        "https://tvpirveli.ge/ka/siaxleebi/politika/136300-a": article_page("2026-10-05"),
+    }
+    fetcher = FakeFetcher(pages=pages)
+
+    result = backfill_source(
+        source("tvpirveli", "https://tvpirveli.ge", link_pattern="/ka/siaxleebi/"),
+        fetcher,
+        RecordingStore(),
+        start=START,
+        max_requests=5,
+        cursor_path=cursor_file(tmp_path, "tvpirveli"),
+        now=MOMENT,
+    )
+
+    assert path_is_forbidden("https://rustavi2.ge/date/2026-12-05") is True
+    assert path_is_forbidden("https://rustavi2.ge/ka/news/373643") is False
+    assert not any("/ka/date/" in url for url in fetcher.get_calls)
+    assert result.robots_blocked == 1
+
+
+def test_fr6_cap_pauses_and_resumes(tmp_path: Path) -> None:
+    """E14: a run that spends its cap pauses, and the next run resumes at the next page."""
+    pages = {
+        "https://imedi.ge/archive?page=1": imedi_page("2026-10-05"),
+        "https://imedi.ge/archive?page=2": imedi_page("2026-10-04"),
+    }
+    path = cursor_file(tmp_path, "imedi")
+
+    first = backfill_source(
+        source("imedi", "https://imedi.ge"),
+        FakeFetcher(pages=pages),
+        RecordingStore(),
+        start=START,
+        max_requests=1,
+        grace_stop=2,
+        cursor_path=path,
+        now=MOMENT,
+    )
+    fetcher = FakeFetcher(pages=pages)
+    cursor_after_first = load_cursor(path, source_id="imedi", default_position=1)
+    second = backfill_source(
+        source("imedi", "https://imedi.ge"),
+        fetcher,
+        RecordingStore(),
+        start=START,
+        max_requests=1,
+        grace_stop=2,
+        cursor_path=path,
+        now=MOMENT,
+    )
+
+    assert first.complete is False
+    assert first.next_position == 2
+    assert cursor_after_first.next_position == 2
+    assert fetcher.get_calls == ["https://imedi.ge/archive?page=2"]
+    assert second.requests == 1
+
+
+def test_fr8_walk_caches_body_once(tmp_path: Path) -> None:
+    """E18: the walk caches the article it read, and a second walk never rewrites that text."""
+    url = "https://rustavi2.ge/ka/news/373643"
+    pages = {
+        "https://rustavi2.ge/ka/news": '<a href="/ka/news/373643"><h3>სიახლე დღის განმავლობაში</h3></a>',
+        url: article_page("2026-10-05"),
+    }
+    cache = WebBodyCache(tmp_path / "web-body")
+    identifier = publication_id("rustavi2", url)
+
+    backfill_source(
+        source("rustavi2", "https://rustavi2.ge", link_pattern=r"/ka/news/\d"),
+        FakeFetcher(pages=pages),
+        RecordingStore(),
+        start=START,
+        max_requests=2,
+        cursor_path=cursor_file(tmp_path, "run1"),
+        now=MOMENT,
+        body_cache=cache,
+    )
+    first = cache.read(identifier)
+    assert first is not None and "სტატიის ტექსტი" in first
+
+    edited = dict(pages)
+    edited[url] = article_page(
+        "2026-10-05", body="სრულიად სხვა ტექსტი, რომელიც გვიან შეიცვალა და აღარ უნდა ჩაიწეროს."
+    )
+    backfill_source(
+        source("rustavi2", "https://rustavi2.ge", link_pattern=r"/ka/news/\d"),
+        FakeFetcher(pages=edited),
+        RecordingStore(),
+        start=START,
+        max_requests=2,
+        cursor_path=cursor_file(tmp_path, "run2"),
+        now=MOMENT,
+        body_cache=cache,
+    )
+
+    assert cache.read(identifier) == first
+
+
+def test_fr9_block_stops_and_keeps_cursor(tmp_path: Path) -> None:
+    """E19: an HTTP block ends the run for that outlet, and the cursor stays over the blocked id."""
+    path = cursor_file(tmp_path, "rustavi2")
+    pages = {
+        "https://rustavi2.ge/ka/news": '<a href="/ka/news/373643"><h3>სიახლე დღის განმავლობაში</h3></a>',
+        "https://rustavi2.ge/ka/news/373643": article_page("2026-10-05"),
+    }
+    fetcher = FakeFetcher(
+        pages=pages,
+        raise_on={"https://rustavi2.ge/ka/news/373642": HttpBlockedError("429 from rustavi2.ge")},
+    )
+
+    result = backfill_source(
+        source("rustavi2", "https://rustavi2.ge", link_pattern=r"/ka/news/\d"),
+        fetcher,
+        RecordingStore(),
+        start=START,
+        max_requests=10,
+        cursor_path=path,
+        now=MOMENT,
+    )
+
+    assert result.stopped is True
+    assert result.stopped_reason is not None and "429" in result.stopped_reason
+    assert result.complete is False
+    # The id that was blocked is not stepped over: a publication may hide behind it.
+    assert load_cursor(path, source_id="rustavi2", default_position=0).next_position == 373642
+
+
+def test_fr10_second_pass_adds_no_row(tmp_path: Path) -> None:
+    """E20: walking the same id twice stores one publication, and the second read still counts as text."""
+    url = "https://rustavi2.ge/ka/news/373643"
+    pages = {
+        "https://rustavi2.ge/ka/news": '<a href="/ka/news/373643"><h3>სიახლე დღის განმავლობაში</h3></a>',
+        url: article_page("2026-10-05"),
+    }
+    store = RecordingStore(dedupe=True)
+
+    def walk(run: str) -> object:
+        return backfill_source(
+            source("rustavi2", "https://rustavi2.ge", link_pattern=r"/ka/news/\d"),
+            FakeFetcher(pages=pages),
+            store,
+            start=START,
+            max_requests=2,
+            cursor_path=cursor_file(tmp_path, run),
+            now=MOMENT,
+        )
+
+    first = walk("run1")
+    second = walk("run2")
+
+    assert len(store.rows) == 1
+    assert first.stored == 1  # type: ignore[attr-defined]
+    assert second.duplicates == 1  # type: ignore[attr-defined]
+    assert second.with_text == 1  # type: ignore[attr-defined]
+    assert second.stored == 0  # type: ignore[attr-defined]
+
+
+def test_fr11_ingest_source_logged(tmp_path: Path, caplog: object) -> None:
+    """E21: a completed walk emits `ingest.source` with its counts, and never an article body."""
+    url = "https://rustavi2.ge/ka/news/373643"
+    pages = {
+        "https://rustavi2.ge/ka/news": '<a href="/ka/news/373643"><h3>სიახლე დღის განმავლობაში</h3></a>',
+        url: article_page("2026-10-05"),
+    }
+    logger = logging.getLogger("gtaf.test.walk")
+
+    with caplog.at_level(logging.INFO, logger="gtaf.test.walk"):  # type: ignore[attr-defined]
+        backfill_source(
+            source("rustavi2", "https://rustavi2.ge", link_pattern=r"/ka/news/\d"),
+            FakeFetcher(pages=pages),
+            RecordingStore(),
+            start=START,
+            max_requests=2,
+            cursor_path=cursor_file(tmp_path, "rustavi2"),
+            now=MOMENT,
+            logger=logger,
+        )
+
+    events = [record for record in caplog.records if record.getMessage() == "ingest.source"]  # type: ignore[attr-defined]
+    assert len(events) == 1
+    fields = events[0].fields  # type: ignore[attr-defined]
+    assert fields["source_id"] == "rustavi2"
+    assert fields["requests"] == 2
+    assert fields["discovered"] == 1
+    assert fields["yield_pct"] == 100.0
+    assert not any("ტექსტი" in str(value) for value in fields.values())

@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import logging
 import platform
 import sys
 from collections.abc import Sequence
@@ -37,7 +38,12 @@ from gtaf.application.agenda import (
     agenda_shares,
     run_agenda,
 )
-from gtaf.application.backfill import DEFAULT_COVERAGE_START, backfill_source, cursor_file
+from gtaf.application.backfill import (
+    DEFAULT_COVERAGE_START,
+    DEFAULT_GRACE_STOP,
+    backfill_source,
+    cursor_file,
+)
 from gtaf.application.collect import (
     ClientBlockedError,
     CollectPlan,
@@ -61,6 +67,7 @@ from gtaf.application.ingest_web import (
     backfill_bodies,
     ingest_all,
     redate_undated,
+    refetch_bodies,
 )
 from gtaf.application.initialize import (
     SchemaVersionError,
@@ -461,6 +468,21 @@ def _build_parser() -> argparse.ArgumentParser:
         default=Path("data/backfill"),
         help="directory holding resumable --backfill cursors",
     )
+    ingest.add_argument(
+        "--grace-stop",
+        type=int,
+        default=DEFAULT_GRACE_STOP,
+        help="consecutive articles older than --start that end a --backfill walk (SPEC-023 FR-3)",
+    )
+    ingest.add_argument(
+        "--refetch-bodies",
+        action="store_true",
+        help=(
+            "replace cached bodies whose extractor version is not the current one (SPEC-023 FR-13); "
+            "refuses any publication that already carries a topic"
+        ),
+    )
+    ingest.add_argument("--log-dir", type=Path, default=Path("logs"))
 
     stance_web = sub.add_parser("stance-web", help="label stance on web publications (SPEC-018)")
     stance_web.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
@@ -2048,6 +2070,20 @@ def _cmd_probe(
     return EXIT_OK
 
 
+def _describe_versions(distribution: dict[str, int]) -> str:
+    """Render a body cache's extractor-version distribution for one console line (SPEC-023 FR-13.4).
+
+    Args:
+        distribution: ``{version: bodies}``, as the cache reports it.
+
+    Returns:
+        A human-readable summary, or ``"no bodies"`` when the cache is empty.
+    """
+    if not distribution:
+        return "no bodies"
+    return ", ".join(f"{version}: {count}" for version, count in distribution.items())
+
+
 def _run_backfill(
     *,
     source: WebSource | None,
@@ -2056,8 +2092,11 @@ def _run_backfill(
     max_requests: int | None,
     cursor_dir: Path,
     store: DuckDBRepository,
+    grace_stop: int = DEFAULT_GRACE_STOP,
+    body_cache: WebBodyCache | None = None,
+    logger: logging.Logger | None = None,
 ) -> int:
-    """Walk one outlet's discovery mechanism back to the coverage window (SPEC-020 FR-8).
+    """Walk one outlet's discovery mechanism back to the coverage window (SPEC-020 FR-8, SPEC-023 FR-1).
 
     Args:
         source: The single source to walk, or None when ``--source`` was not given.
@@ -2066,6 +2105,9 @@ def _run_backfill(
         max_requests: Request cap for this run (FR-10), or None for the default.
         cursor_dir: Directory holding resumable cursors.
         store: Publication persistence.
+        grace_stop: Consecutive old articles that end the walk (SPEC-023 FR-3).
+        body_cache: Cache that keeps each walked article's prose (SPEC-023 FR-8).
+        logger: Structured logger for the ``ingest.*`` events (SPEC-023 FR-11).
 
     Returns:
         Process exit code — ``EXIT_CONFIG`` when the request is incoherent, else ``EXIT_OK``.
@@ -2080,6 +2122,9 @@ def _run_backfill(
     if max_requests is not None and max_requests <= 0:
         print("--max-requests must be positive", file=sys.stderr)
         return EXIT_CONFIG
+    if grace_stop <= 0:
+        print("--grace-stop must be positive", file=sys.stderr)
+        return EXIT_CONFIG
 
     result = backfill_source(
         source,
@@ -2088,6 +2133,9 @@ def _run_backfill(
         start=date.fromisoformat(start) if start else DEFAULT_COVERAGE_START,
         max_requests=max_requests if max_requests is not None else DEFAULT_MAX_PAGES,
         cursor_path=cursor_file(cursor_dir, source.source_id),
+        body_cache=body_cache,
+        grace_stop=grace_stop,
+        logger=logger,
     )
 
     if result.refused_reason is not None:
@@ -2142,6 +2190,9 @@ def _cmd_ingest_web(
     backfill: bool = False,
     max_requests: int | None = None,
     cursor_dir: Path = Path("data/backfill"),
+    grace_stop: int = DEFAULT_GRACE_STOP,
+    refetch: bool = False,
+    log_dir: Path = Path("logs"),
 ) -> int:
     """Ingest web publications (SPEC-018).
 
@@ -2160,6 +2211,9 @@ def _cmd_ingest_web(
         backfill: Walk one outlet's own discovery mechanism back to ``start`` (SPEC-020 FR-8).
         max_requests: Hard cap on requests for a ``backfill`` run (FR-10).
         cursor_dir: Directory holding resumable backfill cursors.
+        grace_stop: Consecutive old articles that end a ``backfill`` walk (SPEC-023 FR-3).
+        refetch: Replace cached bodies whose extractor version is not current (SPEC-023 FR-13).
+        log_dir: Directory for the JSON log the walks write their ``ingest.*`` events to.
 
     Returns:
         Process exit code.
@@ -2181,6 +2235,9 @@ def _cmd_ingest_web(
                 max_requests=max_requests,
                 cursor_dir=cursor_dir,
                 store=repo,
+                grace_stop=grace_stop,
+                body_cache=WebBodyCache(BODY_CACHE_ROOT),
+                logger=setup_logging(log_dir),
             )
         if redate:
             fetcher = BrowserFetcher(delay_s=delay)
@@ -2189,9 +2246,40 @@ def _cmd_ingest_web(
                 written = redate_undated(source, fetcher, repo)
                 print(f"{source.source_id:12} {written:>7}")
             return EXIT_OK
+        if refetch:
+            cache = WebBodyCache(BODY_CACHE_ROOT)
+            logger = setup_logging(log_dir)
+            fetcher = BrowserFetcher(delay_s=delay)
+            print(
+                f"{'source':12} {'cached':>7} {'stale':>6} {'refetched':>10} {'no body':>7} "
+                f"{'refused':>7} {'blocked':>7} {'failed':>6} {'left':>5}"
+            )
+            for source in sources:
+                refreshed = refetch_bodies(
+                    source,
+                    fetcher,
+                    repo,
+                    cache,
+                    limit=bodies_limit,
+                    pause=delay,
+                    logger=logger,
+                )
+                print(
+                    f"{refreshed.source_id:12} {refreshed.cached:>7} {refreshed.stale:>6} "
+                    f"{refreshed.refetched:>10} {refreshed.no_body:>7} {refreshed.refused:>7} "
+                    f"{refreshed.blocked:>7} {refreshed.failed:>6} {refreshed.remaining_stale:>5}"
+                )
+            distribution = cache.versions()
+            print(f"\ncache now holds: {_describe_versions(distribution)}")
+            print(
+                "A body is replaced only when its recorded extractor version is not the current one, and "
+                "never when a publication carries a topic: the body a fit used is evidence (SPEC-023 FR-13)."
+            )
+            return EXIT_OK
         if bodies:
             cache = WebBodyCache(BODY_CACHE_ROOT)
             fetcher = BrowserFetcher(delay_s=delay)
+            print(f"body cache holds: {_describe_versions(cache.versions())}")
             print(
                 f"{'source':12} {'attempted':>9} {'recovered':>9} {'cached':>6} {'no body':>7} "
                 f"{'blocked':>7} {'failed':>6}"
@@ -2207,6 +2295,15 @@ def _cmd_ingest_web(
                     start=date.fromisoformat(start) if start else None,
                     end=date.fromisoformat(end) if end else None,
                 )
+                if filled.mixed_versions:
+                    print(
+                        f"\nthe body cache holds more than one extractor version "
+                        f"({_describe_versions(filled.versions)}), so this pass refuses to run: a corpus "
+                        f"half-read by one set of rules and half by another describes neither. "
+                        f"Run `gtaf ingest-web --refetch-bodies` first (SPEC-023 FR-13.4).",
+                        file=sys.stderr,
+                    )
+                    return EXIT_ERROR
                 print(
                     f"{filled.source_id:12} {filled.attempted:>9} {filled.recovered:>9} "
                     f"{filled.already_cached:>6} {filled.no_body:>7} {filled.blocked:>7} "
@@ -3000,6 +3097,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 backfill=args.backfill,
                 max_requests=args.max_requests,
                 cursor_dir=args.cursor_dir,
+                grace_stop=args.grace_stop,
+                refetch=args.refetch_bodies,
+                log_dir=args.log_dir,
             )
         if args.command == "probe":
             return _cmd_probe(

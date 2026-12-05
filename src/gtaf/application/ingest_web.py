@@ -7,12 +7,14 @@ and a listing URL.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import Protocol
 
 from gtaf.domain.web import (
+    EXTRACTOR_VERSION,
     FEASIBILITY_INGESTIBLE,
     ROBOTS_ABSENT_HASH,
     HttpBlockedError,
@@ -37,6 +39,7 @@ from gtaf.domain.web import (
     publication_id,
     robots_content_hash,
 )
+from gtaf.infrastructure.logging_setup import log_event
 
 # SPEC-020 Defaults: these are proposals George may change at approval, recorded here so the flag and the cap
 # are one named value rather than a magic number in the loop.
@@ -103,7 +106,7 @@ class PublicationStore(Protocol):
 
 
 class PublicationUrlStore(Protocol):
-    """The slice of the store the body backfill reads (SPEC-022 §4.4)."""
+    """The slice of the store the body backfill and the version re-fetch read (SPEC-022 §4.4, SPEC-023)."""
 
     def list_publication_urls(
         self, *, source_id: str, start: date | None = None, end: date | None = None
@@ -111,9 +114,17 @@ class PublicationUrlStore(Protocol):
         """Return ``(publication_id, url, published_on)`` for a source's stored publications."""
         ...
 
+    def undated_publication_urls(self, *, source_id: str) -> tuple[tuple[str, str], ...]:
+        """Return ``(publication_id, url)`` for a source's publications that carry no date."""
+        ...
+
+    def list_publication_topics(self) -> tuple[tuple[str, int], ...]:
+        """Return ``(publication_id, topic_id)`` for every publication a fit has already assigned."""
+        ...
+
 
 class BodyCache(Protocol):
-    """The slice of the body cache the ingest and the backfill write (SPEC-022 §4.4)."""
+    """The slice of the body cache the ingest and the backfill write (SPEC-022 §4.4, SPEC-023 FR-13)."""
 
     def read(self, publication_id: str) -> str | None:
         """Return the cached body, or None when the publication was never cached."""
@@ -121,6 +132,18 @@ class BodyCache(Protocol):
 
     def write_once(self, publication_id: str, text: str) -> bool:
         """Create the body file if it does not exist; False when it was already there."""
+        ...
+
+    def replace(self, publication_id: str, text: str) -> bool:
+        """Replace an existing body — the single path FR-13.2 allows to overwrite one."""
+        ...
+
+    def is_current(self, publication_id: str) -> bool:
+        """Return True when the cached body came from the current extractor version."""
+        ...
+
+    def versions(self) -> dict[str, int]:
+        """Return how many cached bodies carry each extractor version."""
         ...
 
 
@@ -721,6 +744,9 @@ class BackfillResult:
         blocked: URLs robots.txt forbade.
         failed: Pages that could not be fetched.
         already_cached: Publications whose body was already in the cache.
+        stale: Cached bodies whose extractor version is not the current one (SPEC-023 FR-13).
+        mixed_versions: True when the cache holds more than one extractor version, which refuses the pass.
+        versions: The version distribution the run read, as ``{version: bodies}``.
 
     Notes:
         ``no_body`` and ``failed`` are reported separately because they mean different things: a page that
@@ -735,6 +761,9 @@ class BackfillResult:
     blocked: int
     failed: int
     already_cached: int
+    stale: int = 0
+    mixed_versions: bool = False
+    versions: dict[str, int] = field(default_factory=dict)
 
 
 def backfill_bodies(
@@ -770,8 +799,30 @@ def backfill_bodies(
         Only publications with no cached body are requested, and a disallowed URL never is. Bodies are
         write-once: a second backfill over the same corpus costs nothing and cannot change a published
         figure.
+
+        FR-13.4 gates the pass: if any cached body carries a version other than the current one, this returns
+        with ``mixed_versions=True`` and writes nothing. A corpus half-read by one extractor and half by
+        another is a corpus neither one describes, so the pass refuses rather than produces it.
     """
     import time
+
+    distribution = cache.versions()
+    stale = sum(
+        count for version, count in distribution.items() if version != str(EXTRACTOR_VERSION)
+    )
+    if stale:
+        return BackfillResult(
+            source_id=source.source_id,
+            attempted=0,
+            recovered=0,
+            no_body=0,
+            blocked=0,
+            failed=0,
+            already_cached=0,
+            stale=stale,
+            mixed_versions=True,
+            versions=distribution,
+        )
 
     rows = store.list_publication_urls(source_id=source.source_id, start=start, end=end)
     attempted = 0
@@ -821,6 +872,153 @@ def backfill_bodies(
         blocked=blocked,
         failed=failed,
         already_cached=already_cached,
+        versions=distribution,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class BodyRefetchResult:
+    """Outcome of one source's extractor-version re-fetch (SPEC-023 FR-13.2).
+
+    Attributes:
+        source_id: Source processed.
+        cached: Cached bodies this source has.
+        stale: Of those, the ones whose recorded version is not the current one.
+        refetched: Bodies replaced with text from the current extractor.
+        no_body: Pages the current extractor could not read — the old body is left in place and reported.
+        blocked: URLs robots.txt forbade.
+        failed: Pages that could not be fetched.
+        refused: Bodies a fit has used (a ``publication_topics`` row), which are never replaced (FR-13.3).
+        remaining_stale: How many cached bodies are still not at the current version after this run.
+        versions: The cache's version distribution after the run, as ``{version: bodies}``.
+    """
+
+    source_id: str
+    cached: int
+    stale: int
+    refetched: int
+    no_body: int
+    blocked: int
+    failed: int
+    refused: int
+    remaining_stale: int
+    versions: dict[str, int]
+
+
+def refetch_bodies(
+    source: WebSource,
+    fetcher: Fetcher,
+    store: PublicationUrlStore,
+    cache: BodyCache,
+    *,
+    limit: int = 400,
+    pause: float = 2.0,
+    logger: logging.Logger | None = None,
+) -> BodyRefetchResult:
+    """Replace cached bodies whose extractor version is not the current one (SPEC-023 FR-13.2).
+
+    Args:
+        source: Configured source whose cached bodies are re-read.
+        fetcher: Page fetcher, honouring robots and the caller's rate limit.
+        store: Publication reads, including the ``publication_topics`` lookup FR-13.3 needs.
+        cache: Body cache to re-fetch into.
+        limit: Maximum pages to *request* this run; a body left over is reported and picked up next run.
+        pause: Seconds to wait between requests — the 2 s floor of SPEC-020 FR-5.
+        logger: Structured logger; None logs nothing.
+
+    Returns:
+        Counts for the run, and the cache's version distribution afterwards.
+
+    Notes:
+        This is the only path that overwrites a cached body, and it exists for one reason: the teaser rule of
+        FR-7 changed the text `extract_body` produces for every outlet, so leaving the 333 bodies cached on
+        2026-12-05 in place would give the corpus two extraction rules at once.
+
+        Three things it will not do. It never replaces a body that a fit has used — `publication_topics`
+        holding a row for the publication is that evidence, whatever version the body carries. It never writes
+        an empty body: a page the current extractor cannot read keeps its old text and is counted as
+        `no_body`, which leaves it stale and visible in `remaining_stale`. And it never requests a
+        robots-disallowed URL, not even to refresh text already held.
+    """
+    import time
+
+    fitted = {row[0] for row in store.list_publication_topics()}
+    rows: list[tuple[str, str]] = [
+        (publication, url)
+        for publication, url, _day in store.list_publication_urls(source_id=source.source_id)
+    ]
+    # Undated publications have no body pass of their own (`list_publication_urls` skips them), so they are
+    # added here: a stale body behind an undated row would otherwise keep the whole cache mixed for ever.
+    rows.extend(store.undated_publication_urls(source_id=source.source_id))
+
+    cached = 0
+    stale = 0
+    refetched = 0
+    no_body = 0
+    blocked = 0
+    failed = 0
+    refused = 0
+    requested = 0
+
+    for publication, url in rows:
+        if cache.read(publication) is None:
+            continue
+        cached += 1
+        if cache.is_current(publication):
+            continue
+        stale += 1
+        if requested >= limit:
+            continue  # left for the next run; it stays counted as stale
+        if publication in fitted:
+            refused += 1
+            if logger is not None:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "ingest.body_refetch_refused",
+                    source_id=source.source_id,
+                    publication_id=publication,
+                    reason="publication_topics row (a fit has used this body)",
+                )
+            continue
+        if not fetcher.allowed(url):
+            blocked += 1
+            continue
+        if requested and pause > 0:
+            time.sleep(pause)
+        requested += 1
+        try:
+            page = fetcher.get(url)
+        except WebFetchError:
+            failed += 1
+            continue
+        text = extract_body(page)
+        if not text:
+            no_body += 1
+            continue
+        if cache.replace(publication, text):
+            refetched += 1
+            if logger is not None:
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "ingest.body_refetch",
+                    source_id=source.source_id,
+                    publication_id=publication,
+                    to_version=EXTRACTOR_VERSION,
+                )
+
+    return BodyRefetchResult(
+        source_id=source.source_id,
+        cached=cached,
+        stale=stale,
+        refetched=refetched,
+        no_body=no_body,
+        blocked=blocked,
+        failed=failed,
+        refused=refused,
+        remaining_stale=stale - refetched,
+        versions=cache.versions(),
     )
 
 

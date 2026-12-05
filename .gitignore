@@ -59,3 +59,7 @@ Thumbs.db
 
 .opencode/
 opencode.json
+
+# --- SPEC-023 FR-14 sample ------------------------------------------------
+# The 25-per-source pages the extractor change is measured on, saved once so both columns read identical HTML.
+data/fr14-sample/

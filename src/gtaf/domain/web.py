@@ -391,6 +391,67 @@ def _is_teaser(text: str) -> bool:
     return len(text) < TEASER_MAX_CHARS and not text.rstrip().endswith((".", "!", "?"))
 
 
+# Longest paragraph that can still be a related-article heading rather than a sentence of the story.
+TEASER_LABEL_MAX_CHARS = 200
+_LEADING_PUNCTUATION = " \t\n„“”\"'«»-\u2014\u2013:·()[].,"
+
+
+def _starts_with_teaser(text: str) -> bool:
+    """Return True when a paragraph *opens* with a related-article marker.
+
+    Args:
+        text: Paragraph text.
+
+    Returns:
+        True when the first visible word is one of :data:`TEASER_MARKERS`.
+
+    Notes:
+        Measured 2026-12-05: Rustavi 2's ``/ka/news/373643`` had prose and extracted nothing, because its
+        **lead sentence contained "ასევე"** — not at its start — and the old rule broke there, before keeping
+        a single paragraph. Position is the whole signal: a related block *begins* with its marker, a
+        sentence merely uses the word somewhere inside.
+    """
+    stripped = text.lstrip(_LEADING_PUNCTUATION)
+    lowered = stripped.lower()
+    return any(lowered.startswith(marker.lower()) for marker in TEASER_MARKERS)
+
+
+def _is_related_label(text: str) -> bool:
+    """Return True when a paragraph looks like the heading of a related-articles block.
+
+    Args:
+        text: Paragraph text.
+
+    Returns:
+        True when it opens with a marker and is short enough to be a label rather than prose.
+
+    Notes:
+        "სხვა სიახლე" as a heading is a label; "ასევე, მინისტრმა განაცხადა, რომ …" is a sentence that happens
+        to begin with the same word. Length separates the two without a vocabulary list, and the cost of
+        choosing the shorter reading is truncation — never another story's text in this article's body.
+    """
+    return _starts_with_teaser(text) and len(text) <= TEASER_LABEL_MAX_CHARS
+
+
+def _breaks_the_article(text: str, *, kept: int) -> bool:
+    """Return True when this paragraph opens the related-articles block after the article (FR-7).
+
+    Args:
+        text: Paragraph text.
+        kept: Prose paragraphs kept so far for this article.
+
+    Returns:
+        True when the break should fire: the paragraph is a marker label *and* at least one prose paragraph of
+        this article is already kept.
+
+    Notes:
+        The guard is one kept paragraph rather than :data:`LEAD_PARAGRAPHS_KEPT`: a one-paragraph article has
+        no second lead to wait for, and waiting for two let the next story's text into the body (measured
+        2026-12-05 against a page shaped like Rustavi 2's short video items).
+    """
+    return kept >= 1 and _is_related_label(text)
+
+
 # Article bodies live in one container on each CMS. Restricting extraction to it removes related-article teasers,
 # which sit outside: measured 2026-11-27, TV Pirveli wraps the body in `<div class="page__usercontent">` and puts
 # "მსგავსი" blocks elsewhere on the page, yet a teaser sentence still reached the stored excerpt.
@@ -400,6 +461,16 @@ BODY_CONTAINERS = (
     "post-content",
     "entry-content",
     "news-text",
+)
+
+# Markers searched for verbatim, in precedence order. A container is named either by its class or by an
+# attribute that only the article carries: measured 2026-12-05, Rustavi 2 wraps its text in
+# `<div class="txt" id="nw_txt">` (and sometimes `<span itemprop="articleBody">`), and `class="txt"` alone is
+# a two-letter class name that could belong to anything on the page.
+BODY_CONTAINER_MARKERS = (
+    *(f'class="{container}"' for container in BODY_CONTAINERS),
+    'id="nw_txt"',
+    'itemprop="articleBody"',
 )
 
 # A container ends at the next block that is not the article: related items, comments, footer.
@@ -428,8 +499,7 @@ def _article_region(page: str) -> str:
         30 reviewed rows had an empty excerpt. The end is now the nearest related/comments/footer block, and the
         fallback is the whole page: a template change must degrade the excerpt, never empty the corpus.
     """
-    for container in BODY_CONTAINERS:
-        marker = f'class="{container}"'
+    for marker in BODY_CONTAINER_MARKERS:
         start = page.find(marker)
         if start < 0:
             continue
@@ -478,7 +548,7 @@ def extract_excerpt(page: str, *, max_chars: int = 1500) -> str:
 
     kept: list[str] = []
     for index, text in enumerate(prose):
-        if any(marker.lower() in text.lower() for marker in TEASER_MARKERS):
+        if _breaks_the_article(text, kept=len(kept)):
             break  # everything from here on belongs to another story
         if index < LEAD_PARAGRAPHS_KEPT or not _is_teaser(text):
             kept.append(text)
@@ -510,8 +580,10 @@ def extract_body(page: str) -> str:
         stored in the database, only in the git-ignored cache (§4.4).
 
         A paragraph is dropped rather than truncated when it is markup, navigation, a teaser label or shorter
-        than :data:`FULL_BODY_PARAGRAPH_MIN`. Stopping at a teaser marker is the same rule
-        :func:`extract_excerpt` uses: everything after "მსგავსი"/"read also" belongs to another story.
+        than :data:`FULL_BODY_PARAGRAPH_MIN`. The break at a related block is the same rule
+        :func:`extract_excerpt` uses: it fires only on a **short paragraph that opens with** a marker, and only
+        after the lead paragraphs are kept (FR-7) — everything after such a heading belongs to another story,
+        while a word like "ასევე" inside a sentence does not end the article.
     """
     region = _article_region(page)
     paragraphs = [
@@ -519,8 +591,7 @@ def extract_body(page: str) -> str:
     ]
     kept: list[str] = []
     for text in paragraphs:
-        lowered = text.lower()
-        if any(marker.lower() in lowered for marker in TEASER_MARKERS):
+        if _breaks_the_article(text, kept=len(kept)):
             break
         if (
             len(text) <= FULL_BODY_PARAGRAPH_MIN
@@ -531,6 +602,19 @@ def extract_body(page: str) -> str:
             continue
         kept.append(text)
     return "\n\n".join(kept)
+
+
+# Version of the extraction rules that produced a cached body (SPEC-023 FR-13). Bump it whenever
+# `extract_body`, `extract_excerpt`, `BODY_CONTAINERS`/`BODY_CONTAINER_MARKERS`, `TEASER_MARKERS` or the
+# related-block rule changes: the version is written beside each cached body, and a body whose version differs
+# from this one is the only body a re-fetch may replace.
+#
+#   1 — the rules as they stood on 2026-12-05, before SPEC-023 (never written to a file: the 333 bodies cached
+#       that day carry no sidecar, so they read as `unknown` and are treated as stale).
+#   2 — SPEC-023 FR-7: the related-block break fires only on a short paragraph that opens with a marker and only
+#       after the lead paragraphs, and the Rustavi 2 containers (`id="nw_txt"`, `itemprop="articleBody"`) are
+#       searched.
+EXTRACTOR_VERSION = 2
 
 
 # Typographic quote marks normalised out of the dedupe key. Written as escapes so the linter does not read them
@@ -785,11 +869,18 @@ def _parse_iso_datetime(raw: str) -> datetime | None:
     Returns:
         Naive UTC datetime, or None when the string is not a recognised shape.
     """
+    # A timestamp that carries a clock but no offset is Tbilisi local time, never UTC (D-012). Measured
+    # 2026-12-05: TV Pirveli's JSON-LD says ``2026-12-05T15:23`` while the same page's visible byline says
+    # ``05.12.26 15:23``, so the two agree only under the +4 reading. The seconds-less shape is why every
+    # one of that outlet's 670 stored rows would otherwise be undated (SPEC-023 FR-4).
     for pattern in (
         "%Y-%m-%dT%H:%M:%S%z",
+        "%Y-%m-%dT%H:%M%z",
         "%Y-%m-%dT%H:%M:%S.%f%z",
         "%Y-%m-%dT%H:%M:%SZ",
         "%Y-%m-%dT%H:%M:%S.%fZ",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
         "%Y-%m-%d",
     ):
         try:
@@ -798,30 +889,67 @@ def _parse_iso_datetime(raw: str) -> datetime | None:
             continue
         if parsed.tzinfo is not None:
             return parsed.astimezone(UTC).replace(tzinfo=None)
+        if "%H" in pattern:
+            return parsed - TBILISI
         return parsed
     return None
 
 
-def _visible_article_date(page: str) -> str:
-    """Return the visible byline text, scoped to the article's own date container when present.
+# Containers that hold an article's own byline, in precedence order. Formula's `news__inner__images_created`
+# and TV Pirveli's `news__date-text` are the two measured on 2026-12-05; both sit above the page's own
+# "similar articles" block, which carries dates of its own.
+_ARTICLE_DATE_CONTAINERS = ("news__inner__images_created", "news__date-text")
+
+
+def _article_date_container(page: str) -> str | None:
+    """Return the cleaned text of the page's own byline container, or None when there is none.
 
     Args:
         page: Article HTML.
 
     Returns:
-        Cleaned text of the article's date container, or the whole page when the container is absent.
+        Cleaned byline text, or None when no date container is present.
 
     Notes:
-        Formula puts its byline in ``news__inner__images_created`` and lists "similar articles" with their
-        own dates lower down; scoping to that container stops a similar article's date being read as this
+        Scoping matters more than it looks: Formula lists "similar articles" with their own dates lower down
+        and TV Pirveli's cards do the same, so a whole-page search can read a neighbour's date as this
         article's.
     """
-    match = re.search(
-        r'<div[^>]+class=["\'][^"\']*news__inner__images_created[^"\']*["\'][^>]*>(.*?)</div>',
-        page,
-        re.DOTALL | re.IGNORECASE,
-    )
-    return clean_text(match.group(1)) if match else clean_text(page)
+    for container in _ARTICLE_DATE_CONTAINERS:
+        match = re.search(
+            rf'<div[^>]+class=["\'][^"\']*{container}[^"\']*["\'][^>]*>(.*?)</div>',
+            page,
+            re.DOTALL | re.IGNORECASE,
+        )
+        if match:
+            return clean_text(match.group(1))
+    return None
+
+
+def parse_dot_date(value: str) -> datetime | None:
+    """Parse a dotted byline date such as ``26.09.26 20:55`` into a naive UTC datetime (SPEC-023 FR-4).
+
+    Args:
+        value: Text containing the date, normally an article's own byline container.
+
+    Returns:
+        Naive UTC datetime, or None.
+
+    Notes:
+        TV Pirveli writes ``26.09.26 20:55`` and, on an older article, ``18.08.26`` alone; both are Tbilisi
+        local time (D-012). This parser is only ever handed a *scoped* container, because a bare
+        ``\\d{1,2}.\\d{1,2}.\\d{2}`` over a whole page also matches version strings and list numbering.
+    """
+    match = re.search(r"(\d{1,2})\.(\d{1,2})\.(\d{2,4})(?:[^\d]*(\d{1,2}):(\d{2}))?", value)
+    if not match:
+        return None
+    day, month, year_text, hour, minute = match.groups()
+    year = int(year_text) + (2000 if len(year_text) == 2 else 0)
+    try:
+        local = datetime(year, int(month), int(day), int(hour or 0), int(minute or 0))
+    except ValueError:
+        return None
+    return local - TBILISI
 
 
 def parse_article_date(page: str) -> datetime | None:
@@ -880,7 +1008,12 @@ def parse_article_date(page: str) -> datetime | None:
         if parsed is not None:
             return parsed
 
-    return parse_ka_abbrev_date(_visible_article_date(page))
+    visible = _article_date_container(page)
+    if visible is not None:
+        return parse_ka_abbrev_date(visible) or parse_dot_date(visible)
+    # No date container: the abbreviated Georgian byline is still readable from the whole page, the dotted
+    # one is not — a bare ``26.09.26`` is too easily a version string or a list number.
+    return parse_ka_abbrev_date(clean_text(page))
 
 
 # ---------------------------------------------------------------- SPEC-020 FR-8 backfill discovery
@@ -1094,3 +1227,174 @@ def is_browser_user_agent(value: str) -> bool:
     """
     lowered = value.lower()
     return any(token in lowered for token in ("mozilla/", "applewebkit", "chrome/", "gecko"))
+
+
+# ---------------------------------------------------------------- SPEC-023 FR-1 mechanisms
+#
+# Three outlets stop short of the 2026-10-01 window for three different reasons, so each gets its own bounded
+# walk (SPEC-023 §1). What they share is the shape of the answer: a position that moves in one direction, a
+# hard request cap, and a grace rule that ends the walk on *consecutive* old articles rather than on the first
+# one. Nothing here decides when to stop — that is the walk's job in `application/backfill.py`.
+
+# Imedi's `/archive` does paginate: `?page=N` serves twenty dated cards per page (measured 2026-12-05:
+# `?page=120` reached 2026-11-19 and `?page=300` reached 2026-11-07). Cards only — no article page is
+# requested, per George's A2, so the walk costs one request per twenty publications.
+IMEDI_ARCHIVE_PATH = "/archive"
+
+
+def imedi_archive_url(base_url: str, page_number: int) -> str:
+    """Return the Imedi archive-page URL for a page number (SPEC-023 FR-1).
+
+    Args:
+        base_url: Imedi origin, e.g. ``https://imedi.ge``.
+        page_number: One-based page number.
+
+    Returns:
+        ``<origin>/archive?page=<n>``. Page 1 is also reachable as plain ``/archive``.
+
+    Notes:
+        ``/archive/page/2`` answers 200 with the "no news found" template and zero cards (measured
+        2026-12-05), so the query form is the only pagination this site actually serves.
+    """
+    return f"{base_url.rstrip('/')}{IMEDI_ARCHIVE_PATH}?page={page_number}"
+
+
+def parse_imedi_cards(
+    fragment: str, *, base_url: str, link_pattern: str = "/ge/"
+) -> tuple[RawItem, ...]:
+    """Parse one Imedi archive page into dated cards (SPEC-023 FR-1).
+
+    Args:
+        fragment: HTML of the archive page.
+        base_url: Imedi origin, for resolving relative links.
+        link_pattern: Regular expression an article href must match.
+
+    Returns:
+        Cards in page order, de-duplicated by URL, each with the stamp the card shows.
+
+    Notes:
+        Imedi's article pages carry no machine-readable date at all (``parse_article_date`` returns None on
+        them), so the card's own stamp is the only publication date this outlet offers, and the walk stores it.
+    """
+    return parse_listing(fragment, base_url=base_url, link_pattern=link_pattern)
+
+
+# TV Pirveli's listing does not paginate, but its CMS sitemap lists every article URL with an id in the path.
+# Every `<lastmod>` in it is the same value — the regeneration time — so the date must come from the article
+# page (FR-4), and the sitemap is used only to enumerate ids and their slugs.
+TVPIRVELI_SITEMAP_PATH = "/_cmssitemap"
+
+
+def tvpirveli_sitemap_url(base_url: str) -> str:
+    """Return TV Pirveli's CMS sitemap URL (SPEC-023 FR-1).
+
+    Args:
+        base_url: TV Pirveli origin, e.g. ``https://tvpirveli.ge``.
+
+    Returns:
+        ``<origin>/_cmssitemap`` — 3.10 MB, 13,708 ``<url>`` entries measured 2026-12-05.
+    """
+    return f"{base_url.rstrip('/')}{TVPIRVELI_SITEMAP_PATH}"
+
+
+def numbered_article_urls(urls: Iterable[str]) -> tuple[tuple[int, str], ...]:
+    """Return ``(numeric id, url)`` pairs ordered newest first (SPEC-023 FR-1).
+
+    Args:
+        urls: Article URLs, each carrying a numeric id in its path.
+
+    Returns:
+        Pairs with the highest id first; URLs without a numeric id are dropped.
+
+    Notes:
+        Both id walks need the same two things from a URL: the id, which is the cursor, and the slug, which is
+        the only way to request the article. Sorting by id is a cheap approximation of recency that needs no
+        per-site pagination logic.
+    """
+    numbered: list[tuple[int, str]] = []
+    seen: set[int] = set()
+    for url in urls:
+        match = re.search(r"/(\d{3,})(?:-|/|$)", url)
+        if not match:
+            continue
+        identifier = int(match.group(1))
+        if identifier in seen:
+            continue
+        seen.add(identifier)
+        numbered.append((identifier, url))
+    numbered.sort(key=lambda pair: pair[0], reverse=True)
+    return tuple(numbered)
+
+
+# Rustavi 2's `/ka/news` shows the newest 52 items and ignores every pagination parameter (`?page=2`,
+# `/page/2`, `/ka/news/all` all re-serve the same head), and its sitemap is stale (`lastmod` 2017, ids ≤ 73,901
+# while the site is at 373,643). The article URL takes the id directly, so the id space *is* the archive.
+RUSTAVI2_NEWS_PATH = "/ka/news"
+
+
+def rustavi2_news_url(base_url: str) -> str:
+    """Return Rustavi 2's news listing URL, the head-id source (SPEC-023 FR-1).
+
+    Args:
+        base_url: Rustavi 2 origin, e.g. ``https://rustavi2.ge``.
+
+    Returns:
+        ``<origin>/ka/news``.
+    """
+    return f"{base_url.rstrip('/')}{RUSTAVI2_NEWS_PATH}"
+
+
+def rustavi2_article_url(base_url: str, article_id: int) -> str:
+    """Return the Rustavi 2 article URL for a numeric id (SPEC-023 FR-1).
+
+    Args:
+        base_url: Rustavi 2 origin.
+        article_id: Id from the listing, or the walk's cursor.
+
+    Returns:
+        ``<origin>/ka/news/<id>`` — the request that also *is* the article.
+    """
+    return f"{base_url.rstrip('/')}{RUSTAVI2_NEWS_PATH}/{article_id}"
+
+
+def rustavi2_head_id(listing: str) -> int | None:
+    """Return the newest article id visible on Rustavi 2's listing, or None.
+
+    Args:
+        listing: HTML of ``/ka/news``.
+
+    Returns:
+        The highest id among the listing's article links, or None when the page carries none.
+
+    Notes:
+        Read rather than hard-coded: the id space moves ~105-121 ids a day, and a constant would either skip
+        publications (too low) or spend requests on empty ids (too high).
+    """
+    ids = [int(match.group(1)) for match in re.finditer(r"/ka/news/(\d{3,})", listing)]
+    return max(ids) if ids else None
+
+
+# Rustavi 2's robots.txt holds a single `User-agent: Googlebot` group with `Disallow: */date/*` and no `*`
+# group. Read literally under RFC 9309 nothing is disallowed for this agent; the project honours the rule
+# anyway (SPEC-023 A1) — reading a robots file as inapplicable because a `*` group is missing is exactly the
+# cleverness SPEC-020 FR-5 exists to prevent.
+RUSTAVI2_HONOURED_DISALLOW = ("/date/",)
+
+
+def path_is_forbidden(url: str) -> bool:
+    """Return True when a URL matches a disallow rule the project honours without being named in it.
+
+    Args:
+        url: Absolute URL.
+
+    Returns:
+        True for a Rustavi 2 path carrying ``/date/``.
+
+    Notes:
+        A guard rather than a walk rule: it is applied to every URL any walk is about to request, so a future
+        discovery mechanism that starts producing such links is stopped by the same code.
+    """
+    from urllib.parse import urlparse
+
+    path = urlparse(url).path
+    return any(fragment in path for fragment in RUSTAVI2_HONOURED_DISALLOW)

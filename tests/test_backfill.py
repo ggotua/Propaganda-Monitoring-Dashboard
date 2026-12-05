@@ -755,13 +755,17 @@ def test_gpb_feed_garbage_body_yields_no_cards() -> None:
 
 
 def test_fr8_source_without_mechanism_refused(tmp_path: Path) -> None:
+    """SPEC-023 E4: a source with no measured mechanism is refused before any request.
+
+    ``publika`` is the example since SPEC-023 gave ``imedi`` a mechanism (``imedi-archive-pages``).
+    """
     fetcher = FakeFetcher(robots="User-agent: *\nAllow: /\n")
 
     result = backfill_source(
-        make_source(source_id="imedi", name_en="Imedi", base_url="https://imedi.ge"),
+        make_source(source_id="publika", name_en="Publika", base_url="https://publika.ge"),
         fetcher,
         FakeStore(),
-        cursor_path=cursor_file(tmp_path, "imedi"),
+        cursor_path=cursor_file(tmp_path, "publika"),
     )
 
     assert result.refused_reason == "no backfill mechanism"

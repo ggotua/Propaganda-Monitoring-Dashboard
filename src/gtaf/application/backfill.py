@@ -18,14 +18,17 @@ route.
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 
 from gtaf.application.ingest_web import (
     DEFAULT_MAX_PAGES,
+    BodyCache,
     Fetcher,
     PublicationStore,
+    _cache_body,
     compute_yield,
     is_low_yield,
     store_article,
@@ -43,32 +46,58 @@ from gtaf.domain.web import (
     SiteDownError,
     WebFetchError,
     WebSource,
+    canonical_url,
     formula_load_more_url,
     gpb_feed_url,
+    imedi_archive_url,
+    looks_like_article,
+    numbered_article_urls,
     parse_article_date,
     parse_formula_cards,
     parse_gpb_feed,
+    parse_imedi_cards,
+    parse_sitemap,
+    path_is_forbidden,
     postv_article_url,
+    publication_id,
     robots_content_hash,
+    rustavi2_article_url,
+    rustavi2_head_id,
+    rustavi2_news_url,
+    tvpirveli_sitemap_url,
 )
+from gtaf.infrastructure.logging_setup import log_event
 
 # FR-8 names 2026-10-01 as the coverage window start; it is a constant rather than a magic number in the walk.
 DEFAULT_COVERAGE_START = date(2026, 10, 1)
 
-# Which walk serves which outlet (FR-8's table). GPB's row said "archive pages and category sections", which do
-# not paginate; the outlet's own `/akhali-ambebi/` markup declares the `witv/posts` feed instead (see
-# ``domain.web.GPB_FEED_PATH``), and that feed is the only mechanism measured to reach 2026-10-01.
+# How many consecutive dated articles older than the window start end a walk (SPEC-023 FR-3). Five keeps one
+# back-dated or pinned publication from stopping a walk a day early, without letting a genuinely exhausted
+# archive spend hundreds of requests on pages that cannot help.
+DEFAULT_GRACE_STOP = 5
+
+# Which walk serves which outlet (FR-8's table, extended by SPEC-023 FR-1). GPB's row said "archive pages and
+# category sections", which do not paginate; the outlet's own `/akhali-ambebi/` markup declares the
+# `witv/posts` feed instead (see ``domain.web.GPB_FEED_PATH``), and that feed is the only mechanism measured to
+# reach 2026-10-01.
 MECHANISMS = {
     "postv": "postv-id",
     "formula": "formula-load-more",
     "gpb": "gpb-feed",
+    "imedi": "imedi-archive-pages",
+    "tvpirveli": "tvpirveli-id-walk",
+    "rustavi2": "rustavi2-id-walk",
 }
 
-# First position of each walk when no cursor exists yet.
+# First position of each walk when no cursor exists yet. ``0`` is "not started" for the two id walks: neither
+# has a known start id until it has read the site (the sitemap head, or the listing head).
 START_POSITIONS = {
     "postv-id": POSTV_BACKFILL_START_ID,
     "formula-load-more": FORMULA_BACKFILL_START_ROW,
     "gpb-feed": 0,
+    "imedi-archive-pages": 1,
+    "tvpirveli-id-walk": 0,
+    "rustavi2-id-walk": 0,
 }
 
 
@@ -248,8 +277,11 @@ def backfill_source(
     max_requests: int = DEFAULT_MAX_PAGES,
     cursor_path: Path,
     now: datetime | None = None,
+    body_cache: BodyCache | None = None,
+    grace_stop: int = DEFAULT_GRACE_STOP,
+    logger: logging.Logger | None = None,
 ) -> BackfillResult:
-    """Walk one source back to ``start`` with a hard cap on requests (FR-8, FR-10).
+    """Walk one source back to ``start`` with a hard cap on requests (FR-8, FR-10; SPEC-023 FR-1).
 
     Args:
         source: Configured source; its ``source_id`` selects the mechanism.
@@ -259,6 +291,9 @@ def backfill_source(
         max_requests: Requests this run may spend.
         cursor_path: Where the resumable cursor lives.
         now: Fetch timestamp, injectable for tests.
+        body_cache: Cache that keeps each walked article's prose (SPEC-023 FR-8); None keeps nothing.
+        grace_stop: Consecutive dated articles older than ``start`` that end a walk (SPEC-023 FR-3).
+        logger: Structured logger; None logs nothing (the walk still runs).
 
     Returns:
         Counts and status for the run.
@@ -267,12 +302,32 @@ def backfill_source(
         A source with no measured mechanism is refused before any request, so a typo cannot start a crawl of the
         wrong outlet. A Formula robots.txt change halts the walk and asks George (FR-12); another outlet's change
         is honoured and logged.
+
+        Imedi's walk requests **cards only** (SPEC-023 A2), so it discovers publications without reading a body:
+        its ``fetched`` count stays 0, and therefore its yield is None. Recording 0 % there would read as "this
+        outlet has no text", which is not what happened — the bodies arrive through the shared body pass.
     """
     mechanism = MECHANISMS.get(source.source_id)
     if mechanism is None:
+        if logger is not None:
+            log_event(
+                logger,
+                logging.WARNING,
+                "ingest.refused",
+                source_id=source.source_id,
+                reason="no backfill mechanism",
+            )
         return BackfillResult(source_id=source.source_id, refused_reason="no backfill mechanism")
 
     robots_changed, robots_action = _robots_gate(source, fetcher, store)
+    if logger is not None and robots_changed:
+        log_event(
+            logger,
+            logging.WARNING,
+            "ingest.robots_changed",
+            source_id=source.source_id,
+            action=robots_action,
+        )
     if robots_action == "halt":
         return BackfillResult(
             source_id=source.source_id,
@@ -295,21 +350,41 @@ def backfill_source(
 
     moment = now or datetime.now(UTC).replace(tzinfo=None)
     counters = _Counters()
-    walk = {
-        "postv-id": _walk_postv,
-        "formula-load-more": _walk_formula,
-        "gpb-feed": _walk_gpb,
-    }[mechanism]
-    next_position, complete = walk(
-        source,
-        fetcher,
-        store,
-        start=start,
-        max_requests=max_requests,
-        position=cursor.next_position,
-        moment=moment,
-        counters=counters,
-    )
+    if mechanism in ("imedi-archive-pages", "tvpirveli-id-walk", "rustavi2-id-walk"):
+        new_walk = {
+            "imedi-archive-pages": _walk_imedi,
+            "tvpirveli-id-walk": _walk_tvpirveli,
+            "rustavi2-id-walk": _walk_rustavi2,
+        }[mechanism]
+        next_position, complete = new_walk(
+            source,
+            fetcher,
+            store,
+            start=start,
+            max_requests=max_requests,
+            position=cursor.next_position,
+            moment=moment,
+            counters=counters,
+            body_cache=body_cache,
+            grace_stop=grace_stop,
+            logger=logger,
+        )
+    else:
+        walk = {
+            "postv-id": _walk_postv,
+            "formula-load-more": _walk_formula,
+            "gpb-feed": _walk_gpb,
+        }[mechanism]
+        next_position, complete = walk(
+            source,
+            fetcher,
+            store,
+            start=start,
+            max_requests=max_requests,
+            position=cursor.next_position,
+            moment=moment,
+            counters=counters,
+        )
 
     oldest = cursor.oldest_date
     if counters.earliest is not None and (oldest is None or counters.earliest < oldest):
@@ -328,6 +403,49 @@ def backfill_source(
     # a robots-blocked or failed request leaves existence unknown — neither can enter a discovered count.
     yield_pct = compute_yield(counters.fetched, counters.with_text)
     store.record_source_run(source_id=source.source_id, coverage_from=oldest, yield_pct=yield_pct)
+    if logger is not None:
+        # FR-11: the walk path emitted nothing before this, so a run's only trace was the coverage report.
+        # Never a body, never a title: counts, a position and a date.
+        log_event(
+            logger,
+            logging.INFO,
+            "ingest.source",
+            source_id=source.source_id,
+            mechanism=mechanism,
+            requests=counters.requests,
+            discovered=counters.fetched,
+            stored=counters.stored,
+            stored_with_text=counters.with_text,
+            yield_pct=None if yield_pct is None else round(yield_pct, 1),
+            robots_status="changed" if robots_changed else "unchanged",
+            coverage_from=oldest.isoformat() if oldest else None,
+        )
+        if counters.stopped:
+            log_event(
+                logger,
+                logging.WARNING,
+                "ingest.source_stopped",
+                source_id=source.source_id,
+                reason=counters.stopped_reason,
+            )
+        if not complete and not counters.stopped and counters.requests >= max_requests:
+            log_event(
+                logger,
+                logging.INFO,
+                "ingest.walk_paused",
+                source_id=source.source_id,
+                next_position=next_position,
+                requests=counters.requests,
+            )
+        if not complete and oldest is not None and oldest > start:
+            log_event(
+                logger,
+                logging.WARNING,
+                "ingest.coverage_gap",
+                source_id=source.source_id,
+                coverage_from=oldest.isoformat(),
+                wanted_from=start.isoformat(),
+            )
 
     return BackfillResult(
         source_id=source.source_id,
@@ -739,3 +857,390 @@ def _walk_gpb(
             break
 
     return offset, complete
+
+
+def _permitted(fetcher: Fetcher, url: str) -> bool:
+    """Return True when a walk may request a URL (SPEC-023 FR-5).
+
+    Args:
+        fetcher: Page fetcher carrying the site's robots policy.
+        url: URL about to be requested.
+
+    Returns:
+        True when robots.txt allows it and it does not match a rule the project honours without being named
+        in it (Rustavi 2's ``*/date/*``, A1).
+    """
+    return fetcher.allowed(url) and not path_is_forbidden(url)
+
+
+def _walk_imedi(
+    source: WebSource,
+    fetcher: Fetcher,
+    store: PublicationStore,
+    *,
+    start: date,
+    max_requests: int,
+    position: int,
+    moment: datetime,
+    counters: _Counters,
+    body_cache: BodyCache | None = None,
+    grace_stop: int = DEFAULT_GRACE_STOP,
+    logger: logging.Logger | None = None,
+) -> tuple[int, bool]:
+    """Walk Imedi's ``/archive?page=N`` cards downwards (SPEC-023 FR-1, A2).
+
+    Args:
+        source: Configured Imedi source.
+        fetcher: Page fetcher.
+        store: Publication persistence.
+        start: Earliest day the walk must reach.
+        max_requests: Requests this run may spend.
+        position: First archive page to read.
+        moment: Fetch timestamp written on stored rows.
+        counters: Per-run counters, updated in place.
+        body_cache: Unused — a card-only walk reads no article page, so it has no body to cache (A2).
+        grace_stop: Consecutive dated cards older than ``start`` that end the walk.
+        logger: Unused here; the caller logs the run's outcome.
+
+    Returns:
+        ``(next_page, complete)``.
+
+    Notes:
+        Cards only: the page carries twenty dated cards and the article pages carry no machine-readable date at
+        all, so the card stamp is both the discovery and the date. Article pages are not requested, which is
+        what keeps this walk at ≈ 695 requests instead of ≈ 13,900 (A2).
+    """
+    del body_cache, logger  # a card-only walk has no article page to read
+    page_number = max(position, 1)
+    consecutive_old = 0
+    complete = False
+
+    while counters.requests < max_requests:
+        url = imedi_archive_url(source.base_url, page_number)
+        if not _permitted(fetcher, url):
+            counters.robots_blocked += 1
+            counters.stopped, counters.stopped_reason = True, f"robots.txt disallows {url}"
+            return page_number, False
+        try:
+            fragment = fetcher.get(url)
+        except (HttpBlockedError, RequestTimeoutError, SiteDownError) as exc:
+            counters.stopped, counters.stopped_reason = True, str(exc)
+            return page_number, False
+        except WebFetchError as exc:
+            counters.requests += 1
+            if exc.status in ABSENT_PAGE_HTTP:
+                # Past the last page: the archive has been walked to its end.
+                complete = True
+                break
+            counters.failed += 1
+            counters.stopped, counters.stopped_reason = True, str(exc)
+            return page_number, False
+        counters.requests += 1
+
+        cards = parse_imedi_cards(
+            fragment, base_url=source.base_url, link_pattern=source.link_pattern
+        )
+        if not cards:
+            # An empty page is the end of the archive, not a block.
+            complete = True
+            break
+
+        for card in cards:
+            if not _permitted(fetcher, card.url):
+                counters.robots_blocked += 1
+                continue
+            canonical = canonical_url(card.url)
+            counters.stored += store.upsert_publication(
+                (
+                    publication_id(source.source_id, canonical),
+                    source.source_id,
+                    canonical,
+                    card.title,
+                    card.published_at,
+                    card.programme,
+                    "",
+                    None,
+                    0,
+                    moment,
+                )
+            )
+            if card.published_at is None:
+                counters.undated += 1
+                continue
+            day = card.published_at.date()
+            if counters.earliest is None or day < counters.earliest:
+                counters.earliest = day
+            if day < start:
+                consecutive_old += 1
+                if consecutive_old >= grace_stop:
+                    complete = True
+                    break
+            else:
+                consecutive_old = 0
+        if complete:
+            break
+        page_number += 1
+
+    return page_number, complete
+
+
+def _walk_tvpirveli(
+    source: WebSource,
+    fetcher: Fetcher,
+    store: PublicationStore,
+    *,
+    start: date,
+    max_requests: int,
+    position: int,
+    moment: datetime,
+    counters: _Counters,
+    body_cache: BodyCache | None = None,
+    grace_stop: int = DEFAULT_GRACE_STOP,
+    logger: logging.Logger | None = None,
+) -> tuple[int, bool]:
+    """Walk TV Pirveli's sitemap ids downwards, dating each article from its own page (SPEC-023 FR-1).
+
+    Args:
+        source: Configured TV Pirveli source.
+        fetcher: Page fetcher.
+        store: Publication persistence.
+        start: Earliest day the walk must reach.
+        max_requests: Requests this run may spend.
+        position: Next id to walk (``0`` = not started, read the head from the sitemap).
+        moment: Fetch timestamp written on stored rows.
+        counters: Per-run counters, updated in place.
+        body_cache: Cache that keeps each article's prose (FR-8).
+        grace_stop: Consecutive dated articles older than ``start`` that end the walk.
+        logger: Unused here; the caller logs the run's outcome.
+
+    Returns:
+        ``(next_id, complete)``.
+
+    Notes:
+        The sitemap is read first, once per run, because it is the only place the (id, slug) pairs exist and
+        because a bare id answers 200 with *some* page: a wrong slug would be stored as a real publication. Its
+        ``lastmod`` is worthless (one value for all 13,708 URLs, measured 2026-12-05), so every date comes from
+        the article page — which is also its body for FR-8.
+
+        A nonexistent id answers with a page rather than a 404, so the walk cannot use the status to decide
+        anything; only the date and the grace rule can end it.
+    """
+    del logger  # the caller logs the run's outcome
+    sitemap_url = tvpirveli_sitemap_url(source.base_url)
+    if not _permitted(fetcher, sitemap_url):
+        counters.robots_blocked += 1
+        counters.stopped, counters.stopped_reason = True, f"robots.txt disallows {sitemap_url}"
+        return position, False
+    try:
+        sitemap = fetcher.get(sitemap_url, timeout=60)
+    except (HttpBlockedError, RequestTimeoutError, SiteDownError) as exc:
+        counters.stopped, counters.stopped_reason = True, str(exc)
+        return position, False
+    except WebFetchError as exc:
+        counters.requests += 1
+        counters.failed += 1
+        counters.stopped, counters.stopped_reason = True, str(exc)
+        return position, False
+    counters.requests += 1
+
+    pairs = numbered_article_urls(parse_sitemap(sitemap, base_url=source.base_url, pattern=r"/ka/"))
+    pairs = tuple((identifier, url) for identifier, url in pairs if looks_like_article(url))
+    if not pairs:
+        counters.stopped, counters.stopped_reason = True, "the sitemap listed no article URLs"
+        return position, False
+
+    current = position if position > 0 else pairs[0][0]
+    consecutive_old = 0
+    complete = False
+    paused = False
+
+    for identifier, url in pairs:
+        if identifier > current:
+            continue  # walked by an earlier run
+        if counters.requests >= max_requests:
+            paused = True
+            break
+        if not _permitted(fetcher, url):
+            counters.robots_blocked += 1
+            current = identifier - 1
+            continue
+        try:
+            page = fetcher.get(url)
+        except (HttpBlockedError, RequestTimeoutError, SiteDownError) as exc:
+            counters.stopped, counters.stopped_reason = True, str(exc)
+            return current, False
+        except WebFetchError as exc:
+            counters.requests += 1
+            if exc.status in ABSENT_PAGE_HTTP:
+                counters.gaps += 1
+                current = identifier - 1
+                continue
+            counters.failed += 1
+            counters.stopped, counters.stopped_reason = True, str(exc)
+            return current, False
+        counters.requests += 1
+        counters.fetched += 1
+        current = identifier - 1
+
+        outcome = store_article(
+            source, url=url, title="", page=page, published_at=None, moment=moment, store=store
+        )
+        if outcome.duplicate:
+            counters.duplicates += 1
+            counters.with_text += (
+                1  # its prose is already stored under the URL that carried it first
+            )
+        else:
+            counters.stored += outcome.stored
+            if outcome.with_text:
+                counters.with_text += 1
+            _cache_body(body_cache, publication_id(source.source_id, canonical_url(url)), page)
+
+        if outcome.published_at is None:
+            # No reliable date says nothing about where this id sits in time, so it neither resets nor
+            # extends the run of older articles (FR-4).
+            if not outcome.duplicate:
+                counters.undated += 1
+            continue
+        day = outcome.published_at.date()
+        if counters.earliest is None or day < counters.earliest:
+            counters.earliest = day
+        if day < start:
+            consecutive_old += 1
+            if consecutive_old >= grace_stop:
+                complete = True
+                break
+        else:
+            consecutive_old = 0
+
+    if not complete and not paused:
+        # Every id the sitemap lists has been read: the archive is exhausted, which FR-2 records as the
+        # earliest date actually reached rather than as success.
+        complete = True
+    return current, complete
+
+
+def _walk_rustavi2(
+    source: WebSource,
+    fetcher: Fetcher,
+    store: PublicationStore,
+    *,
+    start: date,
+    max_requests: int,
+    position: int,
+    moment: datetime,
+    counters: _Counters,
+    body_cache: BodyCache | None = None,
+    grace_stop: int = DEFAULT_GRACE_STOP,
+    logger: logging.Logger | None = None,
+) -> tuple[int, bool]:
+    """Walk Rustavi 2's ``/ka/news/<id>`` space downwards (SPEC-023 FR-1).
+
+    Args:
+        source: Configured Rustavi 2 source.
+        fetcher: Page fetcher.
+        store: Publication persistence.
+        start: Earliest day the walk must reach.
+        max_requests: Requests this run may spend.
+        position: Next article id to read (``0`` = not started, read the head from the listing).
+        moment: Fetch timestamp written on stored rows.
+        counters: Per-run counters, updated in place.
+        body_cache: Cache that keeps each article's prose (FR-8).
+        grace_stop: Consecutive dated articles older than ``start`` that end the walk.
+        logger: Unused here; the caller logs the run's outcome.
+
+    Returns:
+        ``(next_id, complete)``.
+
+    Notes:
+        The request *is* the article: ``/ka/news/<id>`` answers 200 with the full page and its JSON-LD date, so
+        one request both discovers and reads a publication. Ids are dense but not contiguous (52 items across 60
+        ids on 2026-12-05), so a 404 is a hole that costs one request and never ends the walk.
+
+        The head id is read from the listing rather than assumed, because the id space moves ~105-121 ids a
+        day and a stale constant would either skip publications or spend thousands of requests on nothing.
+    """
+    del logger  # the caller logs the run's outcome
+    current = position
+
+    if current <= 0:
+        listing_url = rustavi2_news_url(source.base_url)
+        if not _permitted(fetcher, listing_url):
+            counters.robots_blocked += 1
+            counters.stopped, counters.stopped_reason = True, f"robots.txt disallows {listing_url}"
+            return position, False
+        try:
+            listing = fetcher.get(listing_url)
+        except (HttpBlockedError, RequestTimeoutError, SiteDownError) as exc:
+            counters.stopped, counters.stopped_reason = True, str(exc)
+            return position, False
+        except WebFetchError as exc:
+            counters.requests += 1
+            counters.failed += 1
+            counters.stopped, counters.stopped_reason = True, str(exc)
+            return position, False
+        counters.requests += 1
+        head = rustavi2_head_id(listing)
+        if head is None:
+            counters.stopped, counters.stopped_reason = True, "the listing carried no article links"
+            return position, False
+        current = head
+
+    consecutive_old = 0
+    complete = False
+
+    while current > 0 and counters.requests < max_requests:
+        url = rustavi2_article_url(source.base_url, current)
+        if not _permitted(fetcher, url):
+            counters.robots_blocked += 1
+            current -= 1
+            continue
+        try:
+            page = fetcher.get(url)
+        except (HttpBlockedError, RequestTimeoutError, SiteDownError) as exc:
+            counters.stopped, counters.stopped_reason = True, str(exc)
+            return current, False
+        except WebFetchError as exc:
+            counters.requests += 1
+            if exc.status in ABSENT_PAGE_HTTP:
+                counters.gaps += 1
+                current -= 1
+                continue
+            counters.failed += 1
+            counters.stopped, counters.stopped_reason = True, str(exc)
+            return current, False
+        counters.requests += 1
+        counters.fetched += 1
+        current -= 1
+
+        outcome = store_article(
+            source, url=url, title="", page=page, published_at=None, moment=moment, store=store
+        )
+        if outcome.duplicate:
+            counters.duplicates += 1
+            counters.with_text += 1
+        else:
+            counters.stored += outcome.stored
+            if outcome.with_text:
+                counters.with_text += 1
+            _cache_body(body_cache, publication_id(source.source_id, canonical_url(url)), page)
+
+        if outcome.published_at is None:
+            if not outcome.duplicate:
+                counters.undated += 1
+            continue
+        day = outcome.published_at.date()
+        if counters.earliest is None or day < counters.earliest:
+            counters.earliest = day
+        if day < start:
+            consecutive_old += 1
+            if consecutive_old >= grace_stop:
+                complete = True
+                break
+        else:
+            consecutive_old = 0
+
+    if current <= 0:
+        # Ids are exhausted: there is nothing older to ask for.
+        complete = True
+    return current, complete
