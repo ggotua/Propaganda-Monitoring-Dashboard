@@ -10,6 +10,7 @@ Status:       See `SPEC-023.status`. This line is for human reference only.
 Dependencies: SPEC-018 (web corpus + `sources` schema), SPEC-020 (FR-6 yield, FR-8 walk pattern, FR-9 dates,
               `backfill.py`), SPEC-022 (§4.4 body cache)
 Related docs: D-034 (separate corpora), D-046 (Rustavi 2's 16/43 yield), D-048 (leanings, Formula robots),
+              D-049 (GPB feed), D-050 (George's answers to §9 as recorded 2026-12-05),
               `docs/COVERAGE-REPORT1.md` (2026-12-04), `docs/specs/SPEC-020-new-outlets.md` (Implementation Status)
 
 ---
@@ -27,7 +28,7 @@ Pirveli, 20 to Rustavi 2**, no database write, no body stored. §8 records each 
 
 | Outlet | Why it stops where it stops (measured) | Mechanism this spec adds |
 |---|---|---|
-| Imedi (`imedi.ge`) | its `/archive` listing **does paginate** (`?page=N`, 20 dated cards per page) but the ingest reads one listing page per run, so a nightly run adds 20 rows; the sitemap is a **rolling** window (today 2026-10-05 … 2026-12-05) and can no longer reach 2026-10-01 | `imedi-archive-pages`: walk `?page=1…N` |
+| Imedi (`imedi.ge`) | its `/archive` listing **does paginate** (`?page=N`, 20 dated cards per page) but the ingest reads one listing page per run, so a nightly run adds 20 rows; the sitemap is a **rolling** window (today 2026-10-05 … 2026-12-05) and can no longer reach 2026-10-01 | `imedi-archive-pages`: walk `?page=1…N`, **cards only** (George, 2026-12-05, A2) |
 | TV Pirveli (`tvpirveli.ge`) | the listing does **not** paginate (`?page=2` re-serves page 1, `/page/2` is 404, `/ka/rss` is 404) and the site's `_cmssitemap` carries **one `lastmod` for all 13,708 URLs** (2026-12-05, i.e. regeneration time), so no date signal | `tvpirveli-id-walk`: walk the sitemap's numeric ids downwards, date each article from its own page |
 | Rustavi 2 (`rustavi2.ge`) | `/ka/news` shows the newest **52** items and `?page=`, `/page/` and `/ka/news/all` all re-serve the same head; the sitemap is stale (`lastmod` 2017, ids ≤ 73,901 while the site is at 373,643) | `rustavi2-id-walk`: walk `/ka/news/<id>` downwards |
 
@@ -38,27 +39,30 @@ request cap per run, the 2 s fetcher, `store_article` for one canonical store pa
 ### Non-Goals
 
 - No new outlet and no change to a leaning. Leanings stay as George recorded them (D-048).
-- No change to the 2026-10-01 window start, and no re-dating of rows already stored.
+- No change to the 2026-10-01 window start, and no re-dating of rows already stored (George, A5).
 - No merged broadcast/web figure (D-034 §1); the broadcast corpus stays frozen (D-033).
 - No evasion of a block: no proxy, no header spoofing, no retry by another route (SPEC-020 FR-10).
 - No backfill of the three independent sites (Publika, Netgazeti, Civil.ge) — their feeds are a separate question.
 - No guessing of a missing date: a publication with no reliable date is stored, counted and excluded from shares
   (SPEC-020 FR-9).
+- No re-extraction of a body a **fit has used**. FR-13's re-fetch is limited to publications with no
+  `publication_topics` row, so the single-version rule never rewrites evidence a figure rests on.
 
 ## 2. Boundaries
 
 ✅ Always: re-read `robots.txt` at every run; keep ≥ 2 s between requests to one origin; cap requests per run; record
-`coverage_from` and per-run yield; record each date with its precision and its source; state in the report which outlet
-reached which date.
+`coverage_from` and per-run yield; record each date with its precision and its source; record the extractor version with
+every cached body (FR-13); state in the report which outlet reached which date.
 
-⚠️ Ask first: raising a walk's volume above the request cap in §4; changing `sources.access_mode`; adopting the archive
-container/extractor change in FR-7 (it changes the *future* stored text for every outlet, not just these three);
-reading Rustavi 2's Googlebot-only `robots.txt` group as "no rule applies to us" (§9, question 1); fetching article
-pages for Imedi (the volume choice in §9, question 2).
+⚠️ Ask first: raising a walk's volume above the request cap in §4; changing `sources.access_mode`; switching Imedi back
+to **article pages** (George chose card-only, A2 — that switch multiplies its request count by ~20, so it is a new
+decision, not a tuning change); replacing a cached body a fit has used; changing a threshold in FR-7 or FR-14 to make a
+measurement look better.
 
-🚫 Never: request a robots-disallowed path (Imedi `/api/`, `/preview/`, `/en/preview/`; Rustavi 2 `/date/…`); fill a
-missing date or a missing day by guessing; substitute the excerpt share for the yield; publish a per-outlet volume
-figure without its yield; merge broadcast and web counts.
+🚫 Never: request a robots-disallowed path (Imedi `/api/`, `/preview/`, `/en/preview/`; Rustavi 2 `/date/…`, honoured
+even though only a Googlebot group names it — A1); fill a missing date or a missing day by guessing; substitute the
+excerpt share for the yield; publish a per-outlet volume figure without its yield; merge broadcast and web counts;
+rewrite an existing cached body outside FR-13's re-fetch.
 
 ## 3. Acceptance criteria (EARS)
 
@@ -67,8 +71,8 @@ figure without its yield; merge broadcast and web counts.
 
   | Outlet | Mechanism key | Discovery | Article page requested? |
   |---|---|---|---|
-  | Imedi | `imedi-archive-pages` | `GET https://imedi.ge/archive?page=<N>`, N = 1, 2, 3 …; 20 cards per page, each carrying a stamp `parse_listing` already reads | only if George opts into article pages (§9 q2) |
-  | TV Pirveli | `tvpirveli-id-walk` | ids from `GET https://tvpirveli.ge/_cmssitemap` (13,699 article URLs, ids 101 … 140,449), walked **downwards** from the newest | yes — the page is the only date source |
+  | Imedi | `imedi-archive-pages` | `GET https://imedi.ge/archive?page=<N>`, N = 1, 2, 3 …; 20 cards per page, each carrying a stamp `parse_listing` already reads | **no** — cards only (A2); bodies come from the shared `ingest-web --bodies` pass |
+  | TV Pirveli | `tvpirveli-id-walk` | ids from `GET https://tvpirveli.ge/_cmssitemap` (13,699 article URLs, ids 101 … 140,449), walked **downwards** from the newest | yes — the page is the only date source (and its body is cached, FR-8) |
   | Rustavi 2 | `rustavi2-id-walk` | `GET https://rustavi2.ge/ka/news/<id>`, walked downwards from the head id read from `/ka/news` | yes — that request *is* the article |
 
 - **FR-2** THE SYSTEM SHALL walk each outlet back to `start = 2026-10-01`, SHALL record the earliest day reached in
@@ -77,226 +81,6 @@ figure without its yield; merge broadcast and web counts.
   by guessing, and a walk never reports success for a day it did not see.
 
 - **FR-3** THE SYSTEM SHALL end a walk on a *grace* rule, not on the first old article: WHEN `grace_stop` consecutive
-
-- **FR-7** THE SYSTEM SHALL record, per run, the yield (articles discovered and read ÷ those from which body text was
-  extracted) through the same `compute_yield` / `is_low_yield` pair SPEC-020 FR-6 defines, SHALL write it to
-  `sources.yield_pct`, and SHALL flag a yield below `min_yield_pct` as "low yield". The stored excerpt share is a
-  different measure and SHALL NOT be reported as yield.
-
-  Measured cause of a low yield on Rustavi 2, and what raises it: on 11 article pages fetched today, **10 carried
-  prose** (146–1,289 characters) and **1 carried none** (`/ka/news/373643`) — because its **lead paragraph contains
-  "ასევე"**, which `TEASER_MARKERS` reads as "another story starts here" and breaks *before* keeping any paragraph.
-  Raising the yield is therefore three concrete changes, each testable offline against a saved page:
-  1. apply the teaser-marker break only **after** the lead paragraphs are kept (or only when a paragraph *starts* with
-     the marker), so a lead sentence containing "ასევე" no longer empties the excerpt;
-  2. add Rustavi 2's real body container (`<div class="txt" id="nw_txt">`, `<span itemprop="articleBody">`) to
-     `BODY_CONTAINERS`, so extraction starts at the article instead of scanning the whole page;
-  3. keep reporting the *short* items as short: a video item with 146 characters is neither a 0 % item nor a
-     1,500-character article — `body_chars` per outlet is reported next to the yield.
-
-  The historical figure (Rustavi 2 "16 of 43 ≈ 37 %", D-046) is not reproduced by today's 11-page sample (91 % of pages
-  carry *some* prose). The two are reconcilable through text **length** per page, which is why FR-7 reports both.
-
-- **FR-8** THE SYSTEM SHALL write each walked article's full prose to the SPEC-022 §4.4 body cache during the walk —
-  the follow-up `docs/STATUS.md` records, that the FR-8 backfill path does not cache bodies — so a second
-  `ingest-web --bodies` pass is not needed for the articles these walks fetch. The cache keeps its `write_once`
-  invariant: a second fetch of an edited page never rewrites stored text.
-
-- **FR-9** THE SYSTEM SHALL treat HTTP 403/429, a request timeout or a dead host as a stop for that outlet for this run
-  (log it; no retry by another route; the cursor stays where it is), and SHALL skip and log a source whose site is down.
-
-- **FR-10** THE SYSTEM SHALL deduplicate by canonical URL and by body fingerprint, exactly as the ingest does, so a
-  second pass over the same ids adds no row; a re-read id is a `duplicate`, not a new publication, and its prose counts
-  as text in the yield (SPEC-020 FR-6 as repaired 2026-12-05).
-
-- **FR-11** THE SYSTEM SHALL emit the `ingest.*` log events SPEC-020 §6 names — `ingest.source`, `ingest.robots_changed`,
-
-## 4. Examples (EP + BVA)
-
-| Case | Input | Expected | Test |
-|---|---|---|---|
-| E1 (FR-1) | source `imedi` | `imedi-archive-pages` selected; `?page=1…` requested | `test_fr1_imedi_archive_mechanism` |
-| E2 (FR-1) | source `tvpirveli` | `tvpirveli-id-walk` selected; ids read from `_cmssitemap` | `test_fr1_tvpirveli_id_mechanism` |
-| E3 (FR-1) | source `rustavi2` | `rustavi2-id-walk` selected; head id read from `/ka/news` | `test_fr1_rustavi2_id_mechanism` |
-| E4 (FR-1) | source `publika` (no mechanism) | refused before any request | `test_fr1_source_without_mechanism_refused` |
-| E5 (FR-2) | walk reaches 2026-10-01 | cursor `complete`; `coverage_from = 2026-10-01` | `test_fr2_reaches_window` |
-| E6 (FR-2) | archive/ids exhausted at 2026-10-04 | `coverage_from = 2026-10-04`; report states the 3-day gap | `test_fr2_gap_recorded_and_reported` |
-| E7 (FR-3) | one article dated 2026-09-20 among newer ones | walk continues (grace not reached) | `test_fr3_single_old_article_does_not_stop` |
-| E8 (FR-3) | `grace_stop` consecutive articles older than start | walk stops, cursor `complete` | `test_fr3_grace_stop_completes` |
-| E9 (FR-4) | TV Pirveli page with `datePublished": "2026-09-26T20:55"` | `published_at = 2026-09-26 16:55` UTC (offset applied), precision minute | `test_fr4_iso_without_seconds_parsed` |
-| E10 (FR-4) | TV Pirveli page with only the visible `26.09.26 20:55` | date read from the byline | `test_fr4_visible_dd_mm_yy_byline` |
-| E11 (FR-4) | Imedi card without a stamp | row stored undated, counted, excluded from shares | `test_fr4_undated_stored_and_counted` |
-| E12 (FR-5) | Imedi URL `/api/…` or `/preview/…` | never requested (`robots.txt` disallows) | `test_fr5_imedi_api_not_requested` |
-| E13 (FR-6) | run hits `max_requests_per_run` | `paused`, cursor advanced, resumable | `test_fr6_cap_pauses_and_resumes` |
-| E14 (FR-7) | page whose lead paragraph contains "ასევე" | excerpt kept, not emptied | `test_fr7_lead_containing_aseve_keeps_text` |
-| E15 (FR-7) | Rustavi 2 page with `id="nw_txt"` body | body region starts at the article container | `test_fr7_rustavi2_body_container` |
-| E16 (FR-7) | walk yields 16 of 43 | `yield_pct ≈ 37.2`, flagged low (`< 40`) | `test_fr7_low_yield_flagged` |
-| E17 (FR-8) | walked article with prose | body written once to the cache; second walk writes nothing | `test_fr8_walk_caches_body_once` |
-| E18 (FR-9) | HTTP 429 mid-walk | stop, log, cursor unchanged | `test_fr9_block_stops_and_keeps_cursor` |
-| E19 (FR-10) | same id walked twice | one row; second is a duplicate; text still counts | `test_fr10_second_pass_adds_no_row` |
-| E20 (FR-11) | any completed walk | `ingest.source` log event carries discovered, text, yield, requests | `test_fr11_ingest_source_logged` |
-
-Each `Test` is a named pytest test in `tests/`, offline against saved fixtures (the pages captured by §8's probe live
-under `tests/fixtures/web/` once this spec is approved), no network.
-
-Defaults (proposals; George may change them at approval): `coverage_start = 2026-10-01`, `grace_stop = 5` (POSTV uses
-`POSTV_STOP_GRACE`), `max_requests_per_run = 400`, `request_delay_s = 2`, `request_timeout_s = 30`, `min_yield_pct = 40`
-(unchanged from SPEC-020). At 2 s per request a 400-request run is ≈ 13 minutes of wall clock.
-
-### Measured cost of each walk (estimation basis in §8)
-
-| Outlet | Window-start position (measured) | Requests to reach it | Runs at 400/run | Wall clock at 2 s |
-|---|---|---|---|---|
-
-## 5. Requirements mapping
-
-| Requirement | Enforced by |
-|---|---|
-| FR-1 mechanism per outlet | a `MECHANISMS` entry per `source_id` in `application/backfill.py`; refusal before any request |
-| FR-2 window + `coverage_from` | the walk's stop rule + `record_source_run(coverage_from=…)`; the report states the gap |
-| FR-3 grace stop | the walk's consecutive-old counter (as POSTV already does) |
-| FR-4 dates + precision | per-outlet date source in `domain/web.py`; the no-seconds ISO form accepted by `_parse_iso_datetime` |
-| FR-5 robots + delay | `BrowserFetcher` (RFC 9309 parser, per-origin throttle); `sources.robots_hash` re-checked per run |
-| FR-6 cap + resumable cursor | `max_requests` in the walk + `data/backfill/<source>.json` |
-| FR-7 yield + low-yield flag | `compute_yield` / `is_low_yield` → `sources.yield_pct`; extractor changes in `domain/web.py` |
-| FR-8 body cache during the walk | `WebBodyCache.write_once` called from the walk's store step |
-| FR-9 stops and skips | the walk's typed-error branches + logging |
-| FR-10 dedupe | canonical URL + `body_fingerprint` in `store_article` |
-| FR-11 log events | `ingest.*` events emitted from `ingest_web.py` and `backfill.py` |
-| FR-12 no schema change | cursor JSON only; schema stays v18 |
-
-## 6. Logging
-
-Emit from the walk path, never an article body: `ingest.source` (source_id, discovered, stored_with_text, yield_pct,
-requests, robots_status), `ingest.robots_changed` (source_id, old_hash, new_hash), `ingest.refused` (source_id, reason),
-`ingest.source_stopped` (source_id, reason), `ingest.coverage_gap` (source_id, coverage_from), and
-`ingest.walk_paused` (source_id, next_position, requests) for a cap hit. Event names are dotted and stable — treat them
-as an API (`docs/steering/conventions.md`).
-
-## 7. Stage 6 validity: three ways this could mislead or break
-
-1. **Coverage read as content.** Filling October for Imedi, TV Pirveli and Rustavi 2 makes a six-outlet weekly table
-   possible for the first time. It does not make the outlets comparable: the volume split is already 5.5:1 and the
-   genres differ (Rustavi 2 is video-heavy, TV Pirveli is a CMS dump). *Mitigation:* per-outlet figures only, or per
-   side with the outlet counts printed, and every volume figure carries its yield (D-048, D-034).
-2. **A re-dated corpus read as a corrected one.** TV Pirveli's 670 existing rows sit at 00:00 because the sitemap's
-
-## 8. Probe evidence (read-only, 2026-12-05)
-
-`BrowserFetcher(delay_s=2.0)`, `robots.txt` read first and honoured, 16 / 14 / 20 requests, no database write. The saved
-bodies were analysed with the project's own `parse_listing`, `parse_article_date`, `extract_excerpt` and `extract_body`,
-so each finding is a property of *this* code, not of a hand reading.
-
-### Imedi — 16 requests
-
-| # | Request | Result |
-|---|---|---|
-| 1 | `/robots.txt` | 200, 121 B: `User-agent: *`, `Allow: /`, `Disallow: /api/`, `/preview/`, `/en/preview/`, `Sitemap: https://imedi.ge/sitemap.xml` |
-| 2, 44 | `/sitemap.xml` | 200, 1.60 MB: **5,013 `<url>`, every one with `<lastmod>`**, but only **34 distinct lastmod dates**, range **2026-10-05 … 2026-12-05** → a rolling window, already 4 days short of 2026-10-01 |
-| 3 | `/archive` | 200: 20 dated cards; `parse_listing` returns 21 items, 20 dated; `page=2…6` links present |
-| 4, 5, 41, 42, 43, r3-1 | `/archive?page=2`, `10`, `40`, `80`, `120`, `300` | each a **different** 20-card page → pagination is real. Oldest card reached: 2026-11-19 at page 120, **2026-11-07 at page 300** |
-| 6 | `/archive/page/2` | 200 but the "no news found" page, 0 cards — not a route |
-| 7, 8 | `/feed`, `/rss` | 200 "Redirect" pages, no RSS |
-| 9 | `/ge/` | 200, 200 links (home page) |
-| 10 | `/sitemap_index.xml` | **404** (one flat sitemap, no index) |
-| 45 | article `/ge/politika/476276/…` | 200: `extract_excerpt` 823 chars, `parse_article_date` **None** (no meta, no `<time>`, no JSON-LD, no visible stamp) |
-
-### TV Pirveli — 14 requests
-
-| # | Request | Result |
-|---|---|---|
-| 1 | `/robots.txt` | 200, 69 B: `Allow: /`, `Sitemap: https://tvpirveli.ge/_cmssitemap` |
-| 2, 41 | `/_cmssitemap` | 200, 3.10 MB: **13,708 `<url>`, 13,699 article-shaped**, ids **101 … 140,449**, and **every `<lastmod>` is `2026-12-05`** (1 distinct value) → regeneration time, no publication date |
-| 3 | `/ka/siaxleebi/politika` | 200: 27 cards; `parse_listing` 27 items, **0 dated**; each card shows `05.12.26 15:23` in `tvpcard__date`, which the parser does not read |
-| 4 | `?page=2` | same 27 cards → no pagination |
-| 5 | `/ka/siaxleebi/politika/page/2` | **404** |
-| 6 | `/sitemap.xml` | **404** |
-| 7 | `/ka/rss` | **404** |
-| 8 | `/ka/siaxleebi` | 200, 27 cards (section root, same head) |
-| 42 | article `…/politika/140471-…` (2026-12-05) | 200: `extract_excerpt` 1,500; JSON-LD `"datePublished" : "2026-12-05T15:23"` → `_parse_iso_datetime` **None** (no seconds); visible `news__date-text` `05.12.26 15:23` |
-
-### Rustavi 2 — 20 requests
-
-| # | Request | Result |
-|---|---|---|
-| 1 | `/robots.txt` | 200, 40 B: a **single** `User-agent: Googlebot` group, `Disallow: */date/*` — there is **no `*` group** (§9 q1) |
-| 2 | `/sitemap.xml` | 200: 642 `<loc>`, 162 `/ka/news/` locs, ids ≤ **73,901**, `lastmod` **2017** → stale, cannot reach 2026-10-01 |
-| 3 | `/ka/news` | 200: `parse_listing` **52 items, 0 dated**; each card has `<div class="date_l en">05-12-2026</div>` + `<span class="dt">15:40</span>`; newest id 373,643, oldest 373,584 |
-| 4, 5, 6 | `?page=2`, `/page/2`, `?page=10` | **the same 52 items** → no pagination (`?page=` appears in the markup but the server ignores it) |
-| 7, 8 | `/feed`, `/rss` | **404** |
-| 9 | `/ka/news/all` | 200, 44 cards, same head → not a deeper route |
-| 41–45 | `/ka/news/373643`, `/370000`, `/360000`, `/350000`, `/340000` | all 200; JSON-LD `datePublished` with offset → `parse_article_date` **works**: 2026-12-05, 2026-11-05, 2026-08-02, 2026-05-08, 2026-02-15 |
-| 46–51 | `/ka/news/373642`, `373640`, `373638`, `373635`, `373633`, `373631` | all 200, dated 2026-12-05; excerpts 447, 1,289, 286, 398, 146, 270 chars |
-
-Id ↔ date calibration: 373,643 → 2026-12-05; 370,000 → 2026-11-05 (3,643 ids / 30 days); 360,000 → 2026-08-02
-(10,000 / 95 days); 350,000 → 2026-05-08; 340,000 → 2026-02-15. **≈ 105–121 ids/day**, so **2026-10-01 ≈ id 366,300**
-and a full walk from the head is ≈ 7,350 ids.
-
-Text yield, measured on the 11 article pages above: 10 carried prose (146–1,289 chars), 1 carried none
-(`/ka/news/373643`, the "ასევე" lead-paragraph case in FR-7). For reference, the D-046 figure in the corpus is 16 of 43
-≈ 37 %; today's listing route stores 52 items per run and every one is dated from its own page.
-
-## 9. Questions for George (stop conditions, not decisions taken here)
-
-1. **Rustavi 2's `robots.txt` names only Googlebot** (`Disallow: */date/*`). Read literally (RFC 9309), no group
-   applies to this project's agent, so nothing is disallowed. The proposal is to honour `*/date/*` anyway — it costs
-   nothing (the walk uses `/ka/news/<id>`), and reading a robots file as inapplicable because of a missing `*` group
-   is the kind of cleverness SPEC-020 FR-5 exists to prevent. **Confirm "honour it anyway", or record the literal
-   reading as the decision.**
-2. **Imedi's volume choice.** Card-only walking reaches 2026-10-01 in ≈ 695 requests (≈ 23 min) and stores dated
-   *headlines*; fetching each article page adds ≈ 13,900 requests (≈ 8 h) and stores full text plus bodies. This is a
-   cost/coverage decision, not an implementation detail. **Which one?** (A third option: card-only now, bodies via the
-   existing `ingest-web --bodies` pass later.)
-3. **The extractor change (FR-7).** Relaxing the teaser-marker rule and adding Rustavi 2's body container changes the
-   *future* stored excerpt for every outlet that shares those rules (POSTV, GPB, Formula included). Existing rows are
-   not rewritten. **Approve the change here, or split it into its own spec?**
-4. **Body caching inside these walks (FR-8).** It closes the follow-up in `docs/STATUS.md` ("the backfill path should
-   cache bodies itself") and removes a second pass over the same pages. **Approve it as part of this spec?**
-5. **The 2026-10-01 window start is not challenged here.** Imedi's sitemap can no longer reach it and Rustavi 2's and
-   TV Pirveli's walks land at ids measured *today*; the start stays 2026-10-01 and any shortfall is reported as
-   `coverage_from` (FR-2), never estimated.
-
-## Implementation Status
-
-STATUS: **`planning`** (see `SPEC-023.status`). Drafted 2026-12-05 from the read-only probe in §8; **no backfill has
-been run, no code has been written, and nothing was written to `data/gtaf.duckdb`.** The three outlets' corpora are
-unchanged: Imedi 1,029 rows (9 days of the window), TV Pirveli 670 (2 days, all at 00:00), Rustavi 2 16 (2 days).
-
-Prerequisites this draft relies on, both true today: `sources.coverage_from` and `sources.yield_pct` exist (schema v18),
-and the FR-6 yield repair of 2026-12-05 means a walk now writes `yield_pct` instead of leaving it NULL.
-
-| 43 | article `…/politika/133638-…` | 200: excerpt 1,291; visible `18.08.26` → id 133,638 ≈ **2026-08-18** |
-| 44 | article `…/tabloidi/128256-…` | 200: excerpt 1,500; page date **2026-05-23** |
-| r3-1 | id **136,000** | 200: `datePublished 2026-09-26T20:55`, excerpt 388 |
-| r3-2 | id **137,000** | 200: `datePublished 2026-10-13T11:24`, excerpt 252 |
-
-→ **2026-10-01 ≈ id 136,300**; newest id 140,449 → a walk of ≈ 4,150 ids. Ids are dense and resolve for any value
-tested, so a nonexistent id answers with a page (not a 404) and the walk must read the date, not the status, to decide.
-
-   `lastmod` was used; the walk will add *new* rows with real times while the old rows keep their day stamps. Weekly
-   shares would mix two date precisions without saying so. *Mitigation:* the report states per-outlet date precision
-   and provenance, and the spec does not silently re-date stored rows (FR-2's non-goal).
-3. **A yield read as a property of the outlet.** Rustavi 2's 16/43 was a *route* measurement (one listing page on one
-   day). Today's 11-page sample gives 10 pages with prose. Neither is "Rustavi 2's yield". *Mitigation:* FR-7 records
-   yield per run with its own request and text counts, and the low-yield flag is per run, not per outlet.
-
-| Imedi | page ≈ 695 (`?page=300` reached 2026-11-07) | **≈ 695 page requests** (cards carry the date) | 2 | ≈ 23 min |
-| Imedi (with article pages) | as above + one request per new article | ≈ 14,600 | 37 | ≈ 8 h |
-| TV Pirveli | id ≈ 136,300 (136,000 → 2026-09-26; 137,000 → 2026-10-13) | **≈ 4,150 article requests** | 11 | ≈ 2.3 h |
-| Rustavi 2 | id ≈ 366,300 (370,000 → 2026-11-05; 360,000 → 2026-08-02; ≈ 105–121 ids/day) | **≈ 7,350 article requests** | 19 | ≈ 4 h |
-
-The Imedi volume choice is a real trade — 23 minutes for dated headlines, 8 hours for dated full text — and is put to
-George as §9 question 2 rather than decided here.
-
-  `ingest.refused`, `ingest.source_stopped`, `ingest.coverage_gap` — from the walk path too. Measured 2026-12-05:
-  `logs/app.jsonl` holds **no** `ingest.*` event, because neither `ingest_web.py` nor `backfill.py` logs at all, so the
-  excerpt share in `COVERAGE-REPORT1.md` was the only per-run trace and the yield column stayed NULL. Never log an
-  article body.
-
-- **FR-12** THE SYSTEM SHALL NOT change the `sources` schema version for the discovery work: `coverage_from`,
-  `yield_pct` and `robots_hash` already exist (schema v18). A new field a walk needs lives in the cursor JSON
-  (`data/backfill/<source>.json`), not in the database.
-
   dated articles are older than `start`, THE SYSTEM SHALL stop and mark the cursor `complete`. Rationale measured: a
   single back-dated or pinned article must not end a walk (SPEC-020 FR-8 already applies this rule to POSTV).
 
@@ -314,9 +98,354 @@ George as §9 question 2 rather than decided here.
 - **FR-5** THE SYSTEM SHALL re-read `robots.txt` at the start of every run, SHALL never request a disallowed path, and
   SHALL send no more than one request per **2 s** per origin (`--delay` may raise it, never lower it). Measured
   policies: Imedi `Allow: /` with `Disallow: /api/`, `/preview/`, `/en/preview/`; TV Pirveli `Allow: /`; Rustavi 2 has
-  a single `User-agent: Googlebot` group with `Disallow: */date/*` and no `*` group (§9 q1).
+  a single `User-agent: Googlebot` group with `Disallow: */date/*` and no `*` group — **the project honours `*/date/*`
+  anyway** (A1), so a path matching it is never requested even though no group names this agent.
 
 - **FR-6** THE SYSTEM SHALL cap each run at `max_requests_per_run` requests and SHALL persist the cursor after every
   run, so a walk is resumable across as many runs as the cap requires. A cap hit is reported as `paused`, never as
   `complete`.
 
+- **FR-7** THE SYSTEM SHALL record, per run, the yield (articles discovered and read ÷ those from which body text was
+  extracted) through the same `compute_yield` / `is_low_yield` pair SPEC-020 FR-6 defines, SHALL write it to
+  `sources.yield_pct`, and SHALL flag a yield below `min_yield_pct` as "low yield". The stored excerpt share is a
+  different measure and SHALL NOT be reported as yield.
+
+  Measured cause of a low yield on Rustavi 2, and what raises it: on 11 article pages fetched today, **10 carried
+  prose** (146–1,289 characters) and **1 carried none** (`/ka/news/373643`) — because its **lead paragraph contains
+  "ასევე"**, which `TEASER_MARKERS` reads as "another story starts here" and breaks *before* keeping any paragraph.
+  Raising the yield is therefore three concrete changes, each testable offline against a saved page:
+
+  1. apply the teaser-marker break only **after** the lead paragraphs are kept (or only when a paragraph *starts* with
+     the marker), so a lead sentence containing "ასევე" no longer empties the excerpt;
+  2. add Rustavi 2's real body container (`<div class="txt" id="nw_txt">`, `<span itemprop="articleBody">`) to
+     `BODY_CONTAINERS`, so extraction starts at the article instead of scanning the whole page;
+  3. keep reporting the *short* items as short: a video item with 146 characters is neither a 0 % item nor a
+     1,500-character article — `body_chars` per outlet is reported next to the yield.
+
+  **This change is approved inside this spec (George, 2026-12-05, A3), with two conditions that FR-13 and FR-14 make
+  binding**: it is implemented and tested *before* the full body pass, and the extractor version is recorded per cached
+  body so the whole cache comes from one version. It replaces the rules for every outlet that shares them (POSTV, GPB,
+  Formula included); rows already stored are **not** rewritten — only the body cache is, under FR-13.
+
+  The historical figure (Rustavi 2 "16 of 43 ≈ 37 %", D-046) is not reproduced by today's 11-page sample (91 % of pages
+  carry *some* prose). The two are reconcilable through text **length** per page, which is why FR-7 reports both.
+
+- **FR-8** THE SYSTEM SHALL write each walked article's full prose to the SPEC-022 §4.4 body cache during the walk —
+  the follow-up `docs/STATUS.md` records, that the FR-8 backfill path does not cache bodies — so a second
+  `ingest-web --bodies` pass is not needed for the articles these walks fetch. **Approved as part of this spec (A4).**
+  The cache keeps its `write_once` invariant: a second fetch of an edited page never rewrites stored text, and the only
+  exception is FR-13's version re-fetch.
+
+- **FR-9** THE SYSTEM SHALL treat HTTP 403/429, a request timeout or a dead host as a stop for that outlet for this run
+  (log it; no retry by another route; the cursor stays where it is), and SHALL skip and log a source whose site is down.
+
+- **FR-10** THE SYSTEM SHALL deduplicate by canonical URL and by body fingerprint, exactly as the ingest does, so a
+  second pass over the same ids adds no row; a re-read id is a `duplicate`, not a new publication, and its prose counts
+  as text in the yield (SPEC-020 FR-6 as repaired 2026-12-05).
+
+- **FR-11** THE SYSTEM SHALL emit the `ingest.*` log events SPEC-020 §6 names — `ingest.source`, `ingest.robots_changed`,
+  `ingest.refused`, `ingest.source_stopped`, `ingest.coverage_gap` — from the walk path too. Measured 2026-12-05:
+  `logs/app.jsonl` holds **no** `ingest.*` event, because neither `ingest_web.py` nor `backfill.py` logs at all, so the
+  excerpt share in `COVERAGE-REPORT1.md` was the only per-run trace and the yield column stayed NULL. Never log an
+  article body.
+
+- **FR-12** THE SYSTEM SHALL NOT change the database schema for this spec: `coverage_from`, `yield_pct` and `robots_hash`
+  already exist (schema v18), and a new field a walk needs lives in the cursor JSON (`data/backfill/<source>.json`) or
+  in the body cache (FR-13), never in a table.
+
+- **FR-13** THE SYSTEM SHALL make the body cache single-version, so no figure is computed from a mix of extractors
+  (George's condition on A3):
+
+  1. THE SYSTEM SHALL expose an **extractor version** — a constant in `domain/web.py`, bumped whenever `extract_body`,
+     `extract_excerpt`, `BODY_CONTAINERS` or `TEASER_MARKERS` change — and SHALL record the version that produced each
+     cached body **beside the body, in the cache** (`data/web-body/<publication_id>.ver`, proposed), never in the
+     database (FR-12). A cached body with no version file is version `unknown`: that is exactly the state of the **333
+     bodies cached on 2026-12-05**, all of them pre-change.
+  2. THE SYSTEM SHALL provide a re-fetch that replaces a cached body whose recorded version differs from the current
+     one, and this SHALL be the **only** path allowed to replace an existing body file — `write_once` keeps refusing to
+     overwrite, because the body a fit used is evidence (D-034 §6).
+  3. THE re-fetch SHALL refuse a publication that has a `publication_topics` row, whatever its version, and SHALL log
+     the refusal. Measured 2026-12-05: `publication_topics` holds **0 rows** — no fit has run — so all 333 bodies are
+     replaceable today; the guard exists so this stays true after the first fit.
+  4. THE full `ingest-web --bodies` pass SHALL NOT start until every cached body carries the current version, and the
+     pass SHALL report the version distribution it read. A run that finds a stale body while the pass is underway SHALL
+     stop and report rather than mix versions.
+
+  Evidence for the rule: the cache is 333 files, all `.txt`, with no metadata of any kind (measured 2026-12-05), so
+  after the change nothing in it could distinguish text from the old extractor from text from the new one — and FR-7
+  changes the text of every outlet that shares the teaser rule, not only these three.
+
+- **FR-14** THE SYSTEM SHALL measure the extractor change on a **pinned sample** and report it before the full body
+  pass (George's condition on A3):
+
+  1. The sample is **25 publications per source**, taken as the first 25 uncached rows in `list_publication_urls`
+     order; the ids SHALL be written to the eval document, so "the same 25" is checkable rather than asserted.
+  2. Each sampled page SHALL be fetched **once** and its HTML kept, so both measurements run on identical input and a
+     page edited between them cannot be mistaken for an extractor effect.
+  3. THE SYSTEM SHALL report the **no-body rate per source** for the pre-change extractor and for the post-change
+     extractor on that same saved HTML, with the extractor version of each column, in `docs/WEB-BODY-EXTRACT.md`,
+     together with `body_chars` (median and quartiles) per source, since FR-7 argues length is the measure that
+     reconciles the yield figures.
+  4. The pre-change column SHALL be produced by the extractor as it stood at the pre-change commit (named in the doc),
+     not by a re-typed copy of it — the comparison is only meaningful if "before" is the code that actually ran.
+
+  Baseline, from the 2026-12-05 body pass (second batch of 25 per source): **Imedi 7 of 25 no-body**, **POSTV 8 of 25**,
+  GPB 5 of 25, Formula 5 of 25, Netgazeti 1 of 2, TV Pirveli 0 of 25, Rustavi 2 0 of 0 (already complete). Those are the
+  numbers the change is judged against; a rate that does not improve is **reported as it stands** — the measurement is
+  not tuned, and no threshold moves to make it look better.
+
+## 4. Examples (EP + BVA)
+
+| Case | Input | Expected | Test |
+|---|---|---|---|
+| E1 (FR-1) | source `imedi` | `imedi-archive-pages` selected; `?page=1…` requested, **no article page** | `test_fr1_imedi_archive_mechanism` |
+| E2 (FR-1) | source `tvpirveli` | `tvpirveli-id-walk` selected; ids read from `_cmssitemap` | `test_fr1_tvpirveli_id_mechanism` |
+| E3 (FR-1) | source `rustavi2` | `rustavi2-id-walk` selected; head id read from `/ka/news` | `test_fr1_rustavi2_id_mechanism` |
+| E4 (FR-1) | source `publika` (no mechanism) | refused before any request | `test_fr1_source_without_mechanism_refused` |
+| E5 (FR-2) | walk reaches 2026-10-01 | cursor `complete`; `coverage_from = 2026-10-01` | `test_fr2_reaches_window` |
+| E6 (FR-2) | archive/ids exhausted at 2026-10-04 | `coverage_from = 2026-10-04`; report states the 3-day gap | `test_fr2_gap_recorded_and_reported` |
+| E7 (FR-3) | one article dated 2026-09-20 among newer ones | walk continues (grace not reached) | `test_fr3_single_old_article_does_not_stop` |
+| E8 (FR-3) | `grace_stop` consecutive articles older than start | walk stops, cursor `complete` | `test_fr3_grace_stop_completes` |
+| E9 (FR-4) | TV Pirveli page with `datePublished": "2026-09-26T20:55"` | `published_at = 2026-09-26 16:55` UTC (offset applied), precision minute | `test_fr4_iso_without_seconds_parsed` |
+| E10 (FR-4) | TV Pirveli page with only the visible `26.09.26 20:55` | date read from the byline | `test_fr4_visible_dd_mm_yy_byline` |
+| E11 (FR-4) | Imedi card without a stamp | row stored undated, counted, excluded from shares | `test_fr4_undated_stored_and_counted` |
+| E12 (FR-5) | Imedi URL `/api/…` or `/preview/…` | never requested (`robots.txt` disallows) | `test_fr5_imedi_api_not_requested` |
+| E13 (FR-5) | Rustavi 2 URL matching `*/date/*` | never requested, though no group names this agent (A1) | `test_fr5_rustavi2_date_path_honoured_without_star_group` |
+| E14 (FR-6) | run hits `max_requests_per_run` | `paused`, cursor advanced, resumable | `test_fr6_cap_pauses_and_resumes` |
+| E15 (FR-7) | page whose lead paragraph contains "ასევე" | excerpt kept, not emptied | `test_fr7_lead_containing_aseve_keeps_text` |
+| E16 (FR-7) | Rustavi 2 page with `id="nw_txt"` body | body region starts at the article container | `test_fr7_rustavi2_body_container` |
+| E17 (FR-7) | walk yields 16 of 43 | `yield_pct ≈ 37.2`, flagged low (`< 40`) | `test_fr7_low_yield_flagged` |
+| E18 (FR-8) | walked article with prose | body written once to the cache; second walk writes nothing | `test_fr8_walk_caches_body_once` |
+| E19 (FR-9) | HTTP 429 mid-walk | stop, log, cursor unchanged | `test_fr9_block_stops_and_keeps_cursor` |
+| E20 (FR-10) | same id walked twice | one row; second is a duplicate; text still counts | `test_fr10_second_pass_adds_no_row` |
+| E21 (FR-11) | any completed walk | `ingest.source` log event carries discovered, text, yield, requests | `test_fr11_ingest_source_logged` |
+| E22 (FR-13) | body cached before the change (no `.ver` file) | read as version `unknown`, never as current | `test_fr13_unversioned_body_reads_as_unknown` |
+| E23 (FR-13) | cached body at version `1`, extractor now `2` | re-fetch replaces it and writes `.ver` = 2 | `test_fr13_stale_body_refetched_and_versioned` |
+| E24 (FR-13) | publication with a `publication_topics` row, stale version | refused, logged, file untouched | `test_fr13_refuses_to_replace_a_fitted_body` |
+| E25 (FR-13) | `--bodies` pass finds one stale body among current ones | pass stops and reports the mix; nothing written | `test_fr13_pass_refuses_mixed_versions` |
+| E26 (FR-14) | same saved HTML, pre-change and post-change extractor | both no-body rates reported per source on the same ids | `test_fr14_same_sample_before_and_after` |
+| E27 (FR-14) | sample of 25 where the change fixes 1 of 7 no-body pages | doc reports 7/25 → 6/25 (not "improved") | `test_fr14_rate_reported_as_measured` |
+
+Each `Test` is a named pytest test in `tests/`, offline against saved fixtures (the pages captured by §8's probe and by
+FR-14's sample live under `tests/fixtures/web/` once this spec is approved), no network.
+
+Defaults (George has answered the §9 questions; these remain implementer-settable): `coverage_start = 2026-10-01`,
+`grace_stop = 5` (POSTV uses `POSTV_STOP_GRACE`), `max_requests_per_run = 400`, `request_delay_s = 2`,
+`request_timeout_s = 30`, `min_yield_pct = 40` (unchanged from SPEC-020), `sample_size = 25` (FR-14). At 2 s per
+request a 400-request run is ≈ 13 minutes of wall clock.
+
+### Measured cost of each walk (estimation basis in §8)
+
+| Outlet | Window-start position (measured) | Requests to reach it | Runs at 400/run | Wall clock at 2 s |
+|---|---|---|---|---|
+| Imedi | page ≈ 695 (`?page=300` reached 2026-11-07) | **≈ 695 page requests** (cards carry the date) | 2 | ≈ 23 min |
+| TV Pirveli | id ≈ 136,300 (136,000 → 2026-09-26; 137,000 → 2026-10-13) | **≈ 4,150 article requests** | 11 | ≈ 2.3 h |
+| Rustavi 2 | id ≈ 366,300 (370,000 → 2026-11-05; 360,000 → 2026-08-02; ≈ 105–121 ids/day) | **≈ 7,350 article requests** | 19 | ≈ 4 h |
+
+Imedi's article pages are **not** fetched (A2): the card-only walk is ≈ 23 minutes and stores dated headlines; its
+bodies arrive through the shared `ingest-web --bodies` pass, one request per publication (≈ 1,030 today, ≈ 8 h only if
+every row is still uncached).
+
+## 5. Requirements mapping
+
+| Requirement | Enforced by |
+|---|---|
+| FR-1 mechanism per outlet | a `MECHANISMS` entry per `source_id` in `application/backfill.py`; refusal before any request |
+| FR-2 window + `coverage_from` | the walk's stop rule + `record_source_run(coverage_from=…)`; the report states the gap |
+| FR-3 grace stop | the walk's consecutive-old counter (as POSTV already does) |
+| FR-4 dates + precision | per-outlet date source in `domain/web.py`; the no-seconds ISO form accepted by `_parse_iso_datetime` |
+| FR-5 robots + delay | `BrowserFetcher` (RFC 9309 parser, per-origin throttle); `sources.robots_hash` re-checked per run; the `*/date/*` honouring is an added rule for Rustavi 2 |
+| FR-6 cap + resumable cursor | `max_requests` in the walk + `data/backfill/<source>.json` |
+| FR-7 yield + low-yield flag | `compute_yield` / `is_low_yield` → `sources.yield_pct`; extractor changes in `domain/web.py` |
+| FR-8 body cache during the walk | `WebBodyCache.write_once` called from the walk's store step |
+| FR-9 stops and skips | the walk's typed-error branches + logging |
+| FR-10 dedupe | canonical URL + `body_fingerprint` in `store_article` |
+| FR-11 log events | `ingest.*` events emitted from `ingest_web.py` and `backfill.py` |
+| FR-12 no schema change | cursor JSON + cache sidecars only; `schema_version` stays 18 |
+| FR-13 single-version cache | `EXTRACTOR_VERSION` in `domain/web.py`; `.ver` sidecar written by `WebBodyCache`; the re-fetch guarded by the `publication_topics` lookup |
+| FR-14 before/after measurement | an offline harness over saved HTML + `docs/WEB-BODY-EXTRACT.md` |
+
+## 6. Logging
+
+Emit from the walk path, never an article body: `ingest.source` (source_id, discovered, stored_with_text, yield_pct,
+requests, robots_status), `ingest.robots_changed` (source_id, old_hash, new_hash), `ingest.refused` (source_id, reason),
+`ingest.source_stopped` (source_id, reason), `ingest.coverage_gap` (source_id, coverage_from),
+`ingest.walk_paused` (source_id, next_position, requests) for a cap hit, and — FR-13 —
+`ingest.body_refetch` (source_id, publication_id, from_version, to_version) and
+`ingest.body_refetch_refused` (source_id, publication_id, reason). Event names are dotted and stable — treat them as an
+API (`docs/steering/conventions.md`).
+
+## 7. Stage 6 validity: four ways this could mislead or break
+
+1. **Coverage read as content.** Filling October for Imedi, TV Pirveli and Rustavi 2 makes a six-outlet weekly table
+   possible for the first time. It does not make the outlets comparable: the volume split is already 5.5:1 and the
+   genres differ (Rustavi 2 is video-heavy, TV Pirveli is a CMS dump). *Mitigation:* per-outlet figures only, or per
+   side with the outlet counts printed, and every volume figure carries its yield (D-048, D-034).
+2. **A re-dated corpus read as a corrected one.** TV Pirveli's 670 existing rows sit at 00:00 because the sitemap's
+   `lastmod` was used; the walk will add *new* rows with real times while the old rows keep their day stamps. Weekly
+   shares would mix two date precisions without saying so. *Mitigation:* the report states per-outlet date precision
+   and provenance, and the spec does not silently re-date stored rows (FR-2's non-goal).
+3. **A yield read as a property of the outlet.** Rustavi 2's 16/43 was a *route* measurement (one listing page on one
+   day). Today's 11-page sample gives 10 pages with prose. Neither is "Rustavi 2's yield". *Mitigation:* FR-7 records
+   yield per run with its own request and text counts, and the low-yield flag is per run, not per outlet.
+4. **A cache of two extractors read as one corpus.** FR-7 changes what `extract_body` returns for every outlet sharing
+   the teaser rule. A corpus half-extracted by the old rules and half by the new ones would produce a length
+   distribution and a no-body rate that belong to neither. *Mitigation:* FR-13's versioned cache with the 333
+   pre-change bodies re-fetched before the pass, FR-14's before/after measurement on identical HTML, and the rule that
+   a body a fit has used is never replaced. The residual risk is stated rather than removed: the re-fetch re-reads
+   pages as they are **today**, so an article edited since its first fetch can come back shorter or longer, and the
+   report says so where it matters.
+
+## 8. Probe evidence (read-only, 2026-12-05)
+
+`BrowserFetcher(delay_s=2.0)`, `robots.txt` read first and honoured, 16 / 14 / 20 requests, no database write. The saved
+bodies were analysed with the project's own `parse_listing`, `parse_article_date`, `extract_excerpt` and `extract_body`,
+so each finding is a property of *this* code, not of a hand reading.
+
+### 8.1 Imedi — 16 requests
+
+| # | Request | Result |
+|---|---|---|
+| 1 | `/robots.txt` | 200, 121 B: `User-agent: *`, `Allow: /`, `Disallow: /api/`, `/preview/`, `/en/preview/`, `Sitemap: https://imedi.ge/sitemap.xml` |
+| 2, 44 | `/sitemap.xml` | 200, 1.60 MB: **5,013 `<url>`, every one with `<lastmod>`**, but only **34 distinct lastmod dates**, range **2026-10-05 … 2026-12-05** → a rolling window, already 4 days short of 2026-10-01 |
+| 3 | `/archive` | 200: 20 dated cards; `parse_listing` returns 21 items, 20 dated; `page=2…6` links present |
+| 4, 5, 41, 42, 43, r3-1 | `/archive?page=2`, `10`, `40`, `80`, `120`, `300` | each a **different** 20-card page → pagination is real. Oldest card reached: 2026-11-19 at page 120, **2026-11-07 at page 300** |
+| 6 | `/archive/page/2` | 200 but the "no news found" page, 0 cards — not a route |
+| 7, 8 | `/feed`, `/rss` | 200 "Redirect" pages, no RSS |
+| 9 | `/ge/` | 200, 200 links (home page) |
+| 10 | `/sitemap_index.xml` | **404** (one flat sitemap, no index) |
+| 45 | article `/ge/politika/476276/…` | 200: `extract_excerpt` 823 chars, `parse_article_date` **None** (no meta, no `<time>`, no JSON-LD, no visible stamp) |
+
+### 8.2 TV Pirveli — 14 requests
+
+| # | Request | Result |
+|---|---|---|
+| 1 | `/robots.txt` | 200, 69 B: `Allow: /`, `Sitemap: https://tvpirveli.ge/_cmssitemap` |
+| 2, 41 | `/_cmssitemap` | 200, 3.10 MB: **13,708 `<url>`, 13,699 article-shaped**, ids **101 … 140,449**, and **every `<lastmod>` is `2026-12-05`** (1 distinct value) → regeneration time, no publication date |
+| 3 | `/ka/siaxleebi/politika` | 200: 27 cards; `parse_listing` 27 items, **0 dated**; each card shows `05.12.26 15:23` in `tvpcard__date`, which the parser does not read |
+| 4 | `?page=2` | same 27 cards → no pagination |
+| 5 | `/ka/siaxleebi/politika/page/2` | **404** |
+| 6 | `/sitemap.xml` | **404** |
+| 7 | `/ka/rss` | **404** |
+| 8 | `/ka/siaxleebi` | 200, 27 cards (section root, same head) |
+| 42 | article `…/politika/140471-…` (2026-12-05) | 200: `extract_excerpt` 1,500; JSON-LD `"datePublished" : "2026-12-05T15:23"` → `_parse_iso_datetime` **None** (no seconds); visible `news__date-text` `05.12.26 15:23` |
+| 43 | article `…/politika/133638-…` | 200: excerpt 1,291; visible `18.08.26` → id 133,638 ≈ **2026-08-18** |
+| 44 | article `…/tabloidi/128256-…` | 200: excerpt 1,500; page date **2026-05-23** |
+| r3-1 | id **136,000** | 200: `datePublished 2026-09-26T20:55`, excerpt 388 |
+| r3-2 | id **137,000** | 200: `datePublished 2026-10-13T11:24`, excerpt 252 |
+
+→ **2026-10-01 ≈ id 136,300**; newest id 140,449 → a walk of ≈ 4,150 ids. Ids are dense and resolve for any value
+tested, so a nonexistent id answers with a page (not a 404) and the walk must read the date, not the status, to decide.
+
+### 8.3 Rustavi 2 — 20 requests
+
+| # | Request | Result |
+|---|---|---|
+| 1 | `/robots.txt` | 200, 40 B: a **single** `User-agent: Googlebot` group, `Disallow: */date/*` — there is **no `*` group** (A1: honoured anyway) |
+| 2 | `/sitemap.xml` | 200: 642 `<loc>`, 162 `/ka/news/` locs, ids ≤ **73,901**, `lastmod` **2017** → stale, cannot reach 2026-10-01 |
+| 3 | `/ka/news` | 200: `parse_listing` **52 items, 0 dated**; each card has `<div class="date_l en">05-12-2026</div>` + `<span class="dt">15:40</span>`; newest id 373,643, oldest 373,584 |
+| 4, 5, 6 | `?page=2`, `/page/2`, `?page=10` | **the same 52 items** → no pagination (`?page=` appears in the markup but the server ignores it) |
+| 7, 8 | `/feed`, `/rss` | **404** |
+| 9 | `/ka/news/all` | 200, 44 cards, same head → not a deeper route |
+| 41–45 | `/ka/news/373643`, `/370000`, `/360000`, `/350000`, `/340000` | all 200; JSON-LD `datePublished` with offset → `parse_article_date` **works**: 2026-12-05, 2026-11-05, 2026-08-02, 2026-05-08, 2026-02-15 |
+| 46–51 | `/ka/news/373642`, `373640`, `373638`, `373635`, `373633`, `373631` | all 200, dated 2026-12-05; excerpts 447, 1,289, 286, 398, 146, 270 chars |
+
+Id ↔ date calibration: 373,643 → 2026-12-05; 370,000 → 2026-11-05 (3,643 ids / 30 days); 360,000 → 2026-08-02
+(10,000 / 95 days); 350,000 → 2026-05-08; 340,000 → 2026-02-15. **≈ 105–121 ids/day**, so **2026-10-01 ≈ id 366,300**
+and a full walk from the head is ≈ 7,350 ids.
+
+Text yield, measured on the 11 article pages above: 10 carried prose (146–1,289 chars), 1 carried none
+(`/ka/news/373643`, the "ასევე" lead-paragraph case in FR-7). For reference, the D-046 figure in the corpus is 16 of 43
+≈ 37 %; today's listing route stores 52 items per run and every one is dated from its own page.
+
+### 8.4 Body-cache baseline — the 333, and the sample FR-14 measures (measured 2026-12-05)
+
+Two `gtaf ingest-web --bodies --delay 2` batches (limits 40 then 25, requests bounded, not rows) filled **333 of
+10,847** publications. Per source after both batches, and the second batch's own outcomes, which are FR-14's baseline:
+
+| Source | cached / stored | batch 2: attempted · recovered · **no body** · failed |
+|---|---|---|
+| TV Pirveli | 65 / 670 | 25 · 25 · **0** · 0 |
+| GPB | 59 / 5,876 | 25 · 20 · **5** · 0 |
+| Formula | 57 / 976 | 25 · 20 · **5** · 0 |
+| Imedi | 54 / 1,029 | 25 · 18 · **7** · 0 |
+| POSTV | 51 / 2,247 | 25 · 17 · **8** · 0 |
+| Netgazeti | 30 / 32 | 2 · 0 · **1** · 1 |
+| Rustavi 2 | 16 / 16 | complete |
+| Publika | 1 / 1 | complete |
+| **total** | **333 / 10,847** | 41 no-body pages, 2 fetch failures, 0 robots-blocked, across both batches |
+
+The cache holds **333 `.txt` files and nothing else** — no version marker, no manifest, no index. Every one was written
+by the extractor as it stands **before** FR-7's change, which is why FR-13 reads them as `unknown`.
+
+## 9. George's answers (2026-12-05)
+
+The five questions this spec left open (they were §9 of the draft) were answered by George on 2026-12-05 and are
+recorded here as the spec's binding answers. They are also recorded as [D-050](../steering/decisions.md). Approving
+the *spec* is a separate act: `SPEC-023.status` remains `planning` until George sets it to `approved`.
+
+**A1 — Rustavi 2's `robots.txt`: honour `*/date/*` anyway.** Read literally (RFC 9309), no group names this agent, so
+nothing would be disallowed. The project honours the rule regardless: a path matching `*/date/*` is never requested,
+even though the walk uses `/ka/news/<id>` and never needs one. Reading a robots file as inapplicable because a `*`
+group is missing is exactly the cleverness SPEC-020 FR-5 exists to prevent. *Where:* FR-5, §2 🚫, E13.
+
+**A2 — Imedi: card-only walk now, bodies later through the shared body pass.** The archive walk reaches 2026-10-01 in
+≈ 695 page requests (≈ 23 min) and stores dated headlines; article pages are not fetched by the walk, and their bodies
+arrive through `gtaf ingest-web --bodies` (FR-8's cache, one request per publication). The ~13,900-request / ~8-hour
+article-per-card alternative is not adopted. *Where:* §1 table, FR-1 (Imedi row), §4 cost table. Switching later is an
+Ask First boundary, not a tuning change.
+
+**A3 — the extractor change (FR-7) is approved inside this spec, with two conditions and one measurement.** All three
+bind:
+
+1. it is **implemented and tested BEFORE the full body pass**, so the pass runs on the final extractor;
+2. the **333 bodies already cached are re-fetched with the new extractor**, so the entire cache comes from one extractor
+   version, and **the extractor version is recorded per cached body**;
+3. **a measurement of the no-body rate per source on the same 25-article sample, before and after the change** (Imedi
+   7/25 and POSTV 8/25 as measured today), added at George's request.
+
+   Consequence recorded honestly: re-fetching replaces stored text, which the cache's `write_once` rule forbids for the
+   reason D-034 §6 gives (a body a fit used is evidence). It is permitted here *only* because no fit has run —
+   `publication_topics` holds 0 rows (verified 2026-12-05) — and FR-13 keeps that bound in code by refusing a
+   publication that has a topic row. *Where:* FR-7 (approval), FR-13 (versioning, re-fetch, guard), FR-14 (measurement),
+   §7 risk 4, E22–E27.
+
+**A4 — body caching inside the walks (FR-8) is approved.** The walks cache each fetched article's prose as they store
+it, which closes the `docs/STATUS.md` follow-up ("the backfill path should cache bodies itself") and removes a second
+pass over the same pages. `write_once` still governs, except for FR-13's version re-fetch. *Where:* FR-8.
+
+**A5 — the 2026-10-01 window start stays.** Imedi's sitemap can no longer reach it and the two id walks land at ids
+measured on one day; the start is unchanged and any shortfall is reported as `coverage_from` (FR-2), never estimated.
+*Where:* FR-2, Non-Goals.
+
+Nothing in these answers weakens an acceptance criterion, and none of them authorises a guess: a date with no source, a
+day with no collection and a body with no text are still recorded as absent.
+
+## Implementation Status
+
+STATUS: **`planning`** (see `SPEC-023.status`). Drafted 2026-12-05 from the read-only probe in §8; §9's five questions
+were answered by George the same day (A1–A5, above) and are folded into FR-1, FR-5, FR-7, FR-8, FR-13, FR-14 and
+§7 risk 4. **No backfill has been run, no code has been written for this spec, and nothing was written to
+`data/gtaf.duckdb`.** The three outlets' corpora are unchanged: Imedi 1,029 rows (9 days of the window), TV Pirveli 670
+(2 days, all at 00:00), Rustavi 2 16 (2 days). The body cache stands at 333 of 10,847, all pre-change (version
+`unknown`).
+
+Prerequisites this draft relies on, both true today: `sources.coverage_from` and `sources.yield_pct` exist (schema v18),
+and the FR-6 yield repair of 2026-12-05 means a walk now writes `yield_pct` instead of leaving it NULL.
+
+### Required order of work (A3 makes this binding)
+
+1. **FR-7 extractor change + its tests** (E15, E16) — teaser-marker rule and the Rustavi 2 body container, offline
+   against the pages saved in §8.
+2. **FR-13 versioned cache** (`EXTRACTOR_VERSION`, `.ver` sidecar, `write_once` unchanged, the `publication_topics`
+   guard, E22–E25) — implemented and tested before any body is re-fetched.
+3. **FR-14 measurement** — fetch the 25-per-source sample once, save the HTML, report no-body rate and `body_chars`
+   before/after in `docs/WEB-BODY-EXTRACT.md`, on identical input.
+4. **FR-13 re-fetch of the 333 cached bodies** under the new extractor, then verify the cache is single-version.
+5. **The three walks** (FR-1 … FR-8) — resumable at 400 requests per run, caching bodies as they store.
+6. **The rest of the body pass** (`ingest-web --bodies`) until every source reports `attempted 0`.
+7. **`docs/COVERAGE-REPORT1.md` refresh** from the completed walks: per outlet, which days are now held, `coverage_from`
+   with its shortfall, date precision and provenance, and the yield and `body_chars` beside every volume figure.
+
+Steps 1–4 change stored text; steps 5–6 add rows; step 7 re-measures. A failure in 1–4 stops the sequence — the walks
+must not start on a mixed cache.

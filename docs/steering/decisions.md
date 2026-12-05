@@ -2044,3 +2044,49 @@ items each) plus an article fetch per publication for full text, counted across 
 `complete` with `oldest_date = 2026-09-30`. Revisit if: `witv/posts` is dropped or reshaped; or another outlet
 needs the same kind of substitution, which is its own decision, not this one applied by analogy.
 
+## D-050: George's answers to SPEC-023's five open questions; the extractor change is approved with a single-version body cache
+
+Status: Accepted (2026-12-05). Recorded by the agent at George's direction. SPEC-023 itself stays at `planning` —
+approving a spec is a separate act, and only George sets `SPEC-023.status` to `approved`.
+
+Context: SPEC-023 (§9) put five questions to George rather than deciding them in code: Rustavi 2's `robots.txt` names
+only a Googlebot group, Imedi's archive can be walked card-only or article-per-card, the Rustavi 2 low-yield defect
+needs a change to the shared body extractor, the walks could cache bodies as they store, and the 2026-10-01 window
+start may not be reachable on every outlet. The extractor question is the loaded one: `extract_body` is shared, the
+cache holds **333 bodies** written by the current rules, and `data/web-body/` carries no version of any kind
+(measured 2026-12-05), so a change made quietly would leave a corpus that cannot be told apart from itself.
+
+Decision:
+
+1. **Rustavi 2's `*/date/*` disallow is honoured anyway** (A1). Read literally under RFC 9309 no group names this
+   agent and nothing is disallowed; the project still never requests a path matching it. Reading a robots file as
+   inapplicable because a `*` group is missing is the cleverness SPEC-020 FR-5 exists to prevent.
+2. **Imedi is walked card-only** (A2): `?page=N` to ≈ page 695 (≈ 23 min at the 2 s floor) storing dated headlines,
+   with bodies arriving later through the shared `gtaf ingest-web --bodies` pass. Switching to article-per-card is an
+   Ask First boundary, not a tuning change — it multiplies the request count by ~20.
+3. **The extractor change (SPEC-023 FR-7) is approved inside SPEC-023**, with two conditions and one measurement, all
+   binding: it is implemented and tested **before** the full body pass; the 333 cached bodies are **re-fetched** with
+   the new extractor and **the extractor version is recorded per cached body**; and the **no-body rate per source is
+   measured on the same 25-article sample before and after** (Imedi 7/25, POSTV 8/25 as measured today).
+4. **Body caching inside the walks is approved** (A4): the walks write each fetched article's prose as they store it,
+   which closes the STATUS follow-up that the backfill path needs a second pass.
+5. **The window start stays 2026-10-01** (A5); an outlet that cannot reach it reports the shortfall as
+   `coverage_from`, never as an estimate.
+
+Rejected:
+- **A separate spec for the extractor change.** It is inseparable from the backfill that triggers it: the 333 bodies
+  must be re-read before the pass, so the ordering lives with the walks, in SPEC-023's required-order section. A
+  separate spec would have let the change land after the pass.
+- **Re-fetching without recording a version.** The cache would stay a mix with no way to prove it is not one.
+- **Leaving the 333 bodies on the old extractor.** Every future body figure would then rest on two extraction rules,
+  and FR-7 changes the text of every outlet sharing the teaser rule (POSTV, GPB, Formula included), not only Rustavi 2.
+- **Filling Imedi's missing October with guessed or excerpt-derived dates.** A day not seen stays absent (FR-2).
+
+Consequences: `write_once` keeps refusing to overwrite a body — the version re-fetch is the single, bounded exception,
+and it refuses any publication that has a `publication_topics` row (0 rows today, so all 333 are replaceable). No
+schema change: the version lives beside the body in the cache (FR-13), never in a table. The full body pass may not
+start until the cache is single-version, and its run reports the version distribution it read. If a fit runs before
+the re-fetch, only unfitted bodies may be re-fetched and the document must state the split rather than average two
+versions. Revisit if: a fit runs first; the extractor changes again (bump the version, repeat the FR-14 measurement);
+or Imedi's article bodies turn out to be needed per publication, which reopens A2 as its own decision.
+
