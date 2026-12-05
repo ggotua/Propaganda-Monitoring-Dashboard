@@ -7,14 +7,14 @@
 
       1. re-fetch the cached bodies whose extractor version is not current (FR-13.2), until the
          cache is single-version;
-      2. walk Imedi's archive pages to 2026-10-01 (FR-1, cards only — A2);
+      2. walk Imedi's archive pages to 2026-10-01 (FR-1, cards only - A2);
       3. walk TV Pirveli's ids to 2026-10-01 (FR-1);
       4. walk Rustavi 2's ids to 2026-10-01 (FR-1);
-      5. run the shared body pass until every dated publication has a body (FR-8, SPEC-022 §4.4).
+      5. run the shared body pass until every dated publication has a body (FR-8, SPEC-022 section 4.4).
 
     Each step runs to completion before the next starts, and each `gtaf` invocation opens and closes its own
     database connection, so the single-writer rule (D-005) holds throughout: nothing here runs in parallel and
-    a run that is interrupted leaves a resumable cursor. Steps 2–4 stop at a request cap and are re-invoked
+    a run that is interrupted leaves a resumable cursor. Steps 2-4 stop at a request cap and are re-invoked
     until their cursor says `complete`, which is what makes the whole sequence resumable overnight.
 
     Step 1 is a gate rather than a task: if the cache still holds more than one extractor version after the
@@ -31,7 +31,7 @@
     Seconds between requests to one origin. Never below 2 (SPEC-020 FR-5).
 
 .PARAMETER MaxRequests
-    Requests per walk invocation. Default 400 (SPEC-020 FR-8 / SPEC-023 §4).
+    Requests per walk invocation. Default 400 (SPEC-020 FR-8 / SPEC-023 section 4).
 
 .PARAMETER Start
     Coverage window start the walks must reach. Default 2026-10-01.
@@ -95,7 +95,7 @@ Write-Step "SPEC-023 backfill sequence starting (delay ${Delay}s, $MaxRequests r
 Write-Step "Only writer: the GTAF daily collection and validation tasks are disabled (D-051)."
 
 # --- Step 1: the cache must be single-version before any walk starts -------------------------------
-Write-Step "step 1/5 — re-fetch cached bodies at the current extractor version (FR-13.2)"
+Write-Step "step 1/5 - re-fetch cached bodies at the current extractor version (FR-13.2)"
 $iteration = 0
 while ($true) {
     $iteration++
@@ -126,7 +126,7 @@ foreach ($outlet in @("imedi", "tvpirveli", "rustavi2")) {
         "tvpirveli" { "3/5" }
         "rustavi2" { "4/5" }
     }
-    Write-Step "step $label — walk $outlet back to $Start (FR-1, FR-2)"
+    Write-Step "step $label - walk $outlet back to $Start (FR-1, FR-2)"
     $runs = 0
     $previous = -1
     while ($true) {
@@ -161,7 +161,7 @@ foreach ($outlet in @("imedi", "tvpirveli", "rustavi2")) {
 }
 
 # --- Step 5: the shared body pass, until every dated publication has a body ----------------------
-Write-Step "step 5/5 — shared body pass for every source (FR-8, SPEC-022 §4.4)"
+Write-Step "step 5/5 - shared body pass for every source (FR-8, SPEC-022 section 4.4)"
 $pass = 0
 while ($true) {
     $pass++
@@ -175,6 +175,10 @@ while ($true) {
         exit 1
     }
     $dated = & $Python -c "import duckdb;c=duckdb.connect('data/gtaf.duckdb',read_only=True);print(c.execute('select count(*) from publications where published_at is not null').fetchone()[0]);c.close()"
+    if (-not $dated) {
+        Write-Step "STOP: could not read the dated-publication count; not looping blindly"
+        exit 1
+    }
     $cached = (Get-ChildItem "data/web-body" -Filter *.txt -ErrorAction SilentlyContinue).Count
     Write-Step "  dated publications $dated, cached bodies $cached (pass $pass)"
     if ([int]$dated -le [int]$cached) { break }
