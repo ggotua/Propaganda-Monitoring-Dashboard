@@ -2090,3 +2090,36 @@ the re-fetch, only unfitted bodies may be re-fetched and the document must state
 versions. Revisit if: a fit runs first; the extractor changes again (bump the version, repeat the FR-14 measurement);
 or Imedi's article bodies turn out to be needed per publication, which reopens A2 as its own decision.
 
+## D-051: The two Windows scheduled tasks are disabled while broadcast collection is frozen
+
+Status: Accepted (2026-12-05). Recorded by the agent at George's direction. George disabled both tasks; the agent
+verified the state (`Get-ScheduledTask` → `GTAF daily collection: Disabled`, `GTAF daily validation: Disabled`) and
+did not change any trigger, action or principal.
+
+Context: two Task Scheduler entries drove the pipeline unattended — **`GTAF daily collection`** (02:30 daily, YouTube
+broadcast captions through `scripts/run_daily_collection.ps1`) and **`GTAF daily validation`** (04:00 daily,
+`scripts/run_daily_validation.ps1`). Broadcast collection has been frozen since D-033, so the collection task cannot
+succeed: its last recorded run returned **result 1 (failure)** on 2026-12-05 08:44 — a fired-late 02:30 run, and the
+wrapper script maps the two *expected* non-zero exits (4 = database locked, 5 = YouTube-blocked) to 0, so a 1 is a
+real error rather than either of those. The 04:00 validation task's last result was 0.
+
+The second reason is contention. The database has exactly one writer and a lock collision fails loudly (exit 4, D-005).
+SPEC-023's web walks run for hours per outlet and hold that writer for the length of each bounded run; a 02:30 or 04:00
+task firing mid-walk would either fail itself or abort the walk. Two unattended jobs racing for one file is not a
+schedule, it is an intermittent failure with no owner.
+
+Decision: both tasks stay **Disabled**. Nothing is scheduled on this machine, web collection is manual (a daily web
+ingest is SPEC-024's subject, and scheduling it is that spec's separate act), and a long walk may therefore run
+unattended without a second process reaching for the database.
+
+Rejected:
+- **Keeping collection enabled and letting the lock collision sort it out.** The collision is loud by design, but it
+  would abort whichever job lost, hours into a walk, with nobody watching.
+- **Rescheduling to a quieter hour.** There is no quiet hour: a walk is 2–4 hours per outlet and the runs chain.
+- **Deleting the tasks.** They are the record of how this pipeline was driven and they carry the working action,
+  principal and log path; re-enabling is one command, recreating them is guesswork.
+
+Consequences: broadcast collection stays frozen (D-033) and its corpus does not grow; validation likewise. No scheduled
+job writes `logs/app.jsonl`, so a gap in that log is expected rather than a symptom. Revisit if broadcast collection is
+reopened: re-enable both tasks only after re-checking the YouTube block (SPEC-010) and confirming no walk is running.
+
