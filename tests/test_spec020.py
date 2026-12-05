@@ -89,6 +89,20 @@ class FakeStore:
         self.run_calls.append(kwargs)
 
 
+class DedupingStore(FakeStore):
+    """A store that recognises a body it has already seen, as the real one does (SPEC-022 duplicate rule)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: set[str] = set()
+
+    def duplicate_by_body(self, *, source_id: str, body_hash: str, url: str) -> str | None:
+        if body_hash in self.seen:
+            return f"dup-{body_hash[:8]}"
+        self.seen.add(body_hash)
+        return None
+
+
 class FakeFetcher:
     def __init__(
         self,
@@ -256,6 +270,24 @@ def test_fr6_yield_boundary() -> None:
 
 def test_fr6_yield_above() -> None:
     assert is_low_yield(41.0) is False
+
+
+def test_fr6_repeat_ingest_of_one_listing_is_not_a_zero_yield() -> None:
+    """FR-6: the second run over the same listing measures text, not novelty.
+
+    Every item of a nightly listing run is usually already stored, so each comes back as a duplicate. If
+    duplicates left the numerator, the second run would compute 0 % and flag a healthy outlet as low-yield.
+    """
+    store = DedupingStore()
+    fetcher = FakeFetcher(pages={LISTING_POSTV: LISTING_HTML, ARTICLE_POSTV: PROSE})
+    first = ingest_source(make_source(), fetcher, store, limit=20)
+    second = ingest_source(make_source(), fetcher, store, limit=20)
+
+    assert first.yield_pct == 100.0
+    assert second.duplicates == 1
+    assert second.stored == 0
+    assert second.yield_pct == 100.0
+    assert second.low_yield is False
 
 
 # --- FR-7: POSTV domain -------------------------------------------------------

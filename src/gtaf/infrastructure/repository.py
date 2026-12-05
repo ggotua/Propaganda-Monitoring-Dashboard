@@ -912,6 +912,13 @@ class DuckDBRepository:
             robots_hash: Content hash of the robots.txt just read, or None to leave unchanged.
             coverage_from: Earliest publication date reached; only moves backwards.
             yield_pct: Latest per-run yield, or None to leave unchanged.
+
+        Notes:
+            Every field is coalesced onto the stored value, and ``yield_pct`` is why that matters: one run
+            writes robots and coverage, another writes the yield, so an unconditional assignment would erase
+            a measured yield with NULL — which is exactly how the smoke-run yields in SPEC-020 were lost
+            before 2026-12-05 (FR-6). A caller that means "no yield this run" passes None and keeps the last
+            measurement; the column records the latest measurement, not the latest run.
         """
         self._conn.execute(
             "UPDATE sources SET robots_hash = coalesce(?, robots_hash), "
@@ -920,7 +927,7 @@ class DuckDBRepository:
             "  WHEN coverage_from IS NULL THEN ? "
             "  WHEN ? < coverage_from THEN ? "
             "  ELSE coverage_from END, "
-            "yield_pct = ? "
+            "yield_pct = coalesce(?, yield_pct) "
             "WHERE source_id = ?",
             [
                 robots_hash,

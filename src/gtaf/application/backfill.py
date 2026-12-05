@@ -26,6 +26,8 @@ from gtaf.application.ingest_web import (
     DEFAULT_MAX_PAGES,
     Fetcher,
     PublicationStore,
+    compute_yield,
+    is_low_yield,
     store_article,
 )
 from gtaf.domain.web import (
@@ -195,7 +197,8 @@ class BackfillResult:
         requests: Requests spent this run (every GET counts, including a 404).
         fetched: Article pages that answered with content.
         stored: Publications written (new or updated).
-        with_text: Of those, how many carried body text.
+        with_text: Articles whose body text was extracted — a duplicate counts, since its prose is already
+            stored under the URL that carried it first (FR-6).
         duplicates: Articles skipped because their body already existed under another URL.
         undated: Articles stored with no reliable date (FR-9).
         gaps: Ids that answered 404/410 — a hole in the id space, not a stop.
@@ -209,6 +212,8 @@ class BackfillResult:
         robots_changed: True when robots.txt differs from the stored hash (FR-12).
         robots_action: ``halt`` for Formula, ``honour`` for any other outlet.
         refused_reason: Set when no backfill mechanism exists for the source.
+        yield_pct: ``with_text / fetched``, or None when the walk discovered nothing (FR-6).
+        low_yield: True when the yield is below ``min_yield_pct``.
     """
 
     source_id: str
@@ -230,6 +235,8 @@ class BackfillResult:
     robots_changed: bool = False
     robots_action: str | None = None
     refused_reason: str | None = None
+    yield_pct: float | None = None
+    low_yield: bool = False
 
 
 def backfill_source(
@@ -316,7 +323,11 @@ def backfill_source(
         updated_at=moment.isoformat(),
     )
     save_cursor(cursor_path, updated)
-    store.record_source_run(source_id=source.source_id, coverage_from=oldest)
+    # FR-6: the walk is an ingest path, so it records its own yield. The denominator is what the walk
+    # discovered and read (``fetched``): an id answering 404 is a hole in the id space, not a publication, and
+    # a robots-blocked or failed request leaves existence unknown — neither can enter a discovered count.
+    yield_pct = compute_yield(counters.fetched, counters.with_text)
+    store.record_source_run(source_id=source.source_id, coverage_from=oldest, yield_pct=yield_pct)
 
     return BackfillResult(
         source_id=source.source_id,
@@ -337,6 +348,8 @@ def backfill_source(
         stopped_reason=counters.stopped_reason,
         robots_changed=robots_changed,
         robots_action=robots_action,
+        yield_pct=yield_pct,
+        low_yield=is_low_yield(yield_pct),
     )
 
 
@@ -449,8 +462,11 @@ def _walk_postv(
         )
         if outcome.duplicate:
             # A republished article is not a new publication and is not undated either: it has a date, the walk
-            # just did not create a row for it.
+            # just did not create a row for it. Its prose is stored under the URL that carried it first, so the
+            # text was retrieved and counts in the yield numerator — otherwise a resumed walk that re-reads
+            # ids it already stored would report a yield of 0 % for an outlet that lost nothing (FR-6).
             counters.duplicates += 1
+            counters.with_text += 1
         else:
             counters.stored += outcome.stored
             if outcome.with_text:
@@ -568,6 +584,7 @@ def _walk_formula(
             )
             if outcome.duplicate:
                 counters.duplicates += 1
+                counters.with_text += 1  # its prose is already stored under the first URL (FR-6)
             else:
                 counters.stored += outcome.stored
                 if outcome.with_text:
@@ -696,6 +713,7 @@ def _walk_gpb(
             )
             if outcome.duplicate:
                 counters.duplicates += 1
+                counters.with_text += 1  # its prose is already stored under the first URL (FR-6)
             else:
                 counters.stored += outcome.stored
                 if outcome.with_text:

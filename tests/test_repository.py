@@ -233,3 +233,28 @@ def test_run_lifecycle(initialized_db: Path) -> None:
     assert finished[1] == 7
     assert finished[2] == "2026-11-01"
     assert finished[3] is not None
+
+
+def test_fr6_yield_survives_a_run_that_does_not_measure_it(initialized_db: Path) -> None:
+    """FR-6: a bookkeeping call without a yield leaves a measured yield in place.
+
+    One ingest writes the source's robots hash at the start of a run and its yield at the end, and the FR-8
+    walk writes robots and coverage from a second path. ``record_source_run`` used to set ``yield_pct = ?``
+    unconditionally, so the next robots-only call overwrote the measurement with NULL — which is how the
+    smoke-run yields recorded in SPEC-020 did not survive in the database.
+    """
+    conn = connect(initialized_db)
+    try:
+        repo = DuckDBRepository(conn)
+        repo.record_source_run(source_id="postv", yield_pct=37.2, coverage_from=date(2026, 10, 1))
+        repo.record_source_run(source_id="postv", robots_hash="abc123")
+        row = conn.execute(
+            "SELECT yield_pct, coverage_from, robots_hash FROM sources WHERE source_id = 'postv'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row is not None
+    # The column is REAL (float32), so compare with a tolerance rather than for bit equality.
+    assert float(str(row[0])) == pytest.approx(37.2, abs=0.01)
+    assert date.fromisoformat(str(row[1])) == date(2026, 10, 1)
+    assert row[2] == "abc123"

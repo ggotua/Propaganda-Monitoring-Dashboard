@@ -158,6 +158,121 @@ def cursor_at(tmp_path: Path, source_id: str, position: int) -> Path:
     return path
 
 
+# --- FR-6: the walk records its yield ------------------------------------------
+
+
+def test_fr6_walk_records_yield_for_the_run(tmp_path: Path) -> None:
+    """FR-6: a walk writes the run's yield next to its coverage, not coverage alone.
+
+    The walk is the only ingest POSTV, GPB and Formula have had since 2026-12-04, and it recorded
+    ``coverage_from`` and nothing else, so ``sources.yield_pct`` stayed NULL after every backfill. The
+    denominator is what the walk discovered and read (``fetched``): a 404 id is not a publication, and a
+    blocked or failed request leaves existence unknown, so neither can enter a discovered count.
+    """
+    pages = {
+        postv_url(post_id): article_page("2026-10-05", headline=f"ამბავი ნომერი {post_id}")
+        for post_id in (100, 99)
+    }
+    # Two ids answer, but with no prose: discovered and stored, no text — a video item, as POSTV writes them.
+    pages.update({postv_url(post_id): "<h1>ვიდეო</h1>" for post_id in (98, 97)})
+    store = FakeStore()
+
+    result = backfill_source(
+        make_source(),
+        FakeFetcher(robots=POSTV_ROBOTS, pages=pages),
+        store,
+        start=START,
+        max_requests=4,
+        cursor_path=cursor_at(tmp_path, "postv", 100),
+    )
+
+    assert result.fetched == 4
+    assert result.with_text == 2
+    assert result.yield_pct == 50.0
+    assert result.low_yield is False
+    assert {
+        "source_id": "postv",
+        "coverage_from": date(2026, 10, 5),
+        "yield_pct": 50.0,
+    } in store.run_calls
+
+
+def test_fr6_walk_that_discovered_nothing_records_no_yield(tmp_path: Path) -> None:
+    """FR-6: an empty walk records no yield rather than 0 %.
+
+    Every id answering 404 means nothing was discovered, which is "empty", not "0 % of what was found".
+    Writing 0.0 would flag the outlet as low-yield on evidence that does not exist.
+    """
+    errors = {
+        postv_url(post_id): WebFetchError(f"HTTP 404 for {postv_url(post_id)}", status=404)
+        for post_id in (100, 99, 98, 97)
+    }
+    store = FakeStore()
+
+    result = backfill_source(
+        make_source(),
+        FakeFetcher(robots=POSTV_ROBOTS, pages={}, errors=errors),
+        store,
+        start=START,
+        max_requests=4,
+        cursor_path=cursor_at(tmp_path, "postv", 100),
+    )
+
+    assert result.fetched == 0
+    assert result.yield_pct is None
+    assert result.low_yield is False
+    assert store.run_calls[-1]["yield_pct"] is None
+
+
+def test_fr6_walk_flags_a_low_yield(tmp_path: Path) -> None:
+    """FR-6: a yield below ``min_yield_pct`` is flagged — Rustavi 2's 16-of-43 route is the example."""
+    pages = {postv_url(100): article_page("2026-10-05", headline="ამბავი 100")}
+    pages.update({postv_url(post_id): "<h1>ვიდეო</h1>" for post_id in (99, 98, 97)})
+    store = FakeStore()
+
+    result = backfill_source(
+        make_source(),
+        FakeFetcher(robots=POSTV_ROBOTS, pages=pages),
+        store,
+        start=START,
+        max_requests=4,
+        cursor_path=cursor_at(tmp_path, "postv", 100),
+    )
+
+    assert result.yield_pct == 25.0
+    assert result.low_yield is True
+
+
+def test_fr6_duplicate_article_still_counts_as_text_in_the_yield(tmp_path: Path) -> None:
+    """FR-6: a republished article is not a text loss, so it stays in the yield numerator.
+
+    A resumed walk re-reads ids it has already stored (the Formula block boundary re-reads a whole block),
+    and each of those comes back as a duplicate. Counting them as a loss would report a 0 % yield for an
+    outlet whose prose is all stored.
+    """
+    pages = {
+        postv_url(post_id): article_page("2026-10-05", headline="ერთი და იგივე ამბავი")
+        for post_id in (100, 99, 98, 97)
+    }
+    store = DedupingStore()
+
+    result = backfill_source(
+        make_source(),
+        FakeFetcher(robots=POSTV_ROBOTS, pages=pages),
+        store,
+        start=START,
+        max_requests=4,
+        cursor_path=cursor_at(tmp_path, "postv", 100),
+    )
+
+    assert result.fetched == 4
+    assert result.duplicates == 3
+    assert result.stored == 1
+    assert result.with_text == 4
+    assert result.yield_pct == 100.0
+    assert result.low_yield is False
+
+
 # --- FR-8: the POSTV id walk ---------------------------------------------------
 
 
@@ -194,7 +309,11 @@ def test_fr8_postv_stops_after_grace_of_old_articles(tmp_path: Path) -> None:
     assert result.next_position == older[-1] - 1
     assert result.stored == len(pages)
     assert result.earliest == date(2026, 9, 28)
-    assert {"source_id": "postv", "coverage_from": date(2026, 9, 28)} in store.run_calls
+    assert {
+        "source_id": "postv",
+        "coverage_from": date(2026, 9, 28),
+        "yield_pct": 100.0,
+    } in store.run_calls
 
 
 def test_fr8_postv_gap_does_not_end_walk(tmp_path: Path) -> None:

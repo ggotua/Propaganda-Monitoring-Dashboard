@@ -439,7 +439,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--bodies-limit",
         type=int,
         default=200,
-        help="maximum publications to consider per source when back-filling bodies",
+        help=(
+            "maximum publications to request per source when back-filling bodies; a row already in "
+            "the cache does not spend the limit, so a re-run continues where the last one stopped"
+        ),
     )
     ingest.add_argument(
         "--backfill",
@@ -2103,15 +2106,21 @@ def _run_backfill(
         status = f"stopped ({result.stopped_reason})"
     elif result.robots_changed:
         status = "robots changed (honoured)"
+    if result.low_yield:
+        status += " · low yield"
 
     earliest = result.earliest.isoformat() if result.earliest else "-"
+    yield_text = f"{result.yield_pct:.0f}%" if result.yield_pct is not None else "-"
     print(f"backfill {source.source_id} via {result.mechanism}")
     print(
         f"  requests {result.requests} | fetched {result.fetched} | stored {result.stored} | "
         f"text {result.with_text} | duplicates {result.duplicates} | undated {result.undated} | "
         f"gaps {result.gaps} | failed {result.failed} | robots-blocked {result.robots_blocked}"
     )
-    print(f"  earliest {earliest} | next position {result.next_position} | {status}")
+    print(
+        f"  earliest {earliest} | yield {yield_text} (text ÷ fetched) | "
+        f"next position {result.next_position} | {status}"
+    )
     print(
         "\nPublications are a separate corpus: counts here are never added to broadcast segments (D-034)."
     )
@@ -2146,7 +2155,8 @@ def _cmd_ingest_web(
         end: Last day to include (ISO date).
         redate: Re-fetch undated articles to fill their publication dates (SPEC-020 FR-9).
         bodies: Back-fill article bodies into the agenda cache (SPEC-022 §4.4).
-        bodies_limit: Maximum publications to consider per source when back-filling bodies.
+        bodies_limit: Maximum publications to request per source when back-filling bodies (a cached row
+            does not spend the limit, so a re-run continues).
         backfill: Walk one outlet's own discovery mechanism back to ``start`` (SPEC-020 FR-8).
         max_requests: Hard cap on requests for a ``backfill`` run (FR-10).
         cursor_dir: Directory holding resumable backfill cursors.

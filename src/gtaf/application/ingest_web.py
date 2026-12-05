@@ -187,7 +187,8 @@ class IngestResult:
         stored: Publications written (new or updated).
         blocked_by_robots: URLs skipped because robots.txt disallowed them.
         failed: Pages that could not be fetched.
-        with_text: Publications whose body text was retrieved.
+        with_text: Publications whose body text was retrieved — a duplicate counts, since its prose is stored
+            under the URL that carried it first (FR-6).
         duplicates: Publications skipped because their body already existed under another URL.
         refused: True when the DL-3 verdict forbids ingest (FR-1).
         refused_reason: The stored verdict, when refused.
@@ -643,8 +644,11 @@ def ingest_source(
         )
         if outcome.duplicate:
             # Republished under a second URL: it carries the same body as the row already stored, so main's
-            # cache rule (cache what was stored) leaves it alone.
+            # cache rule (cache what was stored) leaves it alone. The prose was still retrieved, so it stays
+            # in the yield numerator — a nightly run that re-reads the same listing would otherwise compute
+            # 0 % and flag every outlet as low-yield (FR-6).
             duplicates += 1
+            with_text += 1
             continue
         if page is not None:
             bodies_cached += _cache_body(
@@ -751,7 +755,9 @@ def backfill_bodies(
         fetcher: Page fetcher, honouring robots and the caller's rate limit.
         store: Publication reads.
         cache: Body cache to fill.
-        limit: Maximum publications to consider this run.
+        limit: Maximum publications to *request* this run. Rows already in the cache do not spend the
+            limit, so a second run continues where the first stopped instead of re-reading the same
+            oldest rows and caching nothing.
         pause: Seconds to wait between requests, so a backfill is not a burst (SPEC-020 FR-5 is per source,
             and the backfill is the one operation that re-requests old pages in volume).
         start: First publication day to include.
@@ -776,7 +782,12 @@ def backfill_bodies(
     already_cached = 0
     requested = 0
 
-    for publication, url, _day in rows[:limit]:
+    for publication, url, _day in rows:
+        if attempted >= limit:
+            # The cap bounds requests, not rows scanned. Bounding rows (`rows[:limit]`) made every run repeat
+            # the same oldest N publications, find them cached and cache nothing, so a corpus larger than the
+            # cap could never be finished (measured 2026-12-05, before the first backfill ran).
+            break
         body = cache.read(publication)
         if body is not None:
             already_cached += 1
