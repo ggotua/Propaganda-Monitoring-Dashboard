@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import json
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -22,7 +23,16 @@ TBILISI = timedelta(hours=4)
 
 
 class WebFetchError(RuntimeError):
-    """Base for web-fetch failures, so the application can distinguish outcomes without importing an adapter."""
+    """Base for web-fetch failures, so the application can distinguish outcomes without importing an adapter.
+
+    Attributes:
+        status: HTTP status code the failure carried, or None when there was no HTTP response at all (a timeout,
+            a transport failure) or the code did not matter to the caller.
+    """
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class HttpBlockedError(WebFetchError):
@@ -871,6 +881,202 @@ def parse_article_date(page: str) -> datetime | None:
             return parsed
 
     return parse_ka_abbrev_date(_visible_article_date(page))
+
+
+# ---------------------------------------------------------------- SPEC-020 FR-8 backfill discovery
+#
+# Two outlets expose no archive listing that reaches 2026-10-01 (measured 2026-12-04), so each needs its own
+# bounded discovery walk. POSTV is WordPress reached by numeric post id (`?p=<id>`); Formula exposes a
+# "load more" AJAX endpoint that returns twelve listing cards per call.
+
+# The newest POSTV post id measured 2026-12-04 was `?p=26108` (an article dated 2026-12-04 10:59), reached from the
+# front page's own `?p=` links. The walk starts slightly above it so a post published between that measurement and the
+# run is not skipped; the first run spends a few requests on empty ids above the head, which the gap rule absorbs.
+POSTV_BACKFILL_START_ID = 26200
+
+# POSTV ids are dense but not contiguous: `?p=25500` and `?p=25900` returned 404 while `?p=25200` did not.
+# A 404 is therefore a gap in the id space, not the end of the archive, and never a reason to stop. Any other
+# status does not mean "absent" — a 500 over an id that may hold an article has to stop the walk, not step over it.
+ABSENT_PAGE_HTTP = (404, 410)
+
+# Heading down a monotonically increasing id space, an article older than the window means every lower id is
+# older too. The walk still tolerates this many consecutive older-than-window articles before it stops, so one
+# back-dated publication cannot end the backfill early.
+POSTV_STOP_GRACE = 30
+
+# Formula's `index.php?module=news_category&category=all&row=<N>` returns twelve cards, and the block at
+# `row=N` is exactly contiguous with the block at `row=N+12` (measured 2026-12-04: row 16 → ids
+# 135593…135582, row 28 → 135581…135570, row 40 → 135569…135558). Stepping by 12 therefore loses nothing;
+# stepping by 16 (the number the page reports as its first block) skipped four articles per block.
+FORMULA_ROW_STEP = 12
+FORMULA_BACKFILL_START_ROW = 16
+
+# GPB (1tv.ge) declares its own news feed in the `/akhali-ambebi/` markup: `data-endpoint` points at
+# `https://1tv.ge/wp-json/witv/posts` and `data-query` binds it to `{"offset":0,"page_id":1426,"lang":"ge",...}`.
+# The feed ignores a larger `per_page` and always returns twelve items (measured 2026-12-04: `per_page=100` → 12),
+# is ordered newest first, and each item carries `post_permalink` and `post_date_gmt`. Measured depth: offset 0 →
+# 2026-12-04, 500 → 2026-11-28, 2000 → 2026-11-12, 6000 → 2026-09-29, i.e. roughly ninety articles a day.
+GPB_FEED_PATH = "/wp-json/witv/posts"
+GPB_FEED_PAGE_ID = 1426
+GPB_FEED_LANG = "ge"
+GPB_FEED_PAGE_SIZE = 12
+
+
+def postv_article_url(base_url: str, post_id: int) -> str:
+    """Return the POSTV article URL for a numeric post id.
+
+    Args:
+        base_url: POSTV origin, e.g. ``https://postvmedia.ge``.
+        post_id: WordPress post id.
+
+    Returns:
+        ``<origin>/?p=<id>``, without a trailing slash before the query.
+
+    Notes:
+        POSTV's categories all render the same ``?p=<id>`` article, and there is no sitemap and no paginated
+        archive (both measured 404 on 2026-12-01), so the id space is the only discovery path SPEC-020 FR-8
+        allows for this outlet.
+    """
+    return f"{base_url.rstrip('/')}/?p={post_id}"
+
+
+def formula_load_more_url(base_url: str, row: int) -> str:
+    """Return the Formula ``load more`` AJAX URL for a row offset.
+
+    Args:
+        base_url: Formula origin, e.g. ``https://formulanews.ge``.
+        row: Row offset into ``/Category/All``.
+
+    Returns:
+        The AJAX URL that serves the listing cards starting at ``row``.
+
+    Notes:
+        Formula's ``robots.txt`` disallows ``/?m=46&kw`` and ``/index.php?m=46&kw`` (literal, no wildcard), so
+        this endpoint — a different query — is not disallowed. The walk still asks the fetcher before every
+        request, so a future robots change stops it.
+    """
+    return f"{base_url.rstrip('/')}/index.php?module=news_category&category=all&row={row}"
+
+
+def parse_formula_cards(fragment: str, *, base_url: str) -> tuple[RawItem, ...]:
+    """Parse one Formula ``load more`` fragment into listing cards.
+
+    Args:
+        fragment: HTML returned by the AJAX endpoint (or the ``/Category/All`` page itself).
+        base_url: Formula origin, used to resolve the relative ``News/<id>`` links.
+
+    Returns:
+        Cards in page order, de-duplicated by URL, with no dates.
+
+    Notes:
+        The cards carry a *relative* time ("1 დღის"), not a date, so ``published_at`` is left None and the
+        article page supplies the date (FR-9: the byline is the per-outlet source). The card headline is
+        parsed by the shared listing parser, whose minimum-length rule already drops image-only anchors.
+    """
+    return parse_listing(fragment, base_url=base_url, link_pattern=r"News/\d+")
+
+
+def parse_gpb_listing_date(value: str) -> datetime | None:
+    """Parse GPB's feed date ``11:18, 04.12.2026`` into a naive UTC datetime.
+
+    Args:
+        value: The feed item's ``post_date`` (Georgian local time).
+
+    Returns:
+        Naive UTC datetime, or None when unparseable.
+
+    Notes:
+        The feed also carries ``post_date_gmt``, which is preferred; this parse is the fallback so that a feed that
+        stops sending the GMT field does not silently lose every date.
+    """
+    match = re.search(r"(\d{1,2}):(\d{2}),\s*(\d{1,2})\.(\d{1,2})\.(\d{4})", value)
+    if not match:
+        return None
+    hour, minute, day, month, year = (int(part) for part in match.groups())
+    try:
+        local = datetime(year, month, day, hour, minute)
+    except ValueError:
+        return None
+    return local - TBILISI
+
+
+def gpb_feed_url(base_url: str, offset: int) -> str:
+    """Return the GPB news feed URL for an offset.
+
+    Args:
+        base_url: GPB origin, e.g. ``https://1tv.ge``.
+        offset: Number of items to skip, counted from the newest.
+
+    Returns:
+        The ``witv/posts`` URL that serves the twelve items starting at ``offset``.
+
+    Notes:
+        The endpoint and its parameters are the ones the outlet's own ``/akhali-ambebi/`` markup declares
+        (``data-endpoint`` plus ``data-query``), so this is the site's documented public interface rather than a
+        guessed URL. It ignores a larger ``per_page`` (measured 2026-12-04: 100 returned twelve), which is why the
+        walk steps by twelve.
+    """
+    return (
+        f"{base_url.rstrip('/')}{GPB_FEED_PATH}?offset={offset}"
+        f"&page_id={GPB_FEED_PAGE_ID}&lang={GPB_FEED_LANG}&per_page={GPB_FEED_PAGE_SIZE}"
+    )
+
+
+def parse_gpb_feed(body: str) -> tuple[RawItem, ...]:
+    """Parse one GPB ``witv/posts`` page into listing cards.
+
+    Args:
+        body: JSON body of the feed response.
+
+    Returns:
+        Cards in feed order, de-duplicated by URL; empty when the body is not the expected JSON.
+
+    Notes:
+        Items are ``post_type = news`` and carry ``post_permalink`` (the canonical ``/news/<slug>/`` URL) and
+        ``post_date_gmt``, so a card's date is the feed's own UTC timestamp — minute precision, which is what FR-9
+        records for GPB when the article page has no meta tag. Anything unparseable stays None rather than guessed.
+    """
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError:
+        return ()
+    if not isinstance(payload, dict):
+        return ()
+    items = payload.get("data")
+    if not isinstance(items, list):
+        return ()
+
+    cards: list[RawItem] = []
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        url = item.get("post_permalink")
+        if not isinstance(url, str) or not url:
+            continue
+        if url in seen:
+            continue
+        seen.add(url)
+        title = item.get("post_title")
+        published = None
+        gmt = item.get("post_date_gmt")
+        if isinstance(gmt, str):
+            try:
+                published = datetime.strptime(gmt.strip(), "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                published = None
+        if published is None:
+            local = item.get("post_date")
+            if isinstance(local, str):
+                published = parse_gpb_listing_date(local)
+        cards.append(
+            RawItem(
+                url=url,
+                title=clean_text(title) if isinstance(title, str) else "",
+                published_at=published,
+            )
+        )
+    return tuple(cards)
 
 
 def is_browser_user_agent(value: str) -> bool:

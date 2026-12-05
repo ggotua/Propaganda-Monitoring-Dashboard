@@ -14,6 +14,11 @@ data/web-body/
 *.duckdb
 *.duckdb.wal
 
+# --- Backfill cursors ----------------------------------------------------
+# A cursor records how far this machine has walked an outlet's discovery mechanism (SPEC-020 FR-8); it is
+# runtime state, not source, and a cursor copied to another machine would resume in the wrong id space.
+data/backfill/
+
 # --- Logs ----------------------------------------------------------------
 logs/*.jsonl
 logs/*.log

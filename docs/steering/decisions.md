@@ -2000,3 +2000,47 @@ subject to the conditions above. SPEC-020 implements the new outlets, their lean
 leaning; it stays in `planning` until George approves it. Revisit if: Formula objects to full-text ingest,
 or its `robots.txt` is clarified.
 
+---
+
+## D-049: GPB's own `witv/posts` feed is accepted as FR-8's mechanism for GPB
+
+Status: Accepted (2026-12-04). Recorded by the agent at George's direction. The substitution had already been
+implemented and marked "George may veto the substitution" in SPEC-020's Implementation Status; George accepted
+it instead of vetoing it.
+
+Context: SPEC-020 FR-8 gives each new outlet a discovery mechanism for walking back to 2026-10-01. Its GPB row
+named archive pages (`/arqivi/`) and category sections (`/akhali-ambebi/<category>/`). Measured 2026-12-04,
+neither paginates: `/arqivi/` is a category index with no direct article links, `/akhali-ambebi/page/2/` and
+`/page/100/` re-serve the same ~147 links, every Yoast/WP sitemap variant returns HTTP 500, the WordPress date
+archives (`/2026/12/03/`, `/2026/10/01/`) return 404, and `wp/v2/news` and `wp/v2/types` return 404. What the
+outlet's own listing markup declares is a feed:
+`<div data-latest-news-feed data-endpoint="https://1tv.ge/wp-json/witv/posts" …>`. It returns twelve items per
+call (a larger `per_page` is ignored), newest first, each carrying `post_permalink` and `post_date_gmt`;
+`offset=6000` reaches 2026-09-29. The walk (`gpb-feed`) therefore uses that feed, and the deviation was recorded
+in SPEC-020 rather than made silently.
+
+Decision:
+
+1. **The `witv/posts` offset walk is GPB's FR-8 mechanism.** It supersedes the archive/category row instead of
+   deviating from it. The walk keeps FR-5's two-second floor, FR-10's request cap, and the resumable cursor in
+   `data/backfill/gpb.json` like the other two outlets.
+2. **GPB's `published_at` comes from the feed's `post_date_gmt`**, so GPB cards carry minute precision under
+   FR-9 without a per-article date fetch.
+3. **If the feed disappears, changes shape, or stops carrying `post_date_gmt`**, GPB's ingest and backfill stop
+   and George is asked. No further mechanism is substituted without a decision.
+
+Rejected:
+- **Vetoing the feed and leaving GPB unwalked.** The six-outlet window would become a five-outlet table, and GPB
+  is its largest contributor by far (5,552 of the window's 10,239 publications, ~90 a day) — see
+  `docs/COVERAGE-REPORT1.md`.
+- **Waiting for a sitemap or a WP REST route.** Both were measured on 2026-12-04; neither exposes the `news`
+  post type.
+- **Trading the two-second floor for a faster walk.** The floor is FR-5's, not a tuning parameter.
+
+Consequences: SPEC-020's FR-8 GPB row records the feed with this decision as its authority, and the substitution
+is no longer marked for veto. The feed is the outlet's own published interface, so the walk requests nothing the
+site does not offer its readers. The GPB walk cost **6,556 requests** — 492 feed calls (offset 0 … 5,904, twelve
+items each) plus an article fetch per publication for full text, counted across every resumed chunk — and reported
+`complete` with `oldest_date = 2026-09-30`. Revisit if: `witv/posts` is dropped or reshaped; or another outlet
+needs the same kind of substitution, which is its own decision, not this one applied by analogy.
+
