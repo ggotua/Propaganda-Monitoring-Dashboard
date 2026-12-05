@@ -30,6 +30,13 @@ from gtaf.application.actors import (
     scan_actors,
     spot_check_sample,
 )
+from gtaf.application.agenda import (
+    AgendaResult,
+    InsufficientPublicationsError,
+    NotReportableError,
+    agenda_shares,
+    run_agenda,
+)
 from gtaf.application.collect import (
     ClientBlockedError,
     CollectPlan,
@@ -38,13 +45,23 @@ from gtaf.application.collect import (
 )
 from gtaf.application.concordance import compare
 from gtaf.application.config import ConfigError
-from gtaf.application.ingest_web import ingest_all, redate_undated
+from gtaf.application.framing import (
+    FramingBudgetRefusedError,
+    FramingError,
+    FramingResult,
+    NoPublicationTopicsError,
+    ValidationSampleTooSmallError,
+    build_shares,
+    run_framing,
+    validate_frames,
+)
+from gtaf.application.ingest_web import backfill_bodies, ingest_all, redate_undated
 from gtaf.application.initialize import (
     SchemaVersionError,
     migrate_database,
     read_schema_version,
 )
-from gtaf.application.methods import ACTIVE_SEG_METHOD
+from gtaf.application.methods import ACTIVE_SEG_METHOD, EMBED_STRATEGY, FIT_SAMPLE
 from gtaf.application.networks import build_network
 from gtaf.application.report import build_report
 from gtaf.application.report_public import build_public_report
@@ -73,6 +90,10 @@ from gtaf.application.topic_labels import label_topics
 from gtaf.application.topics import InsufficientDataError, run_topics
 from gtaf.application.validation import cumulative_agreement, validate_stance
 from gtaf.domain.actors import MATCHER_VERSION, Actor
+from gtaf.domain.agenda import EMBED_STRATEGIES, FIT_SAMPLES, MIN_TOPIC_SIZE_WEB, CoherenceEntry
+from gtaf.domain.agenda import MIN_BODY_COVERAGE as MIN_AGENDA_BODY_COVERAGE
+from gtaf.domain.agenda import MIN_PUBLICATIONS as MIN_AGENDA_PUBLICATIONS
+from gtaf.domain.framing import MIN_FRAME_SIZE, MIN_VALIDATION_SAMPLE
 from gtaf.domain.invariants import SUPPORTED_SCHEMA_VERSION
 from gtaf.domain.llm import (
     PRICES_CHECKED_ON,
@@ -104,8 +125,12 @@ from gtaf.infrastructure.raw_store import FileRawStore
 from gtaf.infrastructure.repository import DuckDBRepository
 from gtaf.infrastructure.topics_bertopic import DEFAULT_MODEL as DEFAULT_TOPIC_MODEL
 from gtaf.infrastructure.topics_bertopic import BertopicEngine
+from gtaf.infrastructure.web_body_cache import WebBodyCache
 from gtaf.infrastructure.web_fetch import BrowserFetcher
+from gtaf.infrastructure.web_labeller import GatewayTopicLabeller
+from gtaf.infrastructure.web_topics import WebTopicsEngine
 from gtaf.infrastructure.youtube import YtDlpSource, list_uploads_rss
+from gtaf.presentation.agenda_md import render_coherence_markdown
 from gtaf.presentation.report_html import render_html
 from gtaf.presentation.report_public import render_public_report
 from gtaf.presentation.report_web import render_web_report
@@ -118,6 +143,9 @@ EXIT_LOCKED = 4
 EXIT_BLOCKED = 5
 
 _REQUIRED_IMPORTS: tuple[str, ...] = ("duckdb", "pydantic", "yaml")
+
+BODY_CACHE_ROOT = Path("data/web-body")
+"""Where `ingest-web` keeps article prose for the agenda (SPEC-022 §4.4); git-ignored, outside DuckDB."""
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -321,6 +349,33 @@ def _build_parser() -> argparse.ArgumentParser:
         help="where to write the G-8 review file",
     )
 
+    framing = sub.add_parser("framing", help="extract and cluster Entman frames (SPEC-014)")
+    framing.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
+    framing.add_argument("--env-file", type=Path, default=Path(".env"))
+    framing.add_argument("--provider", default="deepseek")
+    framing.add_argument("--limit", type=int, default=0, help="publications to frame; 0 for all")
+    framing.add_argument("--budget", type=float, default=None, help="monthly cap in USD")
+    framing.add_argument(
+        "--model",
+        default=DEFAULT_TOPIC_MODEL,
+        help="sentence-transformers model id used to cluster the frames",
+    )
+
+    frame_validate = sub.add_parser(
+        "frame-validate", help="check frames with a second vendor (SPEC-014)"
+    )
+    frame_validate.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
+    frame_validate.add_argument("--env-file", type=Path, default=Path(".env"))
+    frame_validate.add_argument(
+        "--run", default="", help="framing run id; empty means the most recent one"
+    )
+    frame_validate.add_argument("--primary", default="deepseek", help="provider that framed")
+    frame_validate.add_argument("--validator", default="gemini", help="provider that checks")
+    frame_validate.add_argument(
+        "--sample", type=int, default=MIN_VALIDATION_SAMPLE, help="publications judged per frame"
+    )
+    frame_validate.add_argument("--budget", type=float, default=None)
+
     timeline = sub.add_parser("timeline", help="daily topic or actor series (SPEC-015)")
     timeline.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
     timeline.add_argument("--config", type=Path, default=Path("config/actors.yaml"))
@@ -367,6 +422,17 @@ def _build_parser() -> argparse.ArgumentParser:
         "--redate",
         action="store_true",
         help="re-fetch undated articles to fill their publication dates (SPEC-020 FR-9)",
+    )
+    ingest.add_argument(
+        "--bodies",
+        action="store_true",
+        help="back-fill article bodies into the agenda cache (SPEC-022 §4.4); writes no publication",
+    )
+    ingest.add_argument(
+        "--bodies-limit",
+        type=int,
+        default=200,
+        help="maximum publications to consider per source when back-filling bodies",
     )
 
     stance_web = sub.add_parser("stance-web", help="label stance on web publications (SPEC-018)")
@@ -425,6 +491,52 @@ def _build_parser() -> argparse.ArgumentParser:
     report_public = sub.add_parser("report-public", help="build the bilingual public report")
     report_public.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
     report_public.add_argument("--out", type=Path, default=Path("site/index.html"))
+
+    agenda = sub.add_parser("agenda", help="fit one web topic model over a window (SPEC-022)")
+    agenda.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
+    agenda.add_argument("--start", required=True, help="first day of the window (ISO date)")
+    agenda.add_argument("--end", required=True, help="last day of the window, inclusive (ISO date)")
+    agenda.add_argument(
+        "--strategy",
+        default=EMBED_STRATEGY,
+        choices=EMBED_STRATEGIES,
+        help="which text a publication is embedded from (§4.3); title_only never becomes the agenda",
+    )
+    agenda.add_argument(
+        "--fit-sample",
+        dest="fit_sample",
+        default=FIT_SAMPLE,
+        choices=FIT_SAMPLES,
+        help="how the fit sample is drawn (§4.3 step 5)",
+    )
+    agenda.add_argument("--model", default=DEFAULT_TOPIC_MODEL, help="sentence-transformer model")
+    agenda.add_argument("--min-publications", type=int, default=MIN_AGENDA_PUBLICATIONS)
+    agenda.add_argument("--min-topic-size", type=int, default=MIN_TOPIC_SIZE_WEB)
+    agenda.add_argument(
+        "--provider",
+        default=None,
+        help="label the topics through this provider; omit to store NULL labels (FR-16)",
+    )
+    agenda.add_argument(
+        "--validator-provider",
+        default=None,
+        help="second vendor for the cross-vendor label agreement (FR-17); requires --provider",
+    )
+    agenda.add_argument("--env-file", type=Path, default=Path(".env"))
+    agenda.add_argument("--budget", type=float, default=None, help="monthly cap in USD")
+    agenda.add_argument(
+        "--coherence-out",
+        dest="coherence_out",
+        type=Path,
+        default=Path("docs/WEB-TOPIC-COHERENCE.md"),
+        help="where to write the G3 coherence sample (FR-18)",
+    )
+
+    agenda_shares = sub.add_parser(
+        "agenda-shares", help="print one week's per-outlet topic shares (SPEC-022, read-only)"
+    )
+    agenda_shares.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
+    agenda_shares.add_argument("--week", required=True, help="any day of the week (ISO date)")
 
     return parser
 
@@ -1657,6 +1769,194 @@ def _cmd_validate(
     return EXIT_OK
 
 
+def _cmd_framing(
+    *,
+    db_path: Path,
+    env_file: Path,
+    provider: str,
+    limit: int,
+    budget: float | None,
+    model: str,
+) -> int:
+    """Extract, cluster and label Entman frames (SPEC-014 FR-1…FR-7).
+
+    Args:
+        db_path: Database file, opened read-write.
+        env_file: Path to `.env`.
+        provider: Provider key used for extraction and labelling.
+        limit: Publications to frame; 0 for all.
+        budget: Monthly cap in USD, or None for the configured default.
+        model: Sentence-transformers model id used to cluster the frames.
+
+    Returns:
+        Process exit code.
+    """
+    resolved = budget if budget is not None else _budget_from_env(env_file)
+    conn = connect(db_path, read_only=False)
+    try:
+        repo = DuckDBRepository(conn)
+        gateway = _gateway(conn, env_file, budget)
+        try:
+            result = run_framing(
+                gateway,
+                repo,
+                BertopicEngine(model),
+                repo,
+                provider=provider,
+                limit=limit,
+                monthly_budget_usd=resolved,
+                spent_usd=repo.spent_between(month_start()),
+            )
+        except NoPublicationTopicsError as exc:
+            print(
+                f"refused: {exc}. Web publications are ingested (SPEC-018) but nothing assigns them "
+                "a topic yet; framing waits for the agenda stage rather than inferring one.",
+                file=sys.stderr,
+            )
+            return EXIT_CONFIG
+        except FramingBudgetRefusedError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return EXIT_CONFIG
+        except (BudgetExceededError, QuotaExceededError) as exc:
+            print(f"blocked: {exc}", file=sys.stderr)
+            return EXIT_BLOCKED
+    finally:
+        conn.close()
+
+    print(
+        f"run {result.run_id}: {result.method_version} | prompt {result.prompt_version} | "
+        f"cost ${result.cost_usd:.6f}"
+    )
+    print(
+        f"publications with a topic {result.publications_available} | framed {result.framed} | "
+        f"unparsable {result.unparsable} | no function {result.empty_frames} | "
+        f"outlets {result.outlet_count}"
+    )
+    if result.skipped:
+        reasons = ", ".join(f"{reason} {count}" for reason, count in result.skipped)
+        print(f"deferred: {reasons}")
+
+    if not result.clusters:
+        print("\nno frame was clustered: nothing to report for this window")
+        return EXIT_OK
+
+    print(f"\n{'frame':>7} {'size':>5}  label")
+    for cluster in result.clusters:
+        marker = f"c{cluster.cluster_id}" if cluster.cluster_id >= 0 else "OUTLIER"
+        caveat = "" if cluster.reportable else f"  (below {MIN_FRAME_SIZE}, not a frame)"
+        print(f"  {marker:>7} {cluster.size:>5}  {cluster.label_en or '(unlabelled)'}{caveat}")
+
+    if result.start is not None and result.end is not None:
+        _print_frame_shares(result)
+    print(
+        "\nNOT PUBLISHABLE until frame-validate reports agreement over a different vendor. A frame "
+        "share describes these publications, not the outlet's output."
+    )
+    return EXIT_OK
+
+
+def _print_frame_shares(result: FramingResult) -> None:
+    """Print the frame shares that cleared validation.
+
+    Args:
+        result: A framing run whose window is known.
+
+    Notes:
+        The window is required: a share without its dates cannot be read, so nothing is printed when
+        the run framed no publication.
+    """
+    start, end = result.start, result.end
+    if start is None or end is None:  # pragma: no cover - guarded by the caller
+        return
+    shares = build_shares(
+        result.clusters,
+        denominator=result.denominator,
+        outlet_count=result.outlet_count,
+        start=start,
+        end=end,
+        method_version=result.method_version,
+        prompt_version=result.prompt_version,
+    )
+    print(
+        f"\nshares over {result.denominator} framed publication(s) from "
+        f"{result.outlet_count} outlet(s), {start}…{end}"
+    )
+    if not shares:
+        print("  none: no frame has cleared validation yet (run frame-validate first)")
+    for share in shares:
+        partial = "  (partial frame: some functions absent)" if share.partial else ""
+        print(
+            f"  {share.label_en}: {share.publications}/{share.denominator} "
+            f"= {share.publications / share.denominator:.1%}{partial}"
+        )
+
+
+def _cmd_frame_validate(
+    *,
+    db_path: Path,
+    env_file: Path,
+    run_id: str,
+    primary: str,
+    validator: str,
+    sample: int,
+    budget: float | None,
+) -> int:
+    """Check stored frames with a different vendor (SPEC-014 FR-4, FR-5).
+
+    Args:
+        db_path: Database file, read-write for the validation rows.
+        env_file: Path to `.env`.
+        run_id: Framing run to validate; empty means the most recent one.
+        primary: Provider that framed.
+        validator: Provider that checks; must be a different vendor.
+        sample: Publications judged per frame.
+        budget: Monthly cap in USD, or None.
+
+    Returns:
+        Process exit code.
+    """
+    conn = connect(db_path, read_only=False)
+    try:
+        repo = DuckDBRepository(conn)
+        target = run_id or repo.latest_framing_run()
+        if not target:
+            print("no framing run to validate: run `gtaf framing` first", file=sys.stderr)
+            return EXIT_CONFIG
+        gateway = _gateway(conn, env_file, budget)
+        try:
+            result = validate_frames(
+                gateway,
+                repo,
+                run_id=target,
+                primary_provider=primary,
+                validator_provider=validator,
+                sample=sample,
+            )
+        except (VendorConflictError, ValidationSampleTooSmallError, FramingError) as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return EXIT_CONFIG
+        except (BudgetExceededError, QuotaExceededError) as exc:
+            print(f"blocked: {exc}", file=sys.stderr)
+            return EXIT_BLOCKED
+    finally:
+        conn.close()
+
+    print(
+        f"run {result.run_id}: validated by {result.validator_model} ({result.validator_provider}) | "
+        f"sample {result.sample_size} | agreement {result.agreement:.1%} | "
+        f"unparsable {result.unparsable} | cost ${result.cost_usd:.6f}"
+    )
+    if result.validated:
+        print(f"\npublished: {', '.join(result.validated)}")
+    if result.not_validated:
+        print(f"withheld: {', '.join(result.not_validated)}")
+    print(
+        "\nAn unvalidated frame stays out of every figure: printing its share with a caveat would "
+        "still be printing an unsupported number."
+    )
+    return EXIT_OK
+
+
 def _cmd_probe(
     *, config_dir: Path, channel: str, proxy: str | None, cookies: Path | None = None
 ) -> int:
@@ -1731,6 +2031,8 @@ def _cmd_ingest_web(
     start: str | None = None,
     end: str | None = None,
     redate: bool = False,
+    bodies: bool = False,
+    bodies_limit: int = 200,
 ) -> int:
     """Ingest web publications (SPEC-018).
 
@@ -1741,6 +2043,8 @@ def _cmd_ingest_web(
         delay: Seconds between requests to the same origin.
         sitemap: Backfill from each source's sitemap instead of its listing page.
         redate: Re-fetch undated articles to fill their publication dates (SPEC-020 FR-9).
+        bodies: Back-fill article bodies into the agenda cache (SPEC-022 §4.4).
+        bodies_limit: Maximum publications to consider per source when back-filling bodies.
 
     Returns:
         Process exit code.
@@ -1760,6 +2064,35 @@ def _cmd_ingest_web(
             for source in sources:
                 written = redate_undated(source, fetcher, repo)
                 print(f"{source.source_id:12} {written:>7}")
+            return EXIT_OK
+        if bodies:
+            cache = WebBodyCache(BODY_CACHE_ROOT)
+            fetcher = BrowserFetcher(delay_s=delay)
+            print(
+                f"{'source':12} {'attempted':>9} {'recovered':>9} {'cached':>6} {'no body':>7} "
+                f"{'blocked':>7} {'failed':>6}"
+            )
+            for source in sources:
+                filled = backfill_bodies(
+                    source,
+                    fetcher,
+                    repo,
+                    cache,
+                    limit=bodies_limit,
+                    pause=delay,
+                    start=date.fromisoformat(start) if start else None,
+                    end=date.fromisoformat(end) if end else None,
+                )
+                print(
+                    f"{filled.source_id:12} {filled.attempted:>9} {filled.recovered:>9} "
+                    f"{filled.already_cached:>6} {filled.no_body:>7} {filled.blocked:>7} "
+                    f"{filled.failed:>6}"
+                )
+            print(
+                f"\nBodies are written once to {BODY_CACHE_ROOT} and never rewritten; a page that "
+                f"answered with no prose is a change to the site, a fetch failure is a change to the "
+                f"network — only the first means a publication can never enter the corpus."
+            )
             return EXIT_OK
         results = ingest_all(
             sources,
@@ -2142,6 +2475,263 @@ def _cmd_report_public(*, db_path: Path, out_path: Path) -> int:
     return EXIT_OK
 
 
+def _cmd_agenda(
+    *,
+    db_path: Path,
+    start: str,
+    end: str,
+    strategy: str,
+    fit_sample: str,
+    model: str,
+    min_publications: int,
+    min_topic_size: int,
+    provider: str | None,
+    validator_provider: str | None,
+    env_file: Path,
+    budget: float | None,
+    coherence_out: Path,
+) -> int:
+    """Fit one web topic model over a window and store the agenda (SPEC-022).
+
+    Args:
+        db_path: Database file, opened read-write (the fit writes the agenda).
+        start: First day of the window (ISO date).
+        end: Last day, inclusive (ISO date).
+        strategy: §4.3 text strategy.
+        fit_sample: ``pooled`` or ``balanced``.
+        model: Sentence-transformer model id.
+        min_publications: Publications **with body** required before fitting (FR-7).
+        min_topic_size: Smallest cluster that counts as a topic (§5).
+        provider: Provider key for topic labels, or None to store NULL labels (FR-16).
+        validator_provider: Second vendor for the label agreement (FR-17), or None.
+        env_file: Path to `.env`.
+        budget: Monthly cap in USD, or None.
+        coherence_out: Where the G3 coherence sample is written (FR-18).
+
+    Returns:
+        Process exit code.
+
+    Notes:
+        A `title_only` fit is refused as an agenda: it is a control comparison only (D-042), so the only
+        way to run one is the eval spike, not this command.
+    """
+    if strategy == "title_only":
+        print(
+            "title_only is a control comparison, not an agenda (D-042). Measure it with "
+            "`python spikes/web_topic_eval.py`; this command will not store it.",
+            file=sys.stderr,
+        )
+        return EXIT_CONFIG
+    if validator_provider and not provider:
+        print("--validator-provider needs --provider: no labels to validate", file=sys.stderr)
+        return EXIT_CONFIG
+
+    try:
+        window_start = date.fromisoformat(start)
+        window_end = date.fromisoformat(end)
+    except ValueError as exc:
+        print(f"invalid date: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    if window_start > window_end:
+        print("--start is after --end", file=sys.stderr)
+        return EXIT_CONFIG
+
+    conn = connect(db_path, read_only=False)
+    try:
+        repo = DuckDBRepository(conn)
+        labeller = None
+        gateway = None
+        if provider:
+            gateway = _gateway(conn, env_file, budget)
+            try:
+                labeller = GatewayTopicLabeller(gateway, provider=provider)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return EXIT_CONFIG
+        validator = None
+        if validator_provider and gateway is not None:
+            validator = GatewayTopicLabeller(gateway, provider=validator_provider)
+
+        result = run_agenda(
+            repo,
+            WebBodyCache(BODY_CACHE_ROOT),
+            WebTopicsEngine(model_name=model, min_topic_size=min_topic_size, strategy=strategy),
+            repo,
+            start=window_start,
+            end=window_end,
+            strategy=strategy,
+            fit_sample_kind=fit_sample,
+            labeller=labeller,
+            validator=validator,
+            min_publications=min_publications,
+            min_topic_size=min_topic_size,
+        )
+    except BudgetExceededError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    except InsufficientPublicationsError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    finally:
+        conn.close()
+    _write_coherence_sample(
+        coherence_out,
+        result.coherence,
+        run_id=result.run_id,
+        method_version=result.method_version,
+        window_start=result.window_start,
+        window_end=result.window_end,
+        n_topics=result.n_topics,
+    )
+    return _print_agenda_result(result)
+
+
+def _write_coherence_sample(
+    path: Path,
+    entries: tuple[CoherenceEntry, ...],
+    *,
+    run_id: str,
+    method_version: str,
+    window_start: date,
+    window_end: date,
+    n_topics: int,
+) -> None:
+    """Write the G3 coherence sample and say where it went (FR-18).
+
+    Args:
+        path: Destination file; its parent directory is created when absent.
+        entries: The sample, largest topic first.
+        run_id: The run the sample belongs to.
+        method_version: Method and strategy the run recorded (G-6).
+        window_start: First day of the fitted window.
+        window_end: Last day, inclusive.
+        n_topics: Topics the run discovered.
+
+    Notes:
+        Writing after the run succeeded means a failed fit leaves the previous sample in place rather than
+        replacing it with a partial one. The file states that G3 is pending until George records a verdict
+        (FR-19), so its presence is never read as an approval.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        render_coherence_markdown(
+            entries,
+            run_id=run_id,
+            method_version=method_version,
+            window_start=window_start,
+            window_end=window_end,
+            n_topics=n_topics,
+            generated_on=date.today(),
+        ),
+        encoding="utf-8",
+    )
+    print(
+        f"coherence sample: {len(entries)} topic(s) written to {path} for G3 (pending until George "
+        f"records a verdict; FR-19 keeps topic figures out of reports until then)"
+    )
+
+
+def _print_agenda_result(result: AgendaResult) -> int:
+    """Print one agenda run's outcome and whether its shares may be read.
+
+    Args:
+        result: The run summary.
+
+    Returns:
+        ``0``: the run finished. A non-reportable run is not an error here — it is a stored measurement
+        that `agenda-shares` will refuse, and that refusal is the point (FR-8).
+    """
+    print(
+        f"run {result.run_id} | method {result.method_version} | window "
+        f"{result.window_start}..{result.window_end}"
+    )
+    print(
+        f"stored {result.n_stored} publication(s) | with body {result.n_with_body} | "
+        f"modelled {result.n_modelled} | outliers {result.n_outliers} ({result.outlier_rate:.0%}) | "
+        f"topics {result.n_topics}"
+    )
+    print(
+        f"body coverage {result.body_coverage:.0%} (floor {MIN_AGENDA_BODY_COVERAGE:.0%}) | duplicate rate "
+        f"{result.duplicate_rate:.1%} | fit sample {result.fit_sample} ({result.n_fit_sample}) | "
+        f"embedding window {result.embedding_window} tokens"
+    )
+    if result.n_missing_bodies:
+        print(
+            f"{result.n_missing_bodies} publication(s) have no cached body and were left without a "
+            f"topic (FR-5); `gtaf ingest-web --bodies` back-fills them."
+        )
+    if result.n_truncated:
+        print(f"{result.n_truncated} text(s) were truncated to the embedding window (§4.3).")
+    if result.label_agreement is not None:
+        print(
+            f"label agreement between vendors: {result.label_agreement:.0%} over "
+            f"{result.coherence_sample} topic(s)"
+        )
+    if result.reportable:
+        print("reportable: yes — `gtaf agenda-shares --week <day>` prints this run's shares")
+    else:
+        print(
+            f"reportable: NO ({result.not_reportable_reason}) — coverage is what this run measures, "
+            f"so agenda-shares will refuse it (FR-8)."
+        )
+    return EXIT_OK
+
+
+def _cmd_agenda_shares(*, db_path: Path, week: str) -> int:
+    """Print one week's per-outlet topic shares from the stored agenda (SPEC-022, read-only).
+
+    Args:
+        db_path: Database file, opened read-only.
+        week: Any day of the week to print (ISO date).
+
+    Returns:
+        Process exit code: ``2`` when the stored run's own gates refuse it (FR-13).
+    """
+    try:
+        day = date.fromisoformat(week)
+    except ValueError as exc:
+        print(f"invalid date: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+
+    conn = open_database(db_path, read_only=True)
+    try:
+        repo = DuckDBRepository(conn)
+        result = agenda_shares(repo, repo, week=day)
+    except LookupError as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_CONFIG
+    except NotReportableError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    finally:
+        conn.close()
+
+    print(
+        f"week of {result.week} | run {result.run_id} | method {result.method_version} | "
+        f"reportable yes"
+    )
+    print(f"{'outlet':12} {'topic':32} {'n':>5} {'of stored':>9} {'share':>7}")
+    for row in result.rows:
+        print(
+            f"{row.source_id:12} {row.label:32} {row.n:>5} {row.denominator:>9} {row.share:>6.1%}"
+        )
+    if result.unlabelled_topics:
+        print(
+            f"\n{len(result.unlabelled_topics)} topic(s) have no stored label and print as "
+            f"`topic <id>` (FR-16); no name was invented for them."
+        )
+    print(
+        "\nShares are within an outlet-week and include the unclassified remainder (G-7); they are "
+        "not airtime and are never added to broadcast figures (D-034)."
+    )
+    print(
+        "G3 is pending: no verdict is recorded for the coherence sample "
+        "(docs/WEB-TOPIC-COHERENCE.md), so these figures are for internal reading and no report presents "
+        "them as a finding (FR-19)."
+    )
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI.
 
@@ -2211,6 +2801,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_runs(db_path=args.db, limit=args.limit)
         if args.command == "report-public":
             return _cmd_report_public(db_path=args.db, out_path=args.out)
+        if args.command == "agenda":
+            return _cmd_agenda(
+                db_path=args.db,
+                start=args.start,
+                end=args.end,
+                strategy=args.strategy,
+                fit_sample=args.fit_sample,
+                model=args.model,
+                min_publications=args.min_publications,
+                min_topic_size=args.min_topic_size,
+                provider=args.provider,
+                validator_provider=args.validator_provider,
+                env_file=args.env_file,
+                budget=args.budget,
+                coherence_out=args.coherence_out,
+            )
+        if args.command == "agenda-shares":
+            return _cmd_agenda_shares(db_path=args.db, week=args.week)
         if args.command == "review-web":
             return _cmd_review_web(
                 db_path=args.db,
@@ -2263,6 +2871,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 start=args.start,
                 end=args.end,
                 redate=args.redate,
+                bodies=args.bodies,
+                bodies_limit=args.bodies_limit,
             )
         if args.command == "probe":
             return _cmd_probe(
@@ -2282,6 +2892,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 limit=args.limit,
                 budget=args.budget,
                 status_only=args.status,
+            )
+        if args.command == "framing":
+            return _cmd_framing(
+                db_path=args.db,
+                env_file=args.env_file,
+                provider=args.provider,
+                limit=args.limit,
+                budget=args.budget,
+                model=args.model,
+            )
+        if args.command == "frame-validate":
+            return _cmd_frame_validate(
+                db_path=args.db,
+                env_file=args.env_file,
+                run_id=args.run,
+                primary=args.primary,
+                validator=args.validator,
+                sample=args.sample,
+                budget=args.budget,
             )
         if args.command == "timeline":
             return _cmd_timeline(

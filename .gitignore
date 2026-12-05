@@ -7,6 +7,8 @@ secrets/
 # --- Raw and interim data (never committed) ------------------------------
 data/raw/
 data/interim/
+# Body-text cache (D-034 §6 / SPEC-022 §4.4): transient, analysis-only, never redistributed.
+data/web-body/
 
 # --- Local database ------------------------------------------------------
 *.duckdb

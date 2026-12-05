@@ -81,6 +81,20 @@ normalised to 100 % without saying so. This is the single most important caveat 
 sample (22.8 %) and the full corpus (38.6 %). The cause is sample bias (§1), and it is a warning about
 this whole class of evaluation: a convenience sample produced a number 16 points optimistic.
 
+### 3.1 The coherence gate this run earned (SPEC-022 §10, G3)
+
+t10 is the reason the web agenda stage carries a human coherence gate. No metric flagged it: its outlier
+rate, size and top terms were unremarkable; only reading its headlines revealed a *format* wearing a
+topic's clothes. SPEC-022 §10 therefore requires `docs/WEB-TOPIC-COHERENCE.md` — 20 topics, largest
+first, each with its label, top terms, size and three dated, attributed headlines — and George's verdict
+per topic (*coherent subject*, *template/mixed*, *incoherent*) plus a whole-run verdict recorded as a
+`decisions.md` entry.
+
+The broadcast corpus has had a one-off human review instead of a gate (this section). The web corpus gets
+the repeatable gate, because web text carries more templates: footers, "read also" teasers, photo credits,
+live-blog stubs. **A topic judged *template* is stored as a format bucket, excluded from topic shares and
+kept in the coverage line** — exactly the treatment t10 should have received here on first review.
+
 ## 4. What may and may not be claimed from this run
 
 **May be claimed:** the method works end to end; clusters correspond to recognisable subjects; cost is

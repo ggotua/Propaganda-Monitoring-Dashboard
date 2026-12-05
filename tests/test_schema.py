@@ -45,6 +45,52 @@ def test_all_tables_exist(initialized_db: Path) -> None:
     } <= tables
 
 
+def test_web_agenda_tables_exist(initialized_db: Path) -> None:
+    """SPEC-022 §6: migration 018 adds the three agenda tables and the label index."""
+    conn = connect(initialized_db, read_only=True)
+    try:
+        tables = {
+            str(row[0])
+            for row in conn.execute("SELECT table_name FROM information_schema.tables").fetchall()
+        }
+        indexes = {
+            str(row[0])
+            for row in conn.execute("SELECT index_name FROM duckdb_indexes()").fetchall()
+        }
+    finally:
+        conn.close()
+    assert {"web_topics", "web_topic_metrics", "web_topic_outlet_metrics"} <= tables
+    assert "idx_web_topics_label" in indexes
+
+
+def test_web_topic_metrics_rejects_an_outlier_rate_above_one(initialized_db: Path) -> None:
+    """§6: the rate columns are gated by CHECK, so a computed rate of 1.5 cannot be stored."""
+    conn = connect(initialized_db)
+    try:
+        conn.execute(
+            "INSERT INTO runs (run_id, stage, started_at, status) "
+            "VALUES ('r1', 'web_topics', '2026-11-02 03:00:00', 'ok')"
+        )
+        with pytest.raises(duckdb.Error):
+            conn.execute(
+                "INSERT INTO web_topic_metrics VALUES "
+                "('r1', '2026-10-27', '2026-11-02', 10, 9, 9, 2, 1.5, 0.9, 0.1, 3, 0.0, "
+                "TRUE, 1, NULL, NULL)"
+            )
+    finally:
+        conn.close()
+
+
+def test_web_topic_row_requires_an_existing_run(initialized_db: Path) -> None:
+    """§6: ``web_topics`` is keyed by run, and the foreign key refuses an orphan topic."""
+    conn = connect(initialized_db)
+    try:
+        with pytest.raises(duckdb.Error):
+            conn.execute("INSERT INTO web_topics VALUES ('ghost', 1, 'თემა', 'topic', [], 3, 'v1')")
+    finally:
+        conn.close()
+
+
 def test_schema_version_is_supported(initialized_db: Path) -> None:
     """FR-1: a fresh database reports the supported version."""
     conn = connect(initialized_db, read_only=True)
@@ -125,6 +171,31 @@ def test_lock_collision_is_translated(monkeypatch, db_file: Path) -> None:
         db_module.connect(db_file, read_only=False)
     assert "locked" in str(excinfo.value)
     assert calls["n"] == 1, "a lock collision must not be retried"
+
+
+def test_windows_sharing_violation_is_translated(monkeypatch, db_file: Path) -> None:
+    """FR-8 on Windows: the driver names the holder, never the word "lock".
+
+    The text below is a measured collision (2026-12-04, DuckDB on Windows: a read-only probe against
+    a database whose writer was still alive). It carries neither "could not set lock" nor
+    "conflicting lock", so it used to escape as ``duckdb.IOException`` and the CLI exited 1 — a
+    breach of the exit-code contract, and the workbench showed a traceback instead of its
+    "collection in progress" notice.
+    """
+    measured = (
+        'IO Error: Cannot open file "D:\\data\\gtaf.duckdb": The process cannot access the file '
+        "because it is being used by another process.\n\nFile is already open in\n"
+        "C:\\Python312\\python.exe (PID 19256)"
+    )
+
+    def fake_connect(*args: object, **kwargs: object) -> object:
+        raise duckdb.IOException(measured)
+
+    monkeypatch.setattr(db_module.duckdb, "connect", fake_connect)
+    with pytest.raises(DatabaseLockedError) as excinfo:
+        db_module.connect(db_file, read_only=False)
+    assert "locked by another process" in str(excinfo.value)
+    assert "No retry was attempted" in str(excinfo.value)
 
 
 def test_missing_read_only_database_is_reported(tmp_path: Path) -> None:

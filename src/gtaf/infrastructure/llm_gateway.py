@@ -111,6 +111,26 @@ class Gateway:
         self._config = config
         self._chains = chains
 
+    def chain(self, provider: str) -> Sequence[ModelSpec]:
+        """Return the ordered model chain for a provider (empty when unknown).
+
+        Args:
+            provider: Provider key.
+
+        Returns:
+            The chain, most-preferred model first.
+
+        Notes:
+            Exposed so a caller can price a call before making it — SPEC-022's label ceiling estimate
+            needs a real price, and guessing one would break the budget gate.
+        """
+        return self._chains.get(provider, ())
+
+    def remaining_budget_usd(self) -> float:
+        """Return what is left of the monthly cap, never below zero."""
+        spent = self._store.spent_between(month_start())
+        return max(self._config.monthly_budget_usd - spent, 0.0)
+
     def ask(self, prompt: str, *, prompt_version: str, provider: str) -> LLMResponse:
         """Answer a prompt, using the cache and the provider's fallback chain.
 

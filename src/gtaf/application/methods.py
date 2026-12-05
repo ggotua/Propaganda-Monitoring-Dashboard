@@ -20,3 +20,13 @@ ACTIVE_SEG_VERSION = SEG_VERSION_DRIFT
 
 # Kept for the control comparison, never written by the pipeline unless explicitly asked.
 CONTROL_SEG_METHOD = "fixed"
+
+# SPEC-022 §4.3: which text a web publication is embedded from. Settled by the measurement recorded in
+# `docs/WEB-TOPIC-EVAL.md`, never by preference. `title_only` is fitted as a control only and never
+# writes `publication_topics` (D-042: a topic fit on headlines alone is refused as an agenda).
+EMBED_STRATEGY = "title_lead"
+
+# SPEC-022 §4.3 step 5: how the fit sample is drawn. `pooled` fits every publication with a body;
+# `balanced` fits an equal per-outlet cap and then assigns all publications against that model. Which one
+# the analysis reads is decided by the same measurement.
+FIT_SAMPLE = "pooled"

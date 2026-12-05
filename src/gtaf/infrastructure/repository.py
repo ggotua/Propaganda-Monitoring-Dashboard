@@ -13,7 +13,16 @@ from datetime import UTC, date, datetime
 
 import duckdb
 
+from gtaf.domain.agenda import (
+    AgendaRunInfo,
+    OutletCounts,
+    RunMetrics,
+    WebPublication,
+    WebTopicAssignment,
+    WebTopicRow,
+)
 from gtaf.domain.collector import CaptionCue
+from gtaf.domain.framing import ClusterRecord, EntmanFunctions, FrameRow, TopicPublication
 from gtaf.domain.models import Channel, Programme, Video
 from gtaf.domain.segment import SegmentDraft
 from gtaf.domain.topics import TopicAssignment, TopicSummary
@@ -1136,6 +1145,18 @@ class DuckDBRepository:
         ).fetchone()
         return str(row[0]) if row else None
 
+    def latest_framing_run(self) -> str | None:
+        """Return the newest run that stored frame clusters (SPEC-014).
+
+        Returns:
+            The run id, or None when no framing run exists.
+        """
+        row = self._conn.execute(
+            "SELECT c.run_id FROM frame_clusters c JOIN runs r ON r.run_id = c.run_id "
+            "ORDER BY r.started_at DESC LIMIT 1"
+        ).fetchone()
+        return str(row[0]) if row else None
+
     def list_topics(self, run_id: str) -> tuple[tuple[int, str | None, tuple[str, ...], int], ...]:
         """Return topics of one run.
 
@@ -1354,3 +1375,601 @@ class DuckDBRepository:
             """,
             [status, _utc_now(), n_items, watermark, error, run_id],
         )
+
+    def list_topic_publications(self) -> tuple[TopicPublication, ...]:
+        """Return every publication that carries a topic, oldest first (SPEC-014 FR-1).
+
+        Returns:
+            One record per publication/topic assignment.
+
+        Notes:
+            An empty result is a real answer: nothing in the pipeline assigns topics to web publications
+            yet, so the framing stage must refuse rather than derive a topic from a headline.
+        """
+        rows = self._conn.execute(
+            """
+            SELECT t.topic_id, t.topic_label, p.publication_id, p.source_id, p.published_at,
+                   p.title, COALESCE(p.excerpt, p.title)
+              FROM publication_topics t
+              JOIN publications p ON p.publication_id = t.publication_id
+             ORDER BY p.published_at, p.publication_id
+            """
+        ).fetchall()
+        return tuple(
+            TopicPublication(
+                topic_id=_as_int(row[0]),
+                topic_label=str(row[1]),
+                publication_id=str(row[2]),
+                source_id=str(row[3]),
+                published_at=row[4],
+                title=str(row[5]),
+                excerpt=str(row[6]),
+            )
+            for row in rows
+        )
+
+    def store_framing(self, rows: Sequence[FrameRow], *, run_id: str) -> int:
+        """Write extracted frames.
+
+        Args:
+            rows: One frame per publication.
+            run_id: Owning run.
+
+        Returns:
+            Number of rows written.
+
+        Notes:
+            Keyed on ``(publication_id, prompt_version)``, so re-extracting a publication replaces its
+            earlier frame instead of leaving two answers for the same text.
+        """
+        if not rows:
+            return 0
+        moment = _utc_now()
+        self._conn.execute("BEGIN TRANSACTION")
+        try:
+            for row in rows:
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO res_framing (
+                        run_id, publication_id, topic_id, source_id, published_on, problem, cause,
+                        moral_judgement, remedy, n_functions, partial, model, prompt_version,
+                        created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        run_id,
+                        row.publication_id,
+                        row.topic_id,
+                        row.source_id,
+                        row.published_on,
+                        row.functions.problem,
+                        row.functions.cause,
+                        row.functions.moral_judgement,
+                        row.functions.remedy,
+                        len(row.functions.present()),
+                        row.functions.is_partial(),
+                        row.model,
+                        row.prompt_version,
+                        moment,
+                    ],
+                )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+        return len(rows)
+
+    def store_topic_status(
+        self, rows: Sequence[tuple[int, date, str, int, str]], *, run_id: str
+    ) -> int:
+        """Write the outlet-week status marker for every topic cell (FR-1).
+
+        Args:
+            rows: ``(topic_id, week_start, source_id, n_publications, status)``.
+            run_id: Owning run.
+
+        Returns:
+            Number of cells written.
+        """
+        if not rows:
+            return 0
+        self._conn.executemany(
+            """
+            INSERT INTO framing_topic_status (
+                run_id, topic_id, week_start, source_id, n_publications, status
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [
+                [run_id, topic_id, week, source_id, count, status]
+                for topic_id, week, source_id, count, status in rows
+            ],
+        )
+        return len(rows)
+
+    def store_frame_clusters(self, rows: Sequence[ClusterRecord], *, run_id: str) -> int:
+        """Write the run's inductive frame clusters (FR-3).
+
+        Args:
+            rows: One record per cluster.
+            run_id: Owning run.
+
+        Returns:
+            Number of clusters written.
+        """
+        if not rows:
+            return 0
+        self._conn.executemany(
+            """
+            INSERT OR REPLACE INTO frame_clusters (
+                run_id, cluster_id, size, label_en, label_ka, functions_present, partial,
+                method_version, prompt_version, validation_sample, agreement, validator_model,
+                validated
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                [
+                    run_id,
+                    record.cluster_id,
+                    record.size,
+                    record.label_en,
+                    record.label_ka,
+                    list(record.functions_present),
+                    record.partial,
+                    record.method_version,
+                    record.prompt_version,
+                    record.validation_sample,
+                    record.agreement,
+                    record.validator_model,
+                    record.validated,
+                ]
+                for record in rows
+            ],
+        )
+        return len(rows)
+
+    def list_window_publications(self, *, start: date, end: date) -> tuple[WebPublication, ...]:
+        """Return every stored publication dated inside the window, oldest first (SPEC-022 FR-1).
+
+        Args:
+            start: First day of the window.
+            end: Last day, inclusive.
+
+        Returns:
+            One record per publication. Publications without a stored date are excluded: a publication
+            whose date is unknown cannot be placed in an outlet-week, so counting it would inflate the
+            window.
+
+        Notes:
+            ``body_chars`` is the excerpt length the database knows; the agenda reads the full body from
+            the cache and never trusts this column as body text (FR-5).
+        """
+        rows = self._conn.execute(
+            """
+            SELECT publication_id, source_id, CAST(published_at AS DATE), title,
+                   body_chars, body_hash
+              FROM publications
+             WHERE published_at IS NOT NULL
+               AND CAST(published_at AS DATE) BETWEEN ? AND ?
+             ORDER BY published_at, publication_id
+            """,
+            [start, end],
+        ).fetchall()
+        return tuple(
+            WebPublication(
+                publication_id=str(row[0]),
+                source_id=str(row[1]),
+                published_on=row[2],
+                title=str(row[3]),
+                body_chars=_as_int(row[4]),
+                body_hash=None if row[5] is None else str(row[5]),
+            )
+            for row in rows
+        )
+
+    def list_publication_urls(
+        self, *, source_id: str, start: date | None = None, end: date | None = None
+    ) -> tuple[tuple[str, str, date], ...]:
+        """Return ``(publication_id, url, published_on)`` for a source's dated publications (§4.4).
+
+        Args:
+            source_id: Source whose publications are listed.
+            start: First publication day to include, or None for no lower bound.
+            end: Last publication day to include, or None for no upper bound.
+
+        Returns:
+            One triple per dated publication, oldest first. Undated publications are excluded: the
+            backfill is bounded by publication day, and a publication with no day cannot be placed.
+
+        Notes:
+            Only the URL is read — the body lives in the file cache, never in the database (FR-5).
+        """
+        clauses = ["source_id = ?", "published_at IS NOT NULL", "url IS NOT NULL"]
+        params: list[object] = [source_id]
+        if start is not None:
+            clauses.append("CAST(published_at AS DATE) >= ?")
+            params.append(start)
+        if end is not None:
+            clauses.append("CAST(published_at AS DATE) <= ?")
+            params.append(end)
+        rows = self._conn.execute(
+            f"SELECT publication_id, url, CAST(published_at AS DATE) FROM publications "
+            f"WHERE {' AND '.join(clauses)} ORDER BY published_at, publication_id",
+            params,
+        ).fetchall()
+        return tuple((str(row[0]), str(row[1]), row[2]) for row in rows)
+
+    def replace_publication_topics(
+        self,
+        assignments: Sequence[WebTopicAssignment],
+        *,
+        method_version: str,
+        labels: Mapping[int, str | None],
+    ) -> int:
+        """Replace the current web topic assignment with one fit's (SPEC-022 FR-17, D-013).
+
+        Args:
+            assignments: One assignment per modelled publication.
+            method_version: Version recorded on every row.
+            labels: ``topic_id -> Georgian label``, stored as ``topic_label``.
+
+        Returns:
+            Number of assignment rows written.
+
+        Notes:
+            Two transactions for the same reason as :meth:`replace_topic_results`: the previous
+            generation is deleted and committed before the new one is inserted, so a crash between the
+            two leaves an empty assignment rather than a mixture of two fits.
+        """
+        self._conn.execute("BEGIN TRANSACTION")
+        try:
+            self._conn.execute("DELETE FROM publication_topics")
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+        # Outliers are not written: a publication without a topic must stay absent, so a reader cannot
+        # mistake it for a topic member (SPEC-022 §3 Never).
+        members = [a for a in assignments if a.topic_id >= 0]
+        if not members:
+            return 0
+
+        moment = _utc_now()
+        self._conn.execute("BEGIN TRANSACTION")
+        try:
+            self._conn.executemany(
+                "INSERT INTO publication_topics "
+                "(publication_id, topic_id, topic_label, method_version, assigned_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        assignment.publication_id,
+                        assignment.topic_id,
+                        labels.get(assignment.topic_id) or f"topic {assignment.topic_id}",
+                        method_version,
+                        moment,
+                    )
+                    for assignment in members
+                ],
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+        return len(members)
+
+    def store_web_topics(self, rows: Sequence[WebTopicRow], *, run_id: str) -> int:
+        """Write one ``web_topics`` row per discovered topic (SPEC-022 §6).
+
+        Args:
+            rows: Topics that survived the size floor.
+            run_id: Owning run.
+
+        Returns:
+            Number of rows written.
+        """
+        if not rows:
+            return 0
+        self._conn.executemany(
+            "INSERT INTO web_topics "
+            "(run_id, topic_id, label_ka, label_en, keywords, n_publications, method_version) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    run_id,
+                    row.topic_id,
+                    row.label_ka,
+                    row.label_en,
+                    list(row.keywords),
+                    row.n_publications,
+                    row.method_version,
+                )
+                for row in rows
+            ],
+        )
+        return len(rows)
+
+    def store_web_topic_metrics(self, metrics: RunMetrics, *, run_id: str) -> None:
+        """Write the run's ``web_topic_metrics`` row (SPEC-022 §6, FR-14).
+
+        Args:
+            metrics: The figures the printer must show.
+            run_id: Owning run.
+        """
+        self._conn.execute(
+            """
+            INSERT INTO web_topic_metrics
+            (run_id, window_start, window_end, n_stored, n_with_body, n_modelled, n_outliers,
+             outlier_rate, body_coverage, duplicate_rate, embedding_window, truncation_share,
+             reportable, coherence_sample, label_agreement, label_validator_model)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                run_id,
+                metrics.window_start,
+                metrics.window_end,
+                metrics.n_stored,
+                metrics.n_with_body,
+                metrics.n_modelled,
+                metrics.n_outliers,
+                metrics.outlier_rate,
+                metrics.body_coverage,
+                metrics.duplicate_rate,
+                metrics.embedding_window,
+                metrics.truncation_share,
+                metrics.reportable,
+                metrics.coherence_sample,
+                metrics.label_agreement,
+                metrics.label_validator_model,
+            ],
+        )
+
+    def store_web_topic_outlet_metrics(self, rows: Sequence[OutletCounts], *, run_id: str) -> int:
+        """Write one ``web_topic_outlet_metrics`` row per outlet (SPEC-022 FR-6).
+
+        Args:
+            rows: Each outlet's counts.
+            run_id: Owning run.
+
+        Returns:
+            Number of rows written.
+        """
+        if not rows:
+            return 0
+        self._conn.executemany(
+            "INSERT INTO web_topic_outlet_metrics "
+            "(run_id, source_id, n_stored, n_with_body, n_modelled, n_outliers, outlier_rate) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [
+                (
+                    run_id,
+                    row.source_id,
+                    row.n_stored,
+                    row.n_with_body,
+                    row.n_modelled,
+                    row.n_outliers,
+                    row.outlier_rate,
+                )
+                for row in rows
+            ],
+        )
+        return len(rows)
+
+    def latest_agenda_run(self) -> AgendaRunInfo | None:
+        """Return the newest stored agenda figures, or None when the stage never ran."""
+        rows = self._conn.execute(
+            """
+            SELECT m.run_id, t.method_version, m.window_start, m.window_end, m.n_stored,
+                   m.n_with_body, m.n_modelled, m.n_outliers, m.outlier_rate, m.body_coverage,
+                   m.reportable
+              FROM web_topic_metrics m
+              JOIN (SELECT run_id, min(method_version) AS method_version
+                      FROM web_topics GROUP BY run_id) t
+                ON t.run_id = m.run_id
+             ORDER BY m.window_end DESC, m.run_id DESC
+             LIMIT 1
+            """
+        ).fetchall()
+        if not rows:
+            return None
+        row = rows[0]
+        return AgendaRunInfo(
+            run_id=str(row[0]),
+            method_version=str(row[1]),
+            window_start=row[2],
+            window_end=row[3],
+            n_stored=_as_int(row[4]),
+            n_with_body=_as_int(row[5]),
+            n_modelled=_as_int(row[6]),
+            n_outliers=_as_int(row[7]),
+            outlier_rate=float(row[8]),
+            body_coverage=float(row[9]),
+            reportable=bool(row[10]),
+        )
+
+    def agenda_topic_labels(self, run_id: str) -> dict[int, str | None]:
+        """Return ``topic_id -> label_ka`` for one run's topics (``None`` where no label survived)."""
+        rows = self._conn.execute(
+            "SELECT topic_id, label_ka FROM web_topics WHERE run_id = ? ORDER BY topic_id",
+            [run_id],
+        ).fetchall()
+        return {_as_int(row[0]): (None if row[1] is None else str(row[1])) for row in rows}
+
+    def list_publication_topics(self) -> tuple[tuple[str, int], ...]:
+        """Return ``(publication_id, topic_id)`` for every publication that carries a topic."""
+        rows = self._conn.execute(
+            "SELECT publication_id, topic_id FROM publication_topics ORDER BY publication_id"
+        ).fetchall()
+        return tuple((str(row[0]), _as_int(row[1])) for row in rows)
+
+    def assign_frame_clusters(self, rows: Sequence[tuple[str, int]], *, run_id: str) -> int:
+        """Write ``(publication_id, cluster_id)`` for every framed publication.
+
+        Args:
+            rows: Assignments, including the outlier bucket ``-1``.
+            run_id: Owning run.
+
+        Returns:
+            Number of assignments written.
+
+        Notes:
+            Outliers are stored too. A publication nobody could place is still evidence about coverage,
+            and dropping it would make the run look cleaner than it was.
+        """
+        if not rows:
+            return 0
+        self._conn.executemany(
+            """
+            INSERT OR REPLACE INTO frame_cluster_members (run_id, publication_id, cluster_id)
+            VALUES (?, ?, ?)
+            """,
+            [[run_id, publication_id, cluster_id] for publication_id, cluster_id in rows],
+        )
+        return len(rows)
+
+    def frame_clusters(self, run_id: str) -> tuple[ClusterRecord, ...]:
+        """Return the clusters a run stored, in cluster order.
+
+        Args:
+            run_id: Framing run.
+
+        Returns:
+            One record per cluster.
+        """
+        rows = self._conn.execute(
+            """
+            SELECT cluster_id, size, label_en, label_ka, functions_present, partial,
+                   method_version, prompt_version, validation_sample, agreement, validator_model,
+                   validated
+              FROM frame_clusters
+             WHERE run_id = ?
+             ORDER BY cluster_id
+            """,
+            [run_id],
+        ).fetchall()
+        return tuple(
+            ClusterRecord(
+                cluster_id=_as_int(row[0]),
+                size=_as_int(row[1]),
+                label_en=None if row[2] is None else str(row[2]),
+                label_ka=None if row[3] is None else str(row[3]),
+                functions_present=tuple(str(name) for name in (row[4] or ())),
+                partial=bool(row[5]),
+                method_version=str(row[6]),
+                prompt_version=str(row[7]),
+                validation_sample=None if row[8] is None else _as_int(row[8]),
+                agreement=None if row[9] is None else float(row[9]),
+                validator_model=None if row[10] is None else str(row[10]),
+                validated=bool(row[11]),
+            )
+            for row in rows
+        )
+
+    def frame_cluster_members(self, run_id: str) -> tuple[tuple[int, str, str, str], ...]:
+        """Return ``(cluster_id, publication_id, source_id, frame_text)`` for every member.
+
+        Args:
+            run_id: Framing run to validate.
+
+        Returns:
+            The members of every cluster, outliers excluded.
+
+        Notes:
+            The frame text is the extracted functions, rebuilt from the stored columns, not the article
+            body: FR-4 checks whether the validator agrees with the *frame* the primary model read.
+        """
+        rows = self._conn.execute(
+            """
+            SELECT m.cluster_id, m.publication_id, f.source_id, f.problem, f.cause,
+                   f.moral_judgement, f.remedy
+              FROM frame_cluster_members m
+              JOIN res_framing f
+                ON f.publication_id = m.publication_id AND f.run_id = m.run_id
+             WHERE m.run_id = ? AND m.cluster_id >= 0
+             ORDER BY m.cluster_id, m.publication_id
+            """,
+            [run_id],
+        ).fetchall()
+        return tuple(
+            (
+                _as_int(row[0]),
+                str(row[1]),
+                str(row[2]),
+                EntmanFunctions(
+                    problem=None if row[3] is None else str(row[3]),
+                    cause=None if row[4] is None else str(row[4]),
+                    moral_judgement=None if row[5] is None else str(row[5]),
+                    remedy=None if row[6] is None else str(row[6]),
+                ).clustering_text(),
+            )
+            for row in rows
+        )
+
+    def store_frame_validation(
+        self,
+        rows: Sequence[tuple[str, int | None, bool]],
+        *,
+        run_id: str,
+        validator_model: str,
+    ) -> int:
+        """Write the validator's verdict for each sampled publication (FR-4, FR-5).
+
+        Args:
+            rows: ``(publication_id, validator_cluster_id, agreed)``.
+            run_id: Framing run being validated.
+            validator_model: Model that judged.
+
+        Returns:
+            Number of verdicts written.
+
+        Notes:
+            An unreadable reply is stored with a NULL choice and ``agreed = FALSE``: it counts against
+            agreement rather than silently leaving the sample.
+        """
+        if not rows:
+            return 0
+        moment = _utc_now()
+        self._conn.executemany(
+            """
+            INSERT OR REPLACE INTO frame_validation (
+                run_id, publication_id, validator_cluster_id, agreed, validator_model, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [
+                [run_id, publication_id, choice, agreed, validator_model, moment]
+                for publication_id, choice, agreed in rows
+            ],
+        )
+        return len(rows)
+
+    def update_cluster_validation(self, rows: Sequence[ClusterRecord], *, run_id: str) -> int:
+        """Write the validation state back onto the clusters (FR-5).
+
+        Args:
+            rows: Clusters carrying their sample, agreement, validator and verdict.
+            run_id: Owning run.
+
+        Returns:
+            Number of clusters updated.
+        """
+        if not rows:
+            return 0
+        self._conn.executemany(
+            """
+            UPDATE frame_clusters
+               SET validation_sample = ?, agreement = ?, validator_model = ?, validated = ?
+             WHERE run_id = ? AND cluster_id = ?
+            """,
+            [
+                [
+                    record.validation_sample,
+                    record.agreement,
+                    record.validator_model,
+                    record.validated,
+                    run_id,
+                    record.cluster_id,
+                ]
+                for record in rows
+            ],
+        )
+        return len(rows)

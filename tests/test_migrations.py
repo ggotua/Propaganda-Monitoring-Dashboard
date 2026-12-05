@@ -39,6 +39,9 @@ def test_fresh_database_reaches_supported_version(db_file: Path) -> None:
     assert result.applied == tuple(m.version for m in migrations)
     assert "topics" in tables
     assert "res_topics" in tables
+    assert "web_topics" in tables
+    assert "web_topic_metrics" in tables
+    assert "web_topic_outlet_metrics" in tables
 
 
 def test_second_run_applies_nothing(db_file: Path) -> None:

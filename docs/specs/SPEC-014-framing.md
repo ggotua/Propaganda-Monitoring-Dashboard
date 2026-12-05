@@ -129,4 +129,34 @@ real constraint is the cross-vendor validation topology (D-010), not money.
 
 ## Implementation Status
 
-STATUS: DRAFT — `SPEC-014.status` is `planning`. Nothing here authorises implementation until George approves it.
+STATUS: IMPLEMENTED (tests first) on branch `spec-014-framing`, 2026-04-12. `SPEC-014.status` is `approved`;
+nothing below claims an outcome the gates did not produce.
+
+| Piece | Where | Evidence |
+| --- | --- | --- |
+| Thresholds, purity, partial-frame rule, share construction | `src/gtaf/domain/framing.py` | `tests/test_framing.py` (E1-E6 boundaries, E7-E12) |
+| Entman extraction, prompt version, prevalence gate, clustering, labelling | `src/gtaf/application/framing.py` | fakes for gateway/clusterer/store; no network |
+| Cross-vendor validation, sample floor, agreement floor | `application/framing.py::validate_frames` | fake gateway with a second vendor |
+| Store | `infrastructure/repository.py` (framing methods) | round-trip test against a migrated throwaway database |
+| Schema | `infrastructure/migrations/017_framing.sql` (`schema_version` 17) | `tests/test_migrations.py`, `tests/test_schema.py` |
+| CLI | `gtaf framing`, `gtaf frame-validate` | `test_cli_refuses_a_run_the_budget_cannot_afford` |
+
+Gates on that branch: `ruff check .` clean, `ruff format --check` clean for every touched file, `pytest` 444 passed
+with `tests/test_app.py` ignored, and `mypy` reporting one error in `presentation/app.py:32`.
+
+**Both of those were environment gaps, not code defects, and they are closed (2026-04-12).** `streamlit` was
+imported by `presentation/app.py` but absent from `requirements.lock`, so the file could not be collected and mypy
+saw `st.stop()` as an untyped call — hence the `_open_read_only` implicit-return error. `streamlit==1.68.0` and its
+21 transitive dependencies are now pinned in the lock; with the declared stack installed, `mypy` reports
+`Success: no issues found in 61 source files` and `tests/test_app.py` passes (5 tests). No source line changed.
+
+### Dependency gap that must be closed before this stage can run on real data
+
+`publication_topics` (created empty in migration 017) is the stage's input and **nothing in the pipeline writes
+it**: no stage assigns a topic to a web publication yet (the agenda stage is unwritten). `gtaf framing` therefore
+exits 2 with `refused: no publication carries a topic ...` rather than inferring a topic from a headline. FR-1's
+prevalence rule is implemented and tested, but on the current database it always refuses. This needs a decision
+from George: either the agenda stage assigns `publication_topics`, or framing stays blocked. Recorded here rather
+than worked around, because inventing a topic would be exactly the "never guess a classification" failure the
+principles forbid.
+

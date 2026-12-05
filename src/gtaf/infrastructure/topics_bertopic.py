@@ -55,6 +55,9 @@ class BertopicEngine:
         self.model_name = model_name
         self.min_topic_size = min_topic_size
         self.random_state = random_state
+        # Set by fit(); kept so a caller can assign further documents against the same model
+        # (SPEC-022 §4.3 step 5: fit on a sample, assign the whole corpus).
+        self._model: Any | None = None
 
     @property
     def method_version(self) -> str:
@@ -121,7 +124,45 @@ class BertopicEngine:
         """
         model = self._build()
         topics, _ = model.fit_transform(list(texts))
+        self._model = model
+        return (
+            self._assignments(segment_ids, topics),
+            self.summarise(model, topics),
+        )
 
+    def fit_with_embeddings(
+        self, segment_ids: Sequence[str], texts: Sequence[str], embeddings: Any
+    ) -> tuple[tuple[TopicSummary, ...], tuple[TopicAssignment, ...]]:
+        """Cluster texts whose embeddings were computed elsewhere (SPEC-022 `chunk_mean`).
+
+        Args:
+            segment_ids: Document ids, parallel to ``texts``.
+            texts: Document texts, used for the c-TF-IDF keywords.
+            embeddings: One vector per text, already pooled by the caller.
+
+        Returns:
+            One summary per topic (outlier bucket included) and one assignment per document.
+
+        Notes:
+            Pooling chunk embeddings into one vector per document is the caller's job because only it
+            knows how the chunks were cut; clustering and keywords stay here so a web run and a
+            broadcast run cannot drift apart in how a topic is described.
+        """
+        model = self._build()
+        topics, _ = model.fit_transform(list(texts), embeddings=embeddings)
+        self._model = model
+        return self.summarise(model, topics), self._assignments(segment_ids, topics)
+
+    def summarise(self, model: Any, topics: Sequence[int]) -> tuple[TopicSummary, ...]:
+        """Describe each cluster: size, top terms and a keyword as the temporary label.
+
+        Args:
+            model: The fitted BERTopic model, for :meth:`get_topic`.
+            topics: One topic id per document.
+
+        Returns:
+            One summary per topic, the outlier bucket included.
+        """
         counts: dict[int, int] = {}
         for topic_id in topics:
             counts[int(topic_id)] = counts.get(int(topic_id), 0) + 1
@@ -150,9 +191,49 @@ class BertopicEngine:
                     n_segments=counts[topic_id],
                 )
             )
+        return tuple(summaries)
 
-        assignments = tuple(
+    def _assignments(
+        self, segment_ids: Sequence[str], topics: Sequence[int]
+    ) -> tuple[TopicAssignment, ...]:
+        """Pair each document id with its topic id."""
+        return tuple(
             TopicAssignment(segment_id=segment_id, topic_id=int(topic_id))
             for segment_id, topic_id in zip(segment_ids, topics, strict=True)
         )
-        return assignments, tuple(summaries)
+
+    def assign(self, texts: Sequence[str]) -> tuple[int, ...]:
+        """Assign further texts against the model fitted by the last :meth:`fit`.
+
+        Args:
+            texts: Documents to assign.
+
+        Returns:
+            One topic id per text, ``-1`` when the model cannot place it.
+
+        Raises:
+            RuntimeError: When :meth:`fit` has not run, because assigning against a non-existent model
+                would silently return noise.
+        """
+        if self._model is None:
+            raise RuntimeError("assign() needs a model; call fit() first")
+        topics, _ = self._model.transform(list(texts))
+        return tuple(int(topic_id) for topic_id in topics)
+
+    def assign_with_embeddings(self, texts: Sequence[str], embeddings: Any) -> tuple[int, ...]:
+        """Assign texts whose embeddings were computed elsewhere (SPEC-022 `chunk_mean`).
+
+        Args:
+            texts: Documents to assign.
+            embeddings: One vector per text.
+
+        Returns:
+            One topic id per text.
+
+        Raises:
+            RuntimeError: When :meth:`fit` has not run.
+        """
+        if self._model is None:
+            raise RuntimeError("assign_with_embeddings() needs a model; call fit() first")
+        topics, _ = self._model.transform(list(texts), embeddings=embeddings)
+        return tuple(int(topic_id) for topic_id in topics)
