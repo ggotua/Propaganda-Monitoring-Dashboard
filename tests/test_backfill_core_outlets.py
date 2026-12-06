@@ -1058,6 +1058,8 @@ def test_fr16_snapshot_written_once_and_resumed_by_id(tmp_path: Path) -> None:
     assert first.complete is False
     snapshots = sorted((tmp_path / "raw").glob("*.xml"))
     assert len(snapshots) == 1
+    # The snapshot is the evidence: its bytes are the fetched body, not this machine's line endings.
+    assert snapshots[0].read_bytes() == imedi_sitemap(5010, 5011, 5012).encode("utf-8")
     sidecar = json.loads(snapshots[0].with_suffix(".json").read_text(encoding="utf-8"))
     assert sidecar["article_ids"] == 3
     assert sidecar["id_min"] == 5010 and sidecar["id_max"] == 5012

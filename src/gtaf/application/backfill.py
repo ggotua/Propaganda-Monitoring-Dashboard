@@ -802,7 +802,10 @@ def save_sitemap_snapshot(
             return sidecar.with_suffix(".xml"), False
     stem = f"imedi-sitemap-{fetched_at.strftime('%Y-%m-%dT%H%MZ')}"
     path = directory / f"{stem}.xml"
-    path.write_text(xml, encoding="utf-8")
+    # `newline=""` keeps the file byte-identical to what was fetched: the default translation turns every `\n`
+    # into `\r\n` on Windows, which grew one measured snapshot by 30,081 bytes and would make "the bytes we saved"
+    # a statement about this machine's line endings rather than about the sitemap.
+    path.write_text(xml, encoding="utf-8", newline="")
     payload = {
         "fetched_at_utc": fetched_at.isoformat(),
         "sha256": digest,
