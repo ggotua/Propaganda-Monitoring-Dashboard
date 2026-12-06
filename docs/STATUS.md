@@ -1,13 +1,21 @@
 # STATUS — GTAF
 
-Last updated: **2026-12-05, later the same day** (branch `report1-prep`, cut from `main`: environment synced from
-`requirements.lock`; the database migrated **v16 → v18** (two migrations, `017` + `018`); the **SPEC-020 FR-6 yield
-repair** — a walk now writes `sources.yield_pct` and a bookkeeping call no longer erases a measured yield, four named
-regression tests; the **body cache started** (`gtaf ingest-web --bodies`, 333 of 10,847 publications cached, and its
-limit fixed so a re-run advances); **SPEC-023 approved by George and implemented the same day** — the three core-outlet
-walks, the FR-7 extractor change behind `EXTRACTOR_VERSION = 2`, the single-version body cache with its re-fetch, and
-the FR-14 before/after measurement recorded in [`WEB-BODY-EXTRACT.md`](WEB-BODY-EXTRACT.md); **D-051** recorded (both
-Windows tasks disabled); **SPEC-024 drafted** at `planning` (a daily web collection). Not merged to `main`).
+Last updated: **2026-12-06** (branch `report1-prep`) — **SPEC-023 FR-15 added and implemented**: a walk now stops
+when five consecutive pages or ids add no publication and move the earliest date not at all, records the day it did
+reach, and is never called `complete` (measured live: Imedi stops in **6** requests instead of spending 400, cursor
+`stalled_reason` set, `coverage_from` 2026-11-07). That rule exists because **Imedi's `/archive` provably cannot reach
+2026-10-01**: page 199 is its last real page and every higher page repeats one already shown, so the outlet's reachable
+start is a sliding window of ≈4,180 articles that is already at 2026-11-08 — the full evidence and four alternative
+routes (its own `sitemap.xml` reaching 2026-10-05 in one request, an id walk over it, category archives, date archives)
+are in SPEC-023 §10 and await George's decision on a date source. Earlier the same branch carried: environment synced
+from `requirements.lock`; the database migrated **v16 → v18** (two migrations, `017` + `018`); the **SPEC-020 FR-6
+yield repair** — a walk now writes `sources.yield_pct` and a bookkeeping call no longer erases a measured yield, four
+named regression tests; the **body cache started** (`gtaf ingest-web --bodies`, 333 of 10,847 publications cached, and
+its limit fixed so a re-run advances); **SPEC-023 approved by George and implemented the same day** — the three
+core-outlet walks, the FR-7 extractor change behind `EXTRACTOR_VERSION = 2`, the single-version body cache with its
+re-fetch, and the FR-14 before/after measurement recorded in [`WEB-BODY-EXTRACT.md`](WEB-BODY-EXTRACT.md); **D-051**
+recorded (both Windows tasks disabled); **SPEC-024 drafted** at `planning` (a daily web collection). Not merged to
+`main`).
 Branch: **`report1-prep`** (from `main`, which carries the SPEC-014 framing + SPEC-022 web-agenda merge and the
 completed FR-8 backfill), not yet merged to `main`. Tracking `origin`
 (`github.com/ggotua/Propaganda-Monitoring-Dashboard`). SPEC-014 framing (schema v17) and SPEC-022 (web agenda — the
@@ -47,6 +55,9 @@ Formula. Framing (M5) and narratives return to the plan; stance is one supportin
 | SPEC-020 (new-outlet ingest) | **`approved`** by George; **implemented** 2026-12-03 (schema v16, POSTV/GPB/Formula full text, D-048 leanings, Formula robots conditions); FR-9 redate run 2026-12-04 (all undated rows now dated); FR-8 backfill **complete** 2026-12-04 — POSTV 5,658 requests to 2026-09-30, GPB 6,556 to 2026-09-30 (feed route accepted, D-049), Formula 1,078 to 2026-09-29, all three cursors `complete`; `docs/COVERAGE-REPORT1.md` written from the completed walks |
 | SPEC-021 (this replan) | **`approved`** by George; executed |
 | SPEC-023 (core-outlet backfill) | **`approved`** by George and **implemented** 2026-12-05. Code: `imedi-archive-pages` (cards only, A2), `tvpirveli-id-walk` and `rustavi2-id-walk` in `application/backfill.py`; FR-4's seconds-less ISO form and TV Pirveli's dotted byline in `domain/web.py`; FR-7's extractor change behind **`EXTRACTOR_VERSION = 2`**; FR-13's `.ver` sidecar, `replace()` as the single re-fetch path, the `publication_topics` guard and `--bodies` refusing a mixed cache; FR-11's `ingest.*` events; FR-14's measurement. Tests: `test_backfill_core_outlets.py` (E1–E8, E12–E14, E18–E21), `test_web_extract.py` (E9–E17), `test_web_body_versions.py` (E22–E25), `test_body_eval.py` (E26–E27) — **606 pass**, `mypy` 70 files clean, `ruff check` clean. **FR-14 result** ([`WEB-BODY-EXTRACT.md`](WEB-BODY-EXTRACT.md), same saved HTML both columns): GPB **9/25 → 0/25**, POSTV **9/25 → 0/25**, Formula **8/25 → 3/25**, Imedi **12/25 → 11/25**, Netgazeti 1/1 → 0/1, TV Pirveli 0/25 → 0/25; Rustavi 2, Publika and Civil.ge have no uncached row to sample. The walks and the body pass run unattended through `scripts/run_spec023_backfill.ps1` (re-fetch → Imedi → TV Pirveli → Rustavi 2 → body pass, one step at a time, resumable, never overlapping) |
+| SPEC-023 FR-15 (a walk stops when the outlet stops descending) | **Added and implemented 2026-12-06** (SPEC-023 §10; George's instruction in session). `_ProgressGuard` with `NO_PROGRESS_STOP = 5`, seeded from the cursor's `oldest_date`: a walk stops when five consecutive pages or ids add no publication **and** move the earliest date not at all; it records `coverage_from` = the day actually reached, `stalled_reason` in the cursor JSON, and `ingest.source_stalled`. The CLI prints `stalled (…) — this mechanism cannot go further` and `scripts/run_spec023_backfill.ps1` skips a stalled outlet instead of resuming into the same pages. Tests E28–E32 (`test_fr15_*`) cover the clamp, a resume at the clamp, a long single day (not a stall), 404 id holes (not a stall) and undated articles (progress). **Measured live:** the Imedi run that had spent 400 requests and reached no new day now spends **6** and stops at `coverage_from 2026-11-07` |
+| SPEC-023 Imedi's measured shortfall | **2026-11-07, and it recedes.** Its `/archive` stops descending at **page 199**: pages 300/350/400/500/1000/1600 all answer 200 with the same 21 cards (20 dated 2026-11-08), page 198 is the 11-09/11-08 boundary and 199 the last real page, and pages 200–220 and 300+ are two *different* dead pages. The outlet keeps ≈199 pages ≈ 4,180 articles, so the reachable start slides: at 05:02 UTC the tail still held ids 481318–481329 dated 2026-11-07 (the 12 rows the corpus holds), by 13:00 it held 481360 dated 2026-11-08. 2026-10-01 lies 38 days beyond that wall, whatever the request budget. Evidence and four alternative routes are in SPEC-023 §10; **none is approved** (see Waiting for George, item 8) |
+
 | SPEC-024 (daily web collection) | **`planning`** — drafted 2026-12-05 at George's direction; docs only, nothing scheduled. A daily `gtaf ingest-web --daily` for the six outlets that caches bodies at ingest (SPEC-022 §4.4), treats a lock collision as a normal outcome (exit 0, `collect.skipped_locked`) so it cannot kill a running walk, catches up the days missed since 2026-12-05 through each outlet's own walk, caps the run at 600 requests, and ships `scripts/run_daily_web_collection.ps1` with a Task Scheduler entry modelled on `run_daily_collection.ps1`. Awaiting George's review |
 | SPEC-020 FR-6 (yield recorded) | **fixed** 2026-12-05, in two parts. (1) `record_source_run` set `yield_pct = ?` unconditionally, so the FR-8 walk's robots-only and coverage-only calls overwrote a measured yield with NULL; it is now `coalesce(?, yield_pct)`, matching its own docstring. (2) The walk never computed a yield at all: it now does (`text ÷ fetched`), writes it, and the CLI prints it. A duplicate counts as text in the numerator (its prose is stored under the first URL), otherwise a nightly listing re-read computes 0 %. Regression tests: `test_fr6_walk_records_yield_for_the_run`, `test_fr6_walk_that_discovered_nothing_records_no_yield`, `test_fr6_walk_flags_a_low_yield`, `test_fr6_duplicate_article_still_counts_as_text_in_the_yield`, `test_fr6_yield_survives_a_run_that_does_not_measure_it`, `test_fr6_repeat_ingest_of_one_listing_is_not_a_zero_yield`. **No completed run's yield could be backfilled**, and that is stated rather than estimated: the cursors kept `requests_total` only, `ingest-web` writes no `runs` row and emits no `ingest.*` event, so no discovered count survives for 2026-12-04's walks. Rustavi 2's documented 16/43 ≈ 37 % (D-046) is left out of the column for the same reason — it was measured on a listing read *before* the run that stored the 16 rows |
 | SPEC-022 (web agenda) | **`approved`** by George; **implemented** 2026-12-04 on branch `spec-022-web-agenda` (schema v18, migration `018_web_topics.sql`; `gtaf agenda` / `gtaf agenda-shares`, `ingest-web --bodies`, the git-ignored body cache at `data/web-body/`). It fits **one** topic model across all six outlets (unit = publication, title + cached body) and writes `publication_topics`, which framing reads. Two gates stay with George: the §4.3 strategy measurement (needs the backfilled body corpus — `docs/WEB-TOPIC-EVAL.md` is protocol-only until then, and `EMBED_STRATEGY` / `FIT_SAMPLE` are provisional) and **G3**, the coherence verdict over `docs/WEB-TOPIC-COHERENCE.md`. FR-19 keeps topic figures out of reports while G3 is pending |
@@ -68,16 +79,29 @@ Formula. Framing (M5) and narratives return to the plan; stance is one supportin
 4. **The §4.3 strategy measurement.** `EMBED_STRATEGY` and `FIT_SAMPLE` are provisional values in
    `application/methods.py`; `docs/WEB-TOPIC-EVAL.md` holds the protocol and the empty tables, and the winner
    needs both the backfilled corpus and a `decisions.md` entry.
-5. **The coverage gaps are being closed.** SPEC-023 was approved and implemented on 2026-12-05: Imedi's archive
-   pages, TV Pirveli's ids and Rustavi 2's ids are walked back to 2026-10-01, with the FR-7 extractor change and
-   the single-version body cache that George's A3 made binding. Nothing here needs another decision from George:
-   the walks are running. What he *does* owe the project is item 7 (SPEC-024's review) — a daily collection is the
-   only thing that stops the corpus from freezing again the moment the walks finish.
+5. **The coverage gaps are being closed — by two outlets, not three.** SPEC-023 was approved and implemented on
+   2026-12-05: TV Pirveli's ids and Rustavi 2's ids are walked back to 2026-10-01, with the FR-7 extractor change and
+   the single-version body cache that George's A3 made binding. **Imedi cannot join them**: its `/archive` ends at page
+   199 and its wall is already at 2026-11-08, so its cursor is `stalled` at 2026-11-07 with that shortfall recorded
+   (SPEC-023 §10, and item 8 below is the decision that would reopen it). What George *does* owe the project is item 7
+   (SPEC-024's review) — a daily collection is the only thing that stops the corpus from freezing again the moment the
+   walks finish.
 6. Confirm that the API key once pasted into `.env.example` (2026-11-13) has been **rotated**.
 7. **Review SPEC-024 (daily web collection)** — `docs/specs/SPEC-024-daily-web-collection.md`, `.status` =
    `planning`. Docs only: nothing is scheduled and no code exists for it. It is the answer to "the corpus only
    grows when someone types a command", and its FR-6 ships the Task Scheduler entry point, so approving it is the
    act that puts web collection on a clock (D-051 keeps the other two tasks off).
+8. **Decide Imedi's date source for the only route that reaches October** (SPEC-023 §10). `/archive` is finished —
+   page 199 is its last page and its wall has already moved to 2026-11-08 — but Imedi's own `sitemap.xml` lists 5,000
+   article urls back to **2026-10-05 19:43Z** in one 1.6 MB request, with ids 476269…485815. What it does not settle is
+   the *date*: across five ids the archive cards had already dated, four `<lastmod>` stamps agree and one is a day out
+   (481318: card 2026-11-07, `lastmod` 2026-11-08T17:41Z), so `lastmod` reads as a modification stamp and accepting it as
+   `published_at` would be a guess. The three options are (a) read every article page for its date — Imedi's article
+   pages carry no machine-readable date, which is why the archive walk used the card stamp (A2); (b) accept `lastmod`,
+   with its disagreement stated wherever the date is used; (c) calibrate ids against the ≈4,100 dated rows already
+   held. Each is a methodological decision, not an implementation detail, and none is started. **Every day of delay
+   costs a day of reachable history**, because the sitemap's tail drops like the archive's.
+
 
 
 ## API keys — standing reminder

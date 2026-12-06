@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -84,6 +84,14 @@ DEFAULT_GRACE_STOP = 5
 # move, rare enough that a run writes sixteen cursors instead of four hundred.
 PROGRESS_EVERY = 25
 
+# How many consecutive pages or ids may add no publication *and* move the oldest date not at all before a walk
+# is declared stalled (SPEC-023 FR-15). Measured 2026-12-06: Imedi answers `/archive?page=N` with the same final
+# page for every N past ~205 — 200 OK, twenty dated cards, nothing empty, nothing erroring — so a walk that only
+# stops on an empty page or an old card read 1,250 pages and reached no further back than it already had. Five
+# is shorter than any real stall a day's worth of pages produces (a day of 100+ articles spans five pages of
+# new links and keeps resetting the count) and long enough that one repeated page is not mistaken for the end.
+NO_PROGRESS_STOP = 5
+
 # Which walk serves which outlet (FR-8's table, extended by SPEC-023 FR-1). GPB's row said "archive pages and
 # category sections", which do not paginate; the outlet's own `/akhali-ambebi/` markup declares the
 # `witv/posts` feed instead (see ``domain.web.GPB_FEED_PATH``), and that feed is the only mechanism measured to
@@ -119,6 +127,9 @@ class BackfillCursor:
         requests_total: Requests this source has spent across every run of the walk.
         oldest_date: Earliest article date the walk has reached, or None.
         complete: True once the walk reached the window start (or the end of the archive).
+        stalled_reason: Why the walk stopped making progress, or None (FR-15). A stalled cursor is a measured
+            shortfall, not a pause: re-running it reads the same pages and stalls again, so a runner must
+            record the gap and move on instead of resuming forever.
         updated_at: ISO timestamp of the last update, for a human reading the file.
     """
 
@@ -127,6 +138,7 @@ class BackfillCursor:
     requests_total: int = 0
     oldest_date: date | None = None
     complete: bool = False
+    stalled_reason: str | None = None
     updated_at: str | None = None
 
 
@@ -173,6 +185,7 @@ def load_cursor(path: Path, *, source_id: str, default_position: int) -> Backfil
         requests_total=int(payload.get("requests_total", 0)),
         oldest_date=date.fromisoformat(oldest) if oldest else None,
         complete=bool(payload.get("complete", False)),
+        stalled_reason=payload.get("stalled_reason"),
         updated_at=payload.get("updated_at"),
     )
 
@@ -193,6 +206,7 @@ def save_cursor(path: Path, cursor: BackfillCursor) -> None:
                 "requests_total": cursor.requests_total,
                 "oldest_date": cursor.oldest_date.isoformat() if cursor.oldest_date else None,
                 "complete": cursor.complete,
+                "stalled_reason": cursor.stalled_reason,
                 "updated_at": cursor.updated_at,
             },
             indent=2,
@@ -222,6 +236,90 @@ class _Counters:
     earliest: date | None = None
     stopped: bool = False
     stopped_reason: str | None = None
+    stalled_reason: str | None = None
+
+
+class _ProgressGuard:
+    """Decide whether a walk is still learning anything, page after page (SPEC-023 FR-15).
+
+    A descending walk makes progress when a page hands it a publication it did not have, or a day earlier than
+    any it has already reached. When neither happens for ``limit`` consecutive pages, the outlet is serving the
+    same page again and every further request is wasted — which is exactly what Imedi does past its last page.
+
+    Attributes:
+        best_oldest: Earliest day reached, seeded with the cursor's so a resume cannot claim a day it did not
+            see this run.
+        seen: Canonical urls this run has already stored; the second sighting of one is not news.
+        stagnant: Consecutive pages that added nothing.
+        limit: ``stagnant`` at which the walk stops.
+    """
+
+    def __init__(self, *, oldest: date | None, limit: int = NO_PROGRESS_STOP) -> None:
+        self.best_oldest = oldest
+        self.seen: set[str] = set()
+        self.stagnant = 0
+        self.limit = limit
+        self._added = False
+        self._moved = False
+
+    def note(self, key: str | None, day: date | None) -> None:
+        """Record one publication a page or an id produced.
+
+        Args:
+            key: Identity of the publication for the purpose of "new", or None when the corpus already holds it
+                (an article whose prose is stored under another url is not something this walk learned).
+            day: The publication's day, or None when it carries no reliable one.
+        """
+        if key is not None and key not in self.seen:
+            self.seen.add(key)
+            self._added = True
+        if day is not None and (self.best_oldest is None or day < self.best_oldest):
+            self.best_oldest = day
+            self._moved = True
+
+    def settle(self) -> bool:
+        """End one page or id and report whether the walk has stalled.
+
+        Returns:
+            True when ``limit`` consecutive pages or ids added nothing and moved the oldest date not at all.
+        """
+        self.stagnant = 0 if (self._added or self._moved) else self.stagnant + 1
+        self._added = self._moved = False
+        return self.stagnant >= self.limit
+
+    def observe(self, cards: Iterable[tuple[str, date | None]]) -> bool:
+        """Record a whole page's publications and settle it.
+
+        Args:
+            cards: ``(identity, day or None)`` for each publication the page produced.
+
+        Returns:
+            True when the walk has now gone ``limit`` pages without progress and should stop.
+        """
+        for key, day in cards:
+            self.note(key, day)
+        return self.settle()
+
+    def step(self, key: str | None, day: date | None) -> bool:
+        """Record the one publication an id produced and settle that id.
+
+        Args:
+            key: Identity of the publication, or None when the corpus already holds it.
+            day: The publication's day, or None.
+
+        Returns:
+            True when the walk should stop for lack of progress.
+        """
+        self.note(key, day)
+        return self.settle()
+
+    def reason(self) -> str:
+        """Return the one-line cause a caller records and a human reads."""
+        reached = self.best_oldest.isoformat() if self.best_oldest else "no dated publication"
+        return (
+            f"no progress: {self.stagnant} consecutive pages added no new publication and did not move the "
+            f"oldest date ({reached})"
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,6 +344,9 @@ class BackfillResult:
         complete: True when the walk reached the coverage start.
         stopped: True when a 403/429, timeout or dead host ended the run (FR-10).
         stopped_reason: The block that ended the run.
+        stalled_reason: Set when the walk stopped because K consecutive pages added nothing new and moved the
+            oldest date not at all (FR-15) — the outlet cannot be walked further back by this mechanism, which is
+            a shortfall to record, not a block to retry.
         robots_changed: True when robots.txt differs from the stored hash (FR-12).
         robots_action: ``halt`` for Formula, ``honour`` for any other outlet.
         refused_reason: Set when no backfill mechanism exists for the source.
@@ -269,6 +370,7 @@ class BackfillResult:
     complete: bool = False
     stopped: bool = False
     stopped_reason: str | None = None
+    stalled_reason: str | None = None
     robots_changed: bool = False
     robots_action: str | None = None
     refused_reason: str | None = None
@@ -430,6 +532,10 @@ def backfill_source(
             "tvpirveli-id-walk": _walk_tvpirveli,
             "rustavi2-id-walk": _walk_rustavi2,
         }[mechanism]
+        # FR-15: these three walks descend through a page or an id space the outlet controls, and can be served
+        # the same page again for as long as the cap allows. The guard is seeded with the cursor's oldest day so
+        # a resume cannot mistake the repeat for progress it made this run.
+        guard = _ProgressGuard(oldest=cursor.oldest_date)
         next_position, complete = new_walk(
             source,
             fetcher,
@@ -443,6 +549,7 @@ def backfill_source(
             grace_stop=grace_stop,
             logger=logger,
             checkpoint=checkpoint,
+            guard=guard,
         )
     else:
         walk = {
@@ -470,6 +577,7 @@ def backfill_source(
         requests_total=cursor.requests_total + counters.requests,
         oldest_date=oldest,
         complete=complete,
+        stalled_reason=counters.stalled_reason,
         updated_at=moment.isoformat(),
     )
     save_cursor(cursor_path, updated)
@@ -503,7 +611,23 @@ def backfill_source(
                 source_id=source.source_id,
                 reason=counters.stopped_reason,
             )
-        if not complete and not counters.stopped and counters.requests >= max_requests:
+        if counters.stalled_reason is not None:
+            # FR-15: not a block — the outlet answered every request and simply had nothing older to give.
+            log_event(
+                logger,
+                logging.WARNING,
+                "ingest.source_stalled",
+                source_id=source.source_id,
+                reason=counters.stalled_reason,
+                next_position=next_position,
+                coverage_from=oldest.isoformat() if oldest else None,
+            )
+        if (
+            not complete
+            and not counters.stopped
+            and counters.stalled_reason is None
+            and counters.requests >= max_requests
+        ):
             log_event(
                 logger,
                 logging.INFO,
@@ -539,6 +663,7 @@ def backfill_source(
         complete=complete,
         stopped=counters.stopped,
         stopped_reason=counters.stopped_reason,
+        stalled_reason=counters.stalled_reason,
         robots_changed=robots_changed,
         robots_action=robots_action,
         yield_pct=yield_pct,
@@ -973,6 +1098,7 @@ def _walk_imedi(
     grace_stop: int = DEFAULT_GRACE_STOP,
     logger: logging.Logger | None = None,
     checkpoint: Callable[[int], None] | None = None,
+    guard: _ProgressGuard | None = None,
 ) -> tuple[int, bool]:
     """Walk Imedi's ``/archive?page=N`` cards downwards (SPEC-023 FR-1, A2).
 
@@ -989,6 +1115,9 @@ def _walk_imedi(
         grace_stop: Consecutive dated cards older than ``start`` that end the walk.
         logger: Unused here; the caller logs the run's outcome.
         checkpoint: Called with the next page to read at every page boundary.
+        guard: Stops the walk when the archive stops giving it anything new (FR-15). The site answers a page
+            number past its last one with the last page itself, so without this the walk spends its whole cap
+            re-reading one page.
 
     Returns:
         ``(next_page, complete)``.
@@ -1035,6 +1164,7 @@ def _walk_imedi(
             complete = True
             break
 
+        produced: list[tuple[str, date | None]] = []
         for card in cards:
             if not _permitted(fetcher, card.url):
                 counters.robots_blocked += 1
@@ -1054,6 +1184,9 @@ def _walk_imedi(
                     moment,
                 )
             )
+            produced.append(
+                (canonical, None if card.published_at is None else card.published_at.date())
+            )
             if card.published_at is None:
                 counters.undated += 1
                 continue
@@ -1068,6 +1201,11 @@ def _walk_imedi(
             else:
                 consecutive_old = 0
         if complete:
+            break
+        if guard is not None and guard.observe(produced):
+            # FR-15: the page held nothing this walk had not already stored, and no day earlier than the one it
+            # had already reached — the archive is not descending any more.
+            counters.stalled_reason = guard.reason()
             break
         page_number += 1
 
@@ -1088,6 +1226,7 @@ def _walk_tvpirveli(
     grace_stop: int = DEFAULT_GRACE_STOP,
     logger: logging.Logger | None = None,
     checkpoint: Callable[[int], None] | None = None,
+    guard: _ProgressGuard | None = None,
 ) -> tuple[int, bool]:
     """Walk TV Pirveli's sitemap ids downwards, dating each article from its own page (SPEC-023 FR-1).
 
@@ -1104,6 +1243,7 @@ def _walk_tvpirveli(
         grace_stop: Consecutive dated articles older than ``start`` that end the walk.
         logger: Unused here; the caller logs the run's outcome.
         checkpoint: Called with the next id to read at every id boundary.
+        guard: Stops the walk when ids stop producing publications this corpus did not already hold (FR-15).
 
     Returns:
         ``(next_id, complete)``.
@@ -1190,6 +1330,15 @@ def _walk_tvpirveli(
                 counters.with_text += 1
             _cache_body(body_cache, publication_id(source.source_id, canonical_url(url)), page)
 
+        if guard is not None and guard.step(
+            None if outcome.duplicate else canonical_url(url),
+            None if outcome.published_at is None else outcome.published_at.date(),
+        ):
+            # FR-15: id after id carrying prose this corpus already holds, and no day earlier than the one
+            # already reached. The ids are not leading anywhere new.
+            counters.stalled_reason = guard.reason()
+            return current, False
+
         if outcome.published_at is None:
             # No reliable date says nothing about where this id sits in time, so it neither resets nor
             # extends the run of older articles (FR-4).
@@ -1228,6 +1377,7 @@ def _walk_rustavi2(
     grace_stop: int = DEFAULT_GRACE_STOP,
     logger: logging.Logger | None = None,
     checkpoint: Callable[[int], None] | None = None,
+    guard: _ProgressGuard | None = None,
 ) -> tuple[int, bool]:
     """Walk Rustavi 2's ``/ka/news/<id>`` space downwards (SPEC-023 FR-1).
 
@@ -1244,6 +1394,7 @@ def _walk_rustavi2(
         grace_stop: Consecutive dated articles older than ``start`` that end the walk.
         logger: Unused here; the caller logs the run's outcome.
         checkpoint: Called with the next id to read at every id boundary.
+        guard: Stops the walk when ids stop producing publications this corpus did not already hold (FR-15).
 
     Returns:
         ``(next_id, complete)``.
@@ -1322,6 +1473,15 @@ def _walk_rustavi2(
             if outcome.with_text:
                 counters.with_text += 1
             _cache_body(body_cache, publication_id(source.source_id, canonical_url(url)), page)
+
+        if guard is not None and guard.step(
+            None if outcome.duplicate else canonical_url(url),
+            None if outcome.published_at is None else outcome.published_at.date(),
+        ):
+            # FR-15: id after id carrying prose this corpus already holds, and no day earlier than the one
+            # already reached. The ids are not leading anywhere new.
+            counters.stalled_reason = guard.reason()
+            return current, False
 
         if outcome.published_at is None:
             if not outcome.duplicate:

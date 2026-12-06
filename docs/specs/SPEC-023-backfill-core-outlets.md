@@ -264,6 +264,7 @@ every row is still uncached).
 | FR-12 no schema change | cursor JSON + cache sidecars only; `schema_version` stays 18 |
 | FR-13 single-version cache | `EXTRACTOR_VERSION` in `domain/web.py`; `.ver` sidecar written by `WebBodyCache`; the re-fetch guarded by the `publication_topics` lookup |
 | FR-14 before/after measurement | an offline harness over saved HTML + `docs/WEB-BODY-EXTRACT.md` |
+| FR-15 stall rule (§10) | `_ProgressGuard` + `NO_PROGRESS_STOP = 5` in `application/backfill.py`; `stalled_reason` in the cursor JSON, `ingest.source_stalled`, and the runner skipping a stalled outlet |
 
 ## 6. Logging
 
@@ -481,4 +482,96 @@ Rustavi 2, Publika and Civil.ge have no uncached publication to sample and are n
 reported as they stand: Imedi's eleven no-body pages did not change, and the document says so rather than
 averaging them into an "improvement". The 2026-12-05 batch baseline in §8.4 measures *different* publications
 (the body pass had already cached the first 50 uncached rows per source) and is not this table's before-column.
+
+
+## 10. Amendment (2026-12-06): FR-15 — a walk stops when the outlet stops descending
+
+Authorised by George in session on 2026-12-06, after the chained run spent 1,250 Imedi requests without reaching a
+single day further back. It **adds** one requirement and records one measured finding; it changes no existing FR,
+weakens no threshold and reverses no decision.
+
+### FR-15
+
+- **FR-15** WHEN a walk's last `K` pages or ids (a) added no publication the corpus did not already hold and (b) moved
+  the earliest date reached not at all, THE SYSTEM SHALL stop that walk, SHALL NOT report it as `complete`, SHALL
+  record `coverage_from` as the earliest date actually reached, and SHALL record why in the cursor
+  (`stalled_reason`) and in an `ingest.source_stalled` warning.
+
+  `K = 5` (`NO_PROGRESS_STOP`). The guard (`application.backfill._ProgressGuard`) is seeded with the cursor's
+  `oldest_date`, so a resumed run cannot claim a day it did not see; "new publication" means a url this run has not
+  stored yet, or — for the two id walks — an article whose prose the corpus does not already hold under another url
+  (FR-10's duplicate). A 404 hole in an id space is **not** stagnation, and neither is a page of one day that keeps
+  offering new articles; both are tested (E30, E31). A stalled cursor is a measured shortfall, not a pause: the runner
+  skips it (`scripts/run_spec023_backfill.ps1`) instead of resuming into the same pages forever.
+
+- **FR-15.1** The stall is a property of the **mechanism**, not of the outlet. Recording it authorises no other route;
+  reaching an earlier day needs a new mechanism and George's approval (see below).
+
+### Examples
+
+| # (FR) | Given | Then | Test |
+|---|---|---|---|
+| E28 (FR-15) | Imedi's archive descends for three pages, then serves its last page again | the walk stops after `K` repeats, `complete` is false, `coverage_from` is the day reached, the cursor carries `stalled_reason` naming that day | `test_fr15_clamped_archive_stalls_instead_of_walking_forever` |
+| E29 (FR-15) | the same archive, resumed from the stalled cursor | the clamp is recognised in `K + 1` requests, not another 400 | `test_fr15_restart_at_the_clamp_costs_k_pages_not_a_run` |
+| E30 (FR-15) | every page stands inside one day but carries new articles | the walk keeps going to its cap: the date not moving is not stagnation on its own | `test_fr15_a_long_day_is_not_a_stall` |
+| E31 (FR-15) | six consecutive Rustavi 2 ids answer 404, then one answers | the holes are counted as gaps and the walk continues | `test_fr15_id_holes_are_not_a_stall` |
+| E32 (FR-15) | eight TV Pirveli articles, none with a parseable date | each is stored and counted `undated`; the walk is not stalled | `test_fr15_undated_article_is_progress_not_stagnation` |
+
+Logging (FR-11 names): `ingest.source_stalled` (WARNING, `source_id`, `reason`, `next_position`, `coverage_from`),
+emitted instead of `ingest.walk_paused` for that run. CLI status: `stalled (<reason>) — this mechanism cannot go
+further`. Cursor field: `stalled_reason` (JSON only — FR-12's no-schema-change still holds).
+
+
+### The measured shortfall: Imedi's `/archive` stops at page 199, and the stop moves forward
+
+Read-only probes, 2026-12-06, two-second delay, no database writes (`.tmp/imedi_probe.py`,
+`.tmp/imedi_boundary.py`, `.tmp/imedi_edgesearch.py`, `.tmp/imedi_sitemap.py` — the HTML they saved is under
+`.tmp/imedi-probe/`, which is not committed).
+
+| Probe | Result |
+|---|---|
+| `?page=300, 350, 400, 500, 1000, 1600` | the **same** 21 cards every time, 20 of them dated **2026-11-08**, one undated (`/ge/teqnologiebi`); HTTP 200, no "no news" template, no error |
+| bisection between 1 and 200 | **page 199 is the last real page** (ids 481389–481418, all 2026-11-08); page 198 is the boundary (2026-11-09 + 2026-11-08); every page from 200 on repeats a page it has already shown |
+| pages 200 … 220 | identical to each other (ids 481361–481419) |
+| pages 300 … 1600 | identical to each other (ids 481360–481385) — a **different** dead page from 200's, so which page the outlet repeats is not stable, but nothing past 199 is ever older than 2026-11-08 |
+| the walk itself, 13:16 UTC | 400 requests, `stored 8400`, **0 new dates**: `oldest` stayed 2026-11-07 while `next position` ran 1611 → 1686 |
+
+Two consequences, both measured rather than inferred:
+
+1. **2026-10-01 is unreachable through `/archive` by any amount of walking.** The deepest day the archive served on
+   2026-12-06 was **2026-11-07**, and only at the very start of that day (05:02 UTC, ids 481318–481329 — the 12 rows the
+   corpus holds from this outlet); by 13:00 its tail was **2026-11-08**. The gap to the window start is 38 days.
+2. **The window slides forward.** At 05:02 UTC the last page still carried ids 481318–481329 dated 2026-11-07; at
+   13:00 UTC the last page carried ids from 481360 dated 2026-11-08. The outlet keeps roughly 199 pages ≈ 4,180
+   articles, so each day of delay pushes the reachable start a day later — 2026-11-07 is already gone from it.
+
+With FR-15 in place the same run costs **6 requests** and records
+`stalled (no progress: 5 consecutive pages added no new publication and did not move the oldest date (2026-11-07))`
+— measured live on 2026-12-06 at 13:29 UTC, `requests 6`, cursor `next_position 1691`, `complete false`,
+`stalled_reason` set.
+
+### Routes to 2026-10-01 — evidenced, not run, and awaiting George
+
+1. **`https://imedi.ge/sitemap.xml` (declared by its own robots.txt).** Measured once, 2026-12-06: 1,590,191 bytes,
+   **5,013 `<url>` entries of which 5,000 carry an article id**, ids **476269 … 485815**, and **5,001 distinct
+   `<lastmod>` values** running **2026-10-05T19:43:51Z … 2026-12-06T13:24:00Z** — i.e. it reaches back to the window's
+   first week, beyond the archive's wall, for one request. It is *not* a date source on the evidence: on five ids whose
+   day the archive cards had already given, four `lastmod` stamps agree with the card's date and one does not
+   (id 481318: card 2026-11-07, `lastmod` 2026-11-08T17:41Z), so `lastmod` reads as a *modification* stamp and using it
+   as `published_at` would be a guess (`docs/steering/principles.md`). The sitemap is therefore a **discovery**
+   mechanism that needs a date decision: (a) article page for the date — but Imedi's article pages carry no
+   machine-readable date at all (A2), which is why the archive walk used the card stamp; (b) `lastmod` accepted as the
+   date, with its disagreement stated; or (c) ids calibrated against the ~4,100 dated rows already held. Each is a
+   methodological choice for George, not an implementation detail.
+2. **An id walk over the sitemap's ids** is the cheap shape of that: 5,000 ids, no pagination, and the ids are
+   contiguous enough that the walk resumes by id like Rustavi 2's. It reaches 2026-10-05 in the sitemap's *current*
+   state; the tail drops as new articles arrive, exactly like the archive's.
+3. **Category archives** (`/ge/politika`, `/ge/sazogadoba`, …): not evidenced as paginated. The listing's own
+   navigation offers only `/archive` and `/archive?page=2 … 10` (offline scan of the saved page-1 HTML), so no
+   category or date archive link exists that would be walked without first measuring the category pages.
+4. **Date archives** (`/ge/date/<day>`): no such link exists anywhere in the listing, the sitemap or robots.txt —
+   nothing to measure yet, and Rustavi 2's `*/date/*` precedent does not transfer without evidence.
+
+Nothing in this section is approved for implementation. FR-15 only stops the walk honestly; reaching October from this
+outlet is new work with its own FR and George's decision on the date source.
 

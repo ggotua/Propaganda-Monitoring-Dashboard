@@ -290,6 +290,14 @@ foreach ($outlet in @("imedi", "tvpirveli", "rustavi2")) {
             $cursor = Get-Content $cursorPath -Raw | ConvertFrom-Json
             Write-Step "  cursor: next=$($cursor.next_position) requests=$($cursor.requests_total) oldest=$($cursor.oldest_date) complete=$($cursor.complete)"
             if ($cursor.complete -eq $true) { break }
+            if ($cursor.stalled_reason) {
+                # Measured 2026-12-06: Imedi's /archive stops descending at page 199 and answers every higher
+                # page with the same 21 cards, so the outlet cannot be walked further back by this mechanism.
+                # Resuming would read the same pages again, so the shortfall is recorded and the chain moves on.
+                Write-Step "  $outlet is stalled: $($cursor.stalled_reason)"
+                Write-Step "  coverage from $($cursor.oldest_date) is all this mechanism can reach; moving to the next step"
+                break
+            }
             if ($cursor.requests_total -eq $previous) {
                 Write-Step "STOP: $outlet made no progress this run (blocked or site down); rerun the script to resume"
                 exit 1

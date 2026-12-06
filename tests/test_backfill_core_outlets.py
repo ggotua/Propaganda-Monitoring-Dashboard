@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from gtaf.application.backfill import (
+    NO_PROGRESS_STOP,
     PROGRESS_EVERY,
     BackfillProgress,
     backfill_source,
@@ -65,10 +66,14 @@ def imedi_card(
     )
 
 
-def imedi_page(day: str, count: int = 2) -> str:
-    """Return an Imedi archive page whose cards all carry one day."""
+def imedi_page(day: str, count: int = 2, *, first_id: int = 476276) -> str:
+    """Return an Imedi archive page whose cards all carry one day.
+
+    ``first_id`` lets a test give consecutive pages distinct articles, which is what a real descending archive
+    does; the clamp pages below reuse one id range on purpose.
+    """
     stamp = f"{day[8:10]} {IMEDI_MONTHS[day[5:7]]} {day[0:4]}, 10:13"
-    return "".join(imedi_card(476276 + index, stamp) for index in range(count))
+    return "".join(imedi_card(first_id + index, stamp) for index in range(count))
 
 
 def tvpirveli_sitemap(entries: tuple[tuple[int, str], ...]) -> str:
@@ -583,9 +588,13 @@ def test_fr11_ingest_source_logged(tmp_path: Path, caplog: object) -> None:
 
 
 def long_imedi_archive(pages: int = 60) -> dict[str, str]:
-    """Return an archive whose every page is inside the window, so a walk only ends at its cap."""
+    """Return an archive whose every page is inside the window, so a walk only ends at its cap.
+
+    Each page carries its own article ids: a real listing page holds different articles from the next one even
+    when both are inside the same day, and a page that repeats the previous one is what FR-15 calls a stall.
+    """
     return {
-        f"https://imedi.ge/archive?page={page}": imedi_page("2026-11-05")
+        f"https://imedi.ge/archive?page={page}": imedi_page("2026-11-05", first_id=page * 1000)
         for page in range(1, pages)
     }
 
@@ -652,3 +661,201 @@ def test_fr6_kill_between_reports_resumes_at_the_checkpoint(tmp_path: Path) -> N
     assert resumed.complete is False
     # Every card the cursor claims to have walked past is in the store, so the resume repeats nothing blind.
     assert len(store.rows) == PROGRESS_EVERY * 2
+
+
+# --- FR-15: a walk must stop when the outlet stops giving it anything new ------------------------------
+# Measured 2026-12-06 (.tmp/imedi_probe.py, seven pages at the 2 s delay): Imedi answers `/archive?page=N`
+# for N = 300, 350, 400, 500, 1000, 1600 with the same final page — 21 cards, 20 of them dated 2026-11-08,
+# and a pager window ending at 205. Nothing errored and nothing emptied, so the walk read 1,250 more pages
+# and moved `oldest_date` not one day. These tests hold the stop rule that ends such a walk instead of
+# spending the cap on the same page.
+
+CLAMP_DAY = "2026-11-08"
+
+
+def clamped_imedi_archive() -> tuple[dict[str, str], int]:
+    """Return Imedi's measured behaviour as canned pages: it descends, then serves its last page forever.
+
+    Pages 1-3 descend through November with distinct articles; every page from 4 on is one and the same
+    page, dated later than the oldest day already reached — exactly what the real site does past page ~205.
+
+    Returns:
+        ``(pages, real_pages)`` where ``real_pages`` is how many pages hold real listings.
+    """
+    pages = {
+        "https://imedi.ge/archive?page=1": imedi_page("2026-11-09", 21, first_id=1000),
+        "https://imedi.ge/archive?page=2": imedi_page(CLAMP_DAY, 21, first_id=2000),
+        "https://imedi.ge/archive?page=3": imedi_page("2026-11-07", 12, first_id=3000),
+    }
+    clamp = imedi_page(CLAMP_DAY, 21, first_id=2000)
+    for page in range(4, 80):
+        pages[f"https://imedi.ge/archive?page={page}"] = clamp
+    return pages, 3
+
+
+def test_fr15_clamped_archive_stalls_instead_of_walking_forever(tmp_path: Path) -> None:
+    """E28 (FR-15): an archive serving its last page again stalls the walk, and never calls it complete."""
+    pages, real_pages = clamped_imedi_archive()
+    path = cursor_file(tmp_path, "imedi")
+    store = RecordingStore()
+    fetcher = FakeFetcher(pages=pages)
+
+    result = backfill_source(
+        source("imedi", "https://imedi.ge"),
+        fetcher,
+        store,
+        start=START,
+        max_requests=50,
+        cursor_path=path,
+        now=MOMENT,
+    )
+
+    # The three real pages plus exactly K pages that added nothing new: no more of the cap.
+    assert len(fetcher.get_calls) == real_pages + NO_PROGRESS_STOP
+    assert result.stalled_reason is not None
+    assert "no progress" in result.stalled_reason
+    # The shortfall is stated as the day actually reached, not guessed at.
+    assert "2026-11-07" in result.stalled_reason
+    assert result.earliest == date(2026, 11, 7)
+    assert store.coverage_from() == date(2026, 11, 7)
+    # Never "complete": the window start was not reached, and saying so would be a lie.
+    assert result.complete is False
+    cursor = load_cursor(path, source_id="imedi", default_position=1)
+    assert cursor.complete is False
+    assert cursor.stalled_reason is not None
+    assert cursor.oldest_date == date(2026, 11, 7)
+
+
+def test_fr15_restart_at_the_clamp_costs_k_pages_not_a_run(tmp_path: Path) -> None:
+    """E29 (FR-15): a run resumed at a clamped position recognises the clamp in K pages, not 400."""
+    pages, real_pages = clamped_imedi_archive()
+    path = cursor_file(tmp_path, "imedi")
+    first = backfill_source(
+        source("imedi", "https://imedi.ge"),
+        FakeFetcher(pages=pages),
+        RecordingStore(),
+        start=START,
+        max_requests=50,
+        cursor_path=path,
+        now=MOMENT,
+    )
+    assert first.stalled_reason is not None
+    fetcher = FakeFetcher(pages=pages)
+
+    second = backfill_source(
+        source("imedi", "https://imedi.ge"),
+        fetcher,
+        RecordingStore(),
+        start=START,
+        max_requests=50,
+        cursor_path=path,
+        now=MOMENT,
+    )
+
+    # The first page of the resume is "new" only because this run had not seen it; the clamp shows at once.
+    assert first.next_position == real_pages + NO_PROGRESS_STOP
+    assert len(fetcher.get_calls) == NO_PROGRESS_STOP + 1
+    assert second.stalled_reason is not None
+    assert second.complete is False
+    # This run reached no earlier than 2026-11-08, and the cursor keeps the day the walk did reach — the reason
+    # names that day, so the shortfall is not understated by a resume.
+    assert second.earliest == date(2026, 11, 8)
+    assert "2026-11-07" in second.stalled_reason
+    assert load_cursor(path, source_id="imedi", default_position=1).oldest_date == date(2026, 11, 7)
+
+
+def test_fr15_a_long_day_is_not_a_stall(tmp_path: Path) -> None:
+    """E30 (FR-15): pages that keep adding publications are progress even when the day never changes."""
+    pages = {
+        f"https://imedi.ge/archive?page={page}": imedi_page(CLAMP_DAY, 21, first_id=page * 1000)
+        for page in range(1, 40)
+    }
+    fetcher = FakeFetcher(pages=pages)
+
+    result = backfill_source(
+        source("imedi", "https://imedi.ge"),
+        fetcher,
+        RecordingStore(),
+        start=START,
+        max_requests=NO_PROGRESS_STOP * 3,
+        cursor_path=cursor_file(tmp_path, "imedi"),
+        now=MOMENT,
+    )
+
+    # Nothing is earlier than 2026-11-08 on any page, so only the new articles keep this walk alive — which is
+    # the whole point of judging progress by publications and not by the date alone.
+    assert result.stalled_reason is None
+    assert result.complete is False
+    assert len(fetcher.get_calls) == NO_PROGRESS_STOP * 3
+    assert result.earliest == date(2026, 11, 8)
+
+
+def test_fr15_id_holes_are_not_a_stall(tmp_path: Path) -> None:
+    """E31 (FR-15): six 404 ids in a row are a hole in the id space, not a walk going nowhere (FR-10)."""
+    listing = '<a href="/ka/news/373643"><h3>პირველი სიახლე დღის განმავლობაში</h3></a>'
+    absent = {
+        f"https://rustavi2.ge/ka/news/{identifier}": WebFetchError("gone", status=404)
+        for identifier in range(373642, 373636, -1)
+    }
+    pages = {
+        "https://rustavi2.ge/ka/news": listing,
+        "https://rustavi2.ge/ka/news/373643": article_page("2026-12-01"),
+        "https://rustavi2.ge/ka/news/373636": article_page("2026-11-30"),
+    }
+    path = cursor_file(tmp_path, "rustavi2")
+    first = backfill_source(
+        source("rustavi2", "https://rustavi2.ge", link_pattern=r"/ka/news/\d"),
+        FakeFetcher(pages=pages),
+        RecordingStore(),
+        start=START,
+        max_requests=2,
+        cursor_path=path,
+        now=MOMENT,
+    )
+    assert first.next_position == 373642
+    fetcher = FakeFetcher(pages=pages, raise_on=absent)
+
+    second = backfill_source(
+        source("rustavi2", "https://rustavi2.ge", link_pattern=r"/ka/news/\d"),
+        fetcher,
+        RecordingStore(),
+        start=START,
+        max_requests=7,
+        cursor_path=path,
+        now=MOMENT,
+    )
+
+    # Six holes outnumber K: had a 404 counted as stagnation, the walk would have stopped inside the hole.
+    assert second.gaps == 6
+    assert second.fetched == 1
+    assert second.stalled_reason is None
+    assert second.earliest == date(2026, 11, 30)
+    assert fetcher.get_calls[-1] == "https://rustavi2.ge/ka/news/373636"
+
+
+def test_fr15_undated_article_is_progress_not_stagnation(tmp_path: Path) -> None:
+    """E32 (FR-15): an article with no parseable date is a publication we now hold, not stagnation."""
+    entries = tuple(
+        (136300 - index, f"/ka/siaxleebi/politika/{136300 - index}-a") for index in range(8)
+    )
+    pages: dict[str, str] = {"https://tvpirveli.ge/_cmssitemap": tvpirveli_sitemap(entries)}
+    for _, path_part in entries:
+        pages[f"https://tvpirveli.ge{path_part}"] = (
+            '<div class="page__usercontent"><p>'
+            "ეს არის სტატიის ტექსტი, რომელიც შეიცავს მნიშვნელოვან ინფორმაციას დღევანდელი დღისთვის და "
+            "საკმარისად გრძელია იმისთვის, რომ ამონაწერის წესები მას სრულ ტექსტად აღიარებდეს."
+            "</p></div>"
+        )
+
+    result = backfill_source(
+        source("tvpirveli", "https://tvpirveli.ge", link_pattern="/ka/siaxleebi/"),
+        FakeFetcher(pages=pages),
+        RecordingStore(),
+        start=START,
+        max_requests=20,
+        cursor_path=cursor_file(tmp_path, "tvpirveli"),
+        now=MOMENT,
+    )
+
+    assert result.undated == len(entries)
+    assert result.stalled_reason is None

@@ -2170,6 +2170,8 @@ def _run_backfill(
         status = "robots changed — ask George (walk not started)"
     elif result.complete:
         status = "complete — reached the coverage start"
+    elif result.stalled_reason is not None:
+        status = f"stalled ({result.stalled_reason}) — this mechanism cannot go further"
     elif result.stopped:
         status = f"stopped ({result.stopped_reason})"
     elif result.robots_changed:
