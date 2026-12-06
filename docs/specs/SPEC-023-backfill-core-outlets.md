@@ -675,7 +675,7 @@ plus its `.json` sidecar — git-ignored, as `data/raw/` is:
 | article urls (path `/ge/`, numeric id) | 5,000 |
 | article ids | **476,269 … 485,817** |
 | `<lastmod>` range | 2026-10-05T19:43:51.874Z … 2026-12-06T13:37:00.199Z (5,013 values) |
-| sha256 | recorded in the sidecar; a re-run with the same bytes reuses the file instead of writing a second 1.6 MB copy |
+| sha256 | `7e3f155ac95c90fd0df68d7134ba21cb39193b2b61a2c0933f757e6a19b18139` — recorded in the sidecar, so a re-run with the same bytes reuses the file instead of writing a second 1.6 MB copy, and a changed sitemap is provable |
 
 **Condition 1 — the date element on at least 9 of 10 sampled pages.** Ten ids spread evenly across the sitemap's
 own date order, one page request each:
