@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -75,6 +76,13 @@ DEFAULT_COVERAGE_START = date(2026, 10, 1)
 # back-dated or pinned publication from stopping a walk a day early, without letting a genuinely exhausted
 # archive spend hundreds of requests on pages that cannot help.
 DEFAULT_GRACE_STOP = 5
+
+# How many requests apart a walk checkpoints its cursor and reports where it is. A 400-request walk at the
+# mandatory two-second delay runs for well over ten minutes, and a cursor written only at the end leaves that
+# whole window with no evidence that anything is happening (measured 2026-12-06: 15 m 40 s of silence, and a
+# killed run restarting from the same page). Twenty-five is about 50 s of work: often enough to see the walk
+# move, rare enough that a run writes sixteen cursors instead of four hundred.
+PROGRESS_EVERY = 25
 
 # Which walk serves which outlet (FR-8's table, extended by SPEC-023 FR-1). GPB's row said "archive pages and
 # category sections", which do not paginate; the outlet's own `/akhali-ambebi/` markup declares the
@@ -268,6 +276,28 @@ class BackfillResult:
     low_yield: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class BackfillProgress:
+    """Where a walk is while it is still running (SPEC-023 FR-11).
+
+    A run may spend its whole cap, so a caller that only hears from a finished run hears nothing for twenty
+    minutes. This is the mid-run report: counts and a position, never an article, a title or a body.
+
+    Attributes:
+        source_id: Source being walked.
+        requests: Requests spent so far in this run.
+        max_requests: The run's cap (FR-6).
+        next_position: Cursor position this run would resume from if it stopped now.
+        oldest_date: Earliest publication date reached so far, or None.
+    """
+
+    source_id: str
+    requests: int
+    max_requests: int
+    next_position: int
+    oldest_date: date | None
+
+
 def backfill_source(
     source: WebSource,
     fetcher: Fetcher,
@@ -280,6 +310,7 @@ def backfill_source(
     body_cache: BodyCache | None = None,
     grace_stop: int = DEFAULT_GRACE_STOP,
     logger: logging.Logger | None = None,
+    on_progress: Callable[[BackfillProgress], None] | None = None,
 ) -> BackfillResult:
     """Walk one source back to ``start`` with a hard cap on requests (FR-8, FR-10; SPEC-023 FR-1).
 
@@ -294,6 +325,7 @@ def backfill_source(
         body_cache: Cache that keeps each walked article's prose (SPEC-023 FR-8); None keeps nothing.
         grace_stop: Consecutive dated articles older than ``start`` that end a walk (SPEC-023 FR-3).
         logger: Structured logger; None logs nothing (the walk still runs).
+        on_progress: Called at each checkpoint with the run's position (SPEC-023 FR-11); None reports nothing.
 
     Returns:
         Counts and status for the run.
@@ -306,6 +338,10 @@ def backfill_source(
         Imedi's walk requests **cards only** (SPEC-023 A2), so it discovers publications without reading a body:
         its ``fetched`` count stays 0, and therefore its yield is None. Recording 0 % there would read as "this
         outlet has no text", which is not what happened — the bodies arrive through the shared body pass.
+
+        Only the three SPEC-023 walks checkpoint mid-run: they are the ones still in flight, and the ones that
+        spend a cap over more than ten minutes. The three SPEC-020 walks are complete and persist their cursor
+        when the run ends, which is all FR-6 asks of them.
     """
     mechanism = MECHANISMS.get(source.source_id)
     if mechanism is None:
@@ -350,6 +386,44 @@ def backfill_source(
 
     moment = now or datetime.now(UTC).replace(tzinfo=None)
     counters = _Counters()
+
+    def checkpoint(next_position: int) -> None:
+        """Persist the cursor and report the run's position at a safe boundary (FR-6, SPEC-023 FR-11).
+
+        Called once per page or id and acts on every ``PROGRESS_EVERY``-th request. ``next_position`` is the
+        page or id the walk is *about* to read, and every earlier item is already stored, so the position never
+        claims work that was not done. FR-6 asks for the cursor after every run; writing it mid-run as well is
+        what caps what a kill costs at a handful of requests instead of the whole run.
+        """
+        if counters.requests == 0 or counters.requests % PROGRESS_EVERY != 0:
+            return
+        reported_oldest = cursor.oldest_date
+        if counters.earliest is not None and (
+            reported_oldest is None or counters.earliest < reported_oldest
+        ):
+            reported_oldest = counters.earliest
+        save_cursor(
+            cursor_path,
+            BackfillCursor(
+                source_id=source.source_id,
+                next_position=next_position,
+                requests_total=cursor.requests_total + counters.requests,
+                oldest_date=reported_oldest,
+                complete=False,
+                updated_at=moment.isoformat(),
+            ),
+        )
+        if on_progress is not None:
+            on_progress(
+                BackfillProgress(
+                    source_id=source.source_id,
+                    requests=counters.requests,
+                    max_requests=max_requests,
+                    next_position=next_position,
+                    oldest_date=reported_oldest,
+                )
+            )
+
     if mechanism in ("imedi-archive-pages", "tvpirveli-id-walk", "rustavi2-id-walk"):
         new_walk = {
             "imedi-archive-pages": _walk_imedi,
@@ -368,6 +442,7 @@ def backfill_source(
             body_cache=body_cache,
             grace_stop=grace_stop,
             logger=logger,
+            checkpoint=checkpoint,
         )
     else:
         walk = {
@@ -873,6 +948,17 @@ def _permitted(fetcher: Fetcher, url: str) -> bool:
     return fetcher.allowed(url) and not path_is_forbidden(url)
 
 
+def _report_progress(checkpoint: Callable[[int], None] | None, position: int) -> None:
+    """Tell the caller where the walk is, when it asked to be told (SPEC-023 FR-11).
+
+    Args:
+        checkpoint: The caller's checkpoint, or None when it wants no reports.
+        position: Page or id the walk is about to read.
+    """
+    if checkpoint is not None:
+        checkpoint(position)
+
+
 def _walk_imedi(
     source: WebSource,
     fetcher: Fetcher,
@@ -886,6 +972,7 @@ def _walk_imedi(
     body_cache: BodyCache | None = None,
     grace_stop: int = DEFAULT_GRACE_STOP,
     logger: logging.Logger | None = None,
+    checkpoint: Callable[[int], None] | None = None,
 ) -> tuple[int, bool]:
     """Walk Imedi's ``/archive?page=N`` cards downwards (SPEC-023 FR-1, A2).
 
@@ -901,6 +988,7 @@ def _walk_imedi(
         body_cache: Unused — a card-only walk reads no article page, so it has no body to cache (A2).
         grace_stop: Consecutive dated cards older than ``start`` that end the walk.
         logger: Unused here; the caller logs the run's outcome.
+        checkpoint: Called with the next page to read at every page boundary.
 
     Returns:
         ``(next_page, complete)``.
@@ -916,6 +1004,8 @@ def _walk_imedi(
     complete = False
 
     while counters.requests < max_requests:
+        # The page about to be read is the position a kill would resume from; every earlier page is stored.
+        _report_progress(checkpoint, page_number)
         url = imedi_archive_url(source.base_url, page_number)
         if not _permitted(fetcher, url):
             counters.robots_blocked += 1
@@ -997,6 +1087,7 @@ def _walk_tvpirveli(
     body_cache: BodyCache | None = None,
     grace_stop: int = DEFAULT_GRACE_STOP,
     logger: logging.Logger | None = None,
+    checkpoint: Callable[[int], None] | None = None,
 ) -> tuple[int, bool]:
     """Walk TV Pirveli's sitemap ids downwards, dating each article from its own page (SPEC-023 FR-1).
 
@@ -1012,6 +1103,7 @@ def _walk_tvpirveli(
         body_cache: Cache that keeps each article's prose (FR-8).
         grace_stop: Consecutive dated articles older than ``start`` that end the walk.
         logger: Unused here; the caller logs the run's outcome.
+        checkpoint: Called with the next id to read at every id boundary.
 
     Returns:
         ``(next_id, complete)``.
@@ -1060,6 +1152,8 @@ def _walk_tvpirveli(
         if counters.requests >= max_requests:
             paused = True
             break
+        # The id about to be read is the position a kill would resume from; every higher id is stored.
+        _report_progress(checkpoint, identifier)
         if not _permitted(fetcher, url):
             counters.robots_blocked += 1
             current = identifier - 1
@@ -1133,6 +1227,7 @@ def _walk_rustavi2(
     body_cache: BodyCache | None = None,
     grace_stop: int = DEFAULT_GRACE_STOP,
     logger: logging.Logger | None = None,
+    checkpoint: Callable[[int], None] | None = None,
 ) -> tuple[int, bool]:
     """Walk Rustavi 2's ``/ka/news/<id>`` space downwards (SPEC-023 FR-1).
 
@@ -1148,6 +1243,7 @@ def _walk_rustavi2(
         body_cache: Cache that keeps each article's prose (FR-8).
         grace_stop: Consecutive dated articles older than ``start`` that end the walk.
         logger: Unused here; the caller logs the run's outcome.
+        checkpoint: Called with the next id to read at every id boundary.
 
     Returns:
         ``(next_id, complete)``.
@@ -1190,6 +1286,8 @@ def _walk_rustavi2(
     complete = False
 
     while current > 0 and counters.requests < max_requests:
+        # The id about to be read is the position a kill would resume from; every higher id is stored.
+        _report_progress(checkpoint, current)
         url = rustavi2_article_url(source.base_url, current)
         if not _permitted(fetcher, url):
             counters.robots_blocked += 1

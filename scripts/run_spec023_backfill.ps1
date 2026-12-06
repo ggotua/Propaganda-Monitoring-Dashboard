@@ -41,7 +41,7 @@
 
 .PARAMETER SelfTest
     Check the step plumbing and stop: no database, no network, no walk. Run this after touching
-    Invoke-Captured or the step-1 gate.
+    Invoke-Step or Write-Detail.
 
 .EXAMPLE
     .\scripts\run_spec023_backfill.ps1
@@ -71,38 +71,60 @@ function Write-Step {
 }
 
 function Write-Detail {
-    <# A command's own output line, kept in the log beside the step that produced it. #>
+    <# A command's own output line, stamped as it arrives, so a long step stays visible while it runs. #>
     param([string]$Message)
-    $line = "      $Message"
+    $line = "{0:yyyy-MM-dd HH:mm:ss}      {1}" -f (Get-Date).ToUniversalTime(), $Message
     Write-Host $line
     Add-Content -Path $LogFile -Value $line -Encoding utf8
 }
 
-function Invoke-Captured {
+function Invoke-Step {
     <#
-        Run one external command, send everything it printed to the log, and return its exit code and nothing
-        else. `& $exe @args` puts the command's output objects on this function's pipeline, so `return $code`
-        after it returns an ARRAY (the printed table, then the int) and every `$code -ne 0` test downstream is
-        true. Capturing the output first is the whole point of this function (measured: the sequence stopped at
-        step 1 with "refetch-bodies exited source cached stale ... 0").
+        Run one external command, stream everything it prints into the log as it arrives, and return its exit
+        code and nothing else. `& $exe @args` puts the command's output objects on this function's pipeline, so
+        `return $code` after it would return an ARRAY (the printed table, then the int) and every `$code -ne 0`
+        test downstream would be true (measured: the sequence stopped at step 1 with "refetch-bodies exited
+        source cached stale ... 0"). So the output never becomes this function's return value.
+
+        Two things here are load-bearing:
+
+          * the output is streamed line by line rather than captured, because a walk spends more than ten
+            minutes per request cap and a log written only when a step ends cannot tell a slow step from a
+            hung one (measured 2026-12-06: 15 m 40 s of blank log, then one results table);
+          * `$ErrorActionPreference` is `Continue` for the duration of the call. A step's own `INFO`/`WARNING`
+            lines go to stderr, PowerShell 5.1 turns a native command's stderr into an ErrorRecord, and under
+            `Stop` that is a *terminating* NativeCommandError. Measured 2026-12-06 05:18:30 UTC: the Imedi walk
+            finished its 400 requests and wrote `INFO ingest.source`, and the sequence died on that line - no
+            exit code logged, no next step started.
+
+        A step is judged on `$LASTEXITCODE` alone, which the redirect does not change.
     #>
     param([string[]]$Command, [string]$Label)
     Write-Step "  > $($Command -join ' ')"
     $exe = $Command[0]
     $rest = @()
     if ($Command.Length -gt 1) { $rest = $Command[1..($Command.Length - 1)] }
-    $output = & $exe @rest 2>&1
-    $code = $LASTEXITCODE
-    if ($null -eq $code) { $code = 0 }
-    foreach ($line in @($output)) { if ($null -ne $line) { Write-Detail "$line" } }
+    $code = 0
+    try {
+        $ErrorActionPreference = "Continue"
+        & $exe @rest 2>&1 | ForEach-Object { if ($null -ne $_) { Write-Detail ("$_" -replace "`r$", "") } }
+        $code = $LASTEXITCODE
+        if ($null -eq $code) { $code = 0 }
+    } finally {
+        $ErrorActionPreference = "Stop"
+    }
     Write-Step "  < $Label exit $code"
     return [int]$code
 }
 
 function Invoke-Gtaf {
-    <# Run one gtaf subcommand; its output goes to the log, its exit code comes back alone. #>
+    <#
+        Run one gtaf subcommand; its output goes to the log, its exit code comes back alone. `-u` is not
+        decoration: with stdout on a pipe the interpreter block-buffers, so unbuffered output is what makes the
+        walk's progress lines appear while the walk is still running instead of in one burst when it exits.
+    #>
     param([string[]]$Arguments, [string]$Label)
-    return Invoke-Captured -Command (@($Python, "-m", "gtaf") + $Arguments) -Label $Label
+    return Invoke-Step -Command (@($Python, "-u", "-m", "gtaf") + $Arguments) -Label $Label
 }
 
 function Test-CacheSingleVersion {
@@ -133,7 +155,7 @@ if ($SelfTest) {
     Write-Step "self-test: step plumbing only (no database, no network, no walk)"
     $ok = $true
 
-    $tableExitZero = Invoke-Captured -Label "selftest table exit 0" -Command @(
+    $tableExitZero = Invoke-Step -Label "selftest table exit 0" -Command @(
         $Python, "-c", "print('source  cached  stale'); print('formula  8  0'); raise SystemExit(0)"
     )
     if ($tableExitZero -isnot [int]) {
@@ -145,12 +167,45 @@ if ($SelfTest) {
         $ok = $false
     }
 
-    $tableExitThree = Invoke-Captured -Label "selftest table exit 3" -Command @(
+    $tableExitThree = Invoke-Step -Label "selftest table exit 3" -Command @(
         $Python, "-c", "print('source  cached  stale'); print('boom'); raise SystemExit(3)"
     )
     if ($tableExitThree -ne 3) {
         Write-Step "FAIL: a step that printed a table and exited 3 returned $tableExitThree"
         $ok = $false
+    }
+
+    # A step's own INFO/WARNING lines go to stderr. That must not be able to end the run: measured
+    # 2026-12-06 05:18:30 UTC, the Imedi walk wrote "INFO ingest.source" after 400 requests and the whole
+    # sequence died there, because 2>&1 turns native stderr into an ErrorRecord and EAP was Stop.
+    $stderrExitThree = Invoke-Step -Label "selftest stderr exit 3" -Command @(
+        $Python, "-c",
+        "import sys; print('INFO ingest.source', file=sys.stderr, flush=True); raise SystemExit(3)"
+    )
+    if ($stderrExitThree -ne 3) {
+        Write-Step "FAIL: a step that wrote to stderr and exited 3 returned $stderrExitThree"
+        $ok = $false
+    }
+
+    # Two lines printed two seconds apart must reach the log two seconds apart, i.e. as they arrive rather
+    # than in one burst at exit. Measured 2026-12-06: a 15 m 40 s walk logged nothing until it ended.
+    $linesBefore = 0
+    if (Test-Path $LogFile) { $linesBefore = @(Get-Content $LogFile).Count }
+    $null = Invoke-Step -Label "selftest streaming" -Command @(
+        $Python, "-u", "-c",
+        "import time; print('first', flush=True); time.sleep(2); print('second', flush=True)"
+    )
+    $stamped = @(Get-Content $LogFile | Select-Object -Skip $linesBefore | Where-Object { $_ -match "  (first|second)$" })
+    if ($stamped.Count -ne 2) {
+        Write-Step "FAIL: the streaming check found $($stamped.Count) of the step's 2 lines in the log"
+        $ok = $false
+    } else {
+        $firstStamp = [datetime]::ParseExact($stamped[0].Substring(0, 19), "yyyy-MM-dd HH:mm:ss", $null)
+        $secondStamp = [datetime]::ParseExact($stamped[1].Substring(0, 19), "yyyy-MM-dd HH:mm:ss", $null)
+        if (($secondStamp - $firstStamp).TotalSeconds -lt 2) {
+            Write-Step "FAIL: both lines reached the log at once, so a step's output is buffered until it exits"
+            $ok = $false
+        }
     }
 
     if (-not (Test-CacheSingleVersion -Versions @{ "2" = 333 } -Expected "2")) {
@@ -163,7 +218,7 @@ if ($SelfTest) {
     }
 
     if ($ok) {
-        Write-Step "self-test PASS: output stays out of the return value, a printed table with exit 0 continues, 0 stale passes"
+        Write-Step "self-test PASS: exit code passes through, stderr does not end the run, output streams as it arrives, 0 stale passes"
         exit 0
     }
     Write-Step "self-test FAIL"

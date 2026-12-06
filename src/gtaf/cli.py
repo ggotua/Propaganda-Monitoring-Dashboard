@@ -41,6 +41,7 @@ from gtaf.application.agenda import (
 from gtaf.application.backfill import (
     DEFAULT_COVERAGE_START,
     DEFAULT_GRACE_STOP,
+    BackfillProgress,
     backfill_source,
     cursor_file,
 )
@@ -2084,6 +2085,24 @@ def _describe_versions(distribution: dict[str, int]) -> str:
     return ", ".join(f"{version}: {count}" for version, count in distribution.items())
 
 
+def _print_backfill_progress(progress: BackfillProgress) -> None:
+    """Print one line while a walk is still running (SPEC-023 FR-11).
+
+    A capped walk spends more than ten minutes per run, so a step that reports only at the end is
+    indistinguishable from one that hung. Flushed, because the line exists to be read live in a log or a
+    terminal — never a title or a body, only counts, a position and a date.
+
+    Args:
+        progress: Where the walk is, as the walk reports it.
+    """
+    oldest = progress.oldest_date.isoformat() if progress.oldest_date else "-"
+    print(
+        f"  {progress.source_id}: request {progress.requests}/{progress.max_requests} | "
+        f"next position {progress.next_position} | oldest {oldest}",
+        flush=True,
+    )
+
+
 def _run_backfill(
     *,
     source: WebSource | None,
@@ -2136,6 +2155,7 @@ def _run_backfill(
         body_cache=body_cache,
         grace_stop=grace_stop,
         logger=logger,
+        on_progress=_print_backfill_progress,
     )
 
     if result.refused_reason is not None:

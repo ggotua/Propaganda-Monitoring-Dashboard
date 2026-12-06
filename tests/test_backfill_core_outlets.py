@@ -11,7 +11,15 @@ import logging
 from datetime import date, datetime
 from pathlib import Path
 
-from gtaf.application.backfill import backfill_source, cursor_file, load_cursor
+import pytest
+
+from gtaf.application.backfill import (
+    PROGRESS_EVERY,
+    BackfillProgress,
+    backfill_source,
+    cursor_file,
+    load_cursor,
+)
 from gtaf.domain.web import (
     HttpBlockedError,
     WebFetchError,
@@ -572,3 +580,75 @@ def test_fr11_ingest_source_logged(tmp_path: Path, caplog: object) -> None:
     assert fields["discovered"] == 1
     assert fields["yield_pct"] == 100.0
     assert not any("ტექსტი" in str(value) for value in fields.values())
+
+
+def long_imedi_archive(pages: int = 60) -> dict[str, str]:
+    """Return an archive whose every page is inside the window, so a walk only ends at its cap."""
+    return {
+        f"https://imedi.ge/archive?page={page}": imedi_page("2026-11-05")
+        for page in range(1, pages)
+    }
+
+
+def test_fr6_cursor_advances_during_the_walk(tmp_path: Path) -> None:
+    """E22 (FR-6): a running walk persists its cursor and reports where it is, not only when it ends.
+
+    Measured 2026-12-06: a 400-request Imedi run wrote nothing for 15 m 40 s, so neither the chain log nor the
+    cursor said whether the walk was alive, and a kill lost everything the run had stored.
+    """
+    path = cursor_file(tmp_path, "imedi")
+    seen: list[tuple[int, int]] = []
+
+    def watch(progress: BackfillProgress) -> None:
+        # The file must already carry the position the report names: a report is a promise a kill has to keep.
+        snapshot = load_cursor(path, source_id="imedi", default_position=1)
+        seen.append((progress.requests, snapshot.next_position))
+
+    result = backfill_source(
+        source("imedi", "https://imedi.ge"),
+        FakeFetcher(pages=long_imedi_archive()),
+        RecordingStore(),
+        start=START,
+        max_requests=PROGRESS_EVERY * 2 + 5,
+        cursor_path=path,
+        now=MOMENT,
+        on_progress=watch,
+    )
+
+    assert [requests for requests, _ in seen] == [PROGRESS_EVERY, PROGRESS_EVERY * 2]
+    # One request per page, so the checkpoint is the page the walk was about to read — never one it skipped.
+    assert [position for _, position in seen] == [PROGRESS_EVERY + 1, PROGRESS_EVERY * 2 + 1]
+    assert result.complete is False
+    assert result.next_position == PROGRESS_EVERY * 2 + 6
+
+
+def test_fr6_kill_between_reports_resumes_at_the_checkpoint(tmp_path: Path) -> None:
+    """E23 (FR-6): a run killed mid-walk resumes at its last checkpoint, and nothing it stored is lost.
+
+    The cursor is written after a page's cards are stored, so the position never claims a page that was read
+    but not persisted.
+    """
+    path = cursor_file(tmp_path, "imedi")
+    store = RecordingStore()
+
+    def kill(progress: BackfillProgress) -> None:
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        backfill_source(
+            source("imedi", "https://imedi.ge"),
+            FakeFetcher(pages=long_imedi_archive()),
+            store,
+            start=START,
+            max_requests=PROGRESS_EVERY * 2 + 5,
+            cursor_path=path,
+            now=MOMENT,
+            on_progress=kill,
+        )
+
+    resumed = load_cursor(path, source_id="imedi", default_position=1)
+    assert resumed.next_position == PROGRESS_EVERY + 1
+    assert resumed.requests_total == PROGRESS_EVERY
+    assert resumed.complete is False
+    # Every card the cursor claims to have walked past is in the store, so the resume repeats nothing blind.
+    assert len(store.rows) == PROGRESS_EVERY * 2
