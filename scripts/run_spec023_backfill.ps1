@@ -39,6 +39,10 @@
 .PARAMETER LogFile
     Where the run's own log goes. Default: logs/spec023-backfill.log.
 
+.PARAMETER SelfTest
+    Check the step plumbing and stop: no database, no network, no walk. Run this after touching
+    Invoke-Captured or the step-1 gate.
+
 .EXAMPLE
     .\scripts\run_spec023_backfill.ps1
 
@@ -52,7 +56,8 @@ param(
     [int]$MaxRequests = 400,
     [string]$Start = "2026-10-01",
     [string]$LogFile = "logs/spec023-backfill.log",
-    [int]$MaxIterations = 60
+    [int]$MaxIterations = 60,
+    [switch]$SelfTest
 )
 
 $ErrorActionPreference = "Stop"
@@ -65,14 +70,48 @@ function Write-Step {
     Add-Content -Path $LogFile -Value $line -Encoding utf8
 }
 
-function Invoke-Gtaf {
-    <# Run one gtaf subcommand, log it, and return its exit code. #>
-    param([string[]]$Arguments, [string]$Label)
-    Write-Step "  > gtaf $($Arguments -join ' ')"
-    & $Python -m gtaf @Arguments
+function Write-Detail {
+    <# A command's own output line, kept in the log beside the step that produced it. #>
+    param([string]$Message)
+    $line = "      $Message"
+    Write-Host $line
+    Add-Content -Path $LogFile -Value $line -Encoding utf8
+}
+
+function Invoke-Captured {
+    <#
+        Run one external command, send everything it printed to the log, and return its exit code and nothing
+        else. `& $exe @args` puts the command's output objects on this function's pipeline, so `return $code`
+        after it returns an ARRAY (the printed table, then the int) and every `$code -ne 0` test downstream is
+        true. Capturing the output first is the whole point of this function (measured: the sequence stopped at
+        step 1 with "refetch-bodies exited source cached stale ... 0").
+    #>
+    param([string[]]$Command, [string]$Label)
+    Write-Step "  > $($Command -join ' ')"
+    $exe = $Command[0]
+    $rest = @()
+    if ($Command.Length -gt 1) { $rest = $Command[1..($Command.Length - 1)] }
+    $output = & $exe @rest 2>&1
     $code = $LASTEXITCODE
+    if ($null -eq $code) { $code = 0 }
+    foreach ($line in @($output)) { if ($null -ne $line) { Write-Detail "$line" } }
     Write-Step "  < $Label exit $code"
-    return $code
+    return [int]$code
+}
+
+function Invoke-Gtaf {
+    <# Run one gtaf subcommand; its output goes to the log, its exit code comes back alone. #>
+    param([string[]]$Arguments, [string]$Label)
+    return Invoke-Captured -Command (@($Python, "-m", "gtaf") + $Arguments) -Label $Label
+}
+
+function Test-CacheSingleVersion {
+    <# True when no body in the distribution carries a version other than the expected one (0 stale passes). #>
+    param([hashtable]$Versions, [string]$Expected)
+    foreach ($key in $Versions.Keys) {
+        if ($key -ne $Expected -and $Versions[$key] -gt 0) { return $false }
+    }
+    return $true
 }
 
 function Get-CacheVersions {
@@ -89,6 +128,48 @@ function Get-CacheVersions {
     return $counts
 }
 
+# --- Self-test: the step plumbing only, no database and no network ---------------------------------
+if ($SelfTest) {
+    Write-Step "self-test: step plumbing only (no database, no network, no walk)"
+    $ok = $true
+
+    $tableExitZero = Invoke-Captured -Label "selftest table exit 0" -Command @(
+        $Python, "-c", "print('source  cached  stale'); print('formula  8  0'); raise SystemExit(0)"
+    )
+    if ($tableExitZero -isnot [int]) {
+        Write-Step "FAIL: a step that printed a table returned an array, not an exit code"
+        $ok = $false
+    }
+    if ($tableExitZero -ne 0) {
+        Write-Step "FAIL: a step that printed a table and exited 0 returned $tableExitZero"
+        $ok = $false
+    }
+
+    $tableExitThree = Invoke-Captured -Label "selftest table exit 3" -Command @(
+        $Python, "-c", "print('source  cached  stale'); print('boom'); raise SystemExit(3)"
+    )
+    if ($tableExitThree -ne 3) {
+        Write-Step "FAIL: a step that printed a table and exited 3 returned $tableExitThree"
+        $ok = $false
+    }
+
+    if (-not (Test-CacheSingleVersion -Versions @{ "2" = 333 } -Expected "2")) {
+        Write-Step "FAIL: a single-version cache with 0 stale was not accepted"
+        $ok = $false
+    }
+    if (Test-CacheSingleVersion -Versions @{ "2" = 300; "unknown" = 33 } -Expected "2") {
+        Write-Step "FAIL: a mixed cache was accepted"
+        $ok = $false
+    }
+
+    if ($ok) {
+        Write-Step "self-test PASS: output stays out of the return value, a printed table with exit 0 continues, 0 stale passes"
+        exit 0
+    }
+    Write-Step "self-test FAIL"
+    exit 1
+}
+
 $started = Get-Date
 $extractorVersion = (& $Python -c "from gtaf.domain.web import EXTRACTOR_VERSION; print(EXTRACTOR_VERSION)").Trim()
 Write-Step "SPEC-023 backfill sequence starting (delay ${Delay}s, $MaxRequests requests/run, window from $Start, extractor v$extractorVersion)"
@@ -97,6 +178,7 @@ Write-Step "Only writer: the GTAF daily collection and validation tasks are disa
 # --- Step 1: the cache must be single-version before any walk starts -------------------------------
 Write-Step "step 1/5 - re-fetch cached bodies at the current extractor version (FR-13.2)"
 $iteration = 0
+$previousStale = $null
 while ($true) {
     $iteration++
     if ($iteration -gt 5) {
@@ -108,10 +190,15 @@ while ($true) {
     Write-Step "  cache: $summary"
     $stale = 0
     foreach ($key in $versions.Keys) { if ($key -ne $extractorVersion) { $stale += $versions[$key] } }
-    if ($stale -eq 0) {
-        Write-Step "  cache is single-version (v$extractorVersion); the body pass may run"
+    if (Test-CacheSingleVersion -Versions $versions -Expected $extractorVersion) {
+        Write-Step "  cache is single-version (v$extractorVersion, 0 stale); the body pass may run"
         break
     }
+    if ($null -ne $previousStale -and $stale -ge $previousStale) {
+        Write-Step "STOP: $stale bodies still carry an older version and the last pass replaced none"
+        exit 1
+    }
+    $previousStale = $stale
     $code = Invoke-Gtaf -Arguments @("ingest-web", "--refetch-bodies", "--delay", "$Delay", "--bodies-limit", "400") -Label "refetch-bodies"
     if ($code -ne 0) {
         Write-Step "STOP: refetch-bodies exited $code; the walks must not start on a mixed cache"
