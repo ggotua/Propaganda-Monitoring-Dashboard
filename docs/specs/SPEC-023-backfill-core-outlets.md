@@ -265,6 +265,7 @@ every row is still uncached).
 | FR-13 single-version cache | `EXTRACTOR_VERSION` in `domain/web.py`; `.ver` sidecar written by `WebBodyCache`; the re-fetch guarded by the `publication_topics` lookup |
 | FR-14 before/after measurement | an offline harness over saved HTML + `docs/WEB-BODY-EXTRACT.md` |
 | FR-15 stall rule (§10) | `_ProgressGuard` + `NO_PROGRESS_STOP = 5` in `application/backfill.py`; `stalled_reason` in the cursor JSON, `ingest.source_stalled`, and the runner skipping a stalled outlet |
+| FR-16 Imedi sitemap route (§10.1) | `imedi-sitemap-route` mechanism in `application/backfill.py`: one sitemap snapshot into `data/raw/imedi-sitemap/` (git-ignored, sha256 sidecar), then one request per article id; the date from the page's own stamp (`parse_imedi_stamp` in `domain/web.py`, `KA_MONTHS`, minute precision, Tbilisi local); its own cursor `imedi-sitemap-route.json`; FR-15 with the same `_ProgressGuard` |
 
 ## 6. Logging
 
@@ -572,6 +573,180 @@ With FR-15 in place the same run costs **6 requests** and records
 4. **Date archives** (`/ge/date/<day>`): no such link exists anywhere in the listing, the sitemap or robots.txt —
    nothing to measure yet, and Rustavi 2's `*/date/*` precedent does not transfer without evidence.
 
-Nothing in this section is approved for implementation. FR-15 only stops the walk honestly; reaching October from this
-outlet is new work with its own FR and George's decision on the date source.
+Nothing in *this* section is approved for implementation, and the routes above stay as measured on the morning of
+2026-12-06. **Later the same day §10.1 chooses route 1 and records it as FR-16**, approved by George under the
+sampling condition the amendment states: the article page was measured to carry its own visible stamp, so option (a)
+is the answer and (b) `lastmod` and (c) id calibration are rejected. FR-15 only stops the archive walk honestly;
+reaching October from this outlet is the new route in §10.1.
+
+### Amendment 10.1 (2026-12-06, pre-approved by George under two conditions): FR-16 — the Imedi sitemap route
+
+George's instruction in session on 2026-12-06: *"pre-approves a SPEC-023 amendment for an Imedi route (sitemap
+snapshot → article page → visible date + body, 2 s, FR-15 stop rule) ON CONDITION that the date element is found on
+at least 9 of 10 sampled pages AND agrees with the card date on every overlapping id. If the condition fails, stop
+and report."*
+
+Both conditions were measured against the live site the same day and **both hold** (evidence in 10.1.2), so FR-16
+is recorded here as **approved by George under that condition**. It converts §10's route 1 ("awaiting George") into
+the chosen route: option **(a)**, read the article page — because the article page *does* carry the date, as a
+visible stamp rather than a meta tag. That corrects nothing in A2: A2 said the article pages carry no
+*machine-readable* date, which is why the archive walk used the card stamp; it never said the page has no date.
+§2's Ask-First boundary ("switching Imedi back to article pages … is a new decision") is thereby taken.
+
+#### FR-16
+
+- **FR-16** WHEN the Imedi sitemap route runs THE SYSTEM SHALL take **one** snapshot of
+  `https://imedi.ge/sitemap.xml` at the start of the run, save it raw under `data/raw/imedi-sitemap/` with its fetch
+  time, byte count, article-url count, id range and sha256 beside it, and walk the sitemap's article ids downwards
+  at the mandated ≥ 2 s delay, requesting each article page once, taking that page's publication date, and storing
+  the publication with that date and its body.
+
+- **FR-16.1 Date source.** *(This is the date element the sampling was conditioned on.)* The article page carries
+  its own stamp twice, and only twice, on every real article measured:
+
+  ```html
+  <span class="text-xs leading-4 font-semibold text-ink-200">… უკან 05 ოქტომბერი 2026, 21:26 …</span>
+  …
+  {\"publishedAt\":\"05 ოქტომბერი 2026, 21:26\",\"locale\":\"ka\"}   (inside the page's own Next.js payload)
+  ```
+
+  The stamp is `დდ <full Georgian month> yyyy, HH:MM` — the same shape as the archive card's — read as **Tbilisi
+  local time** (D-012) at **minute precision** (the page carries no seconds) and stored as the UTC-naive
+  `published_at` the pipeline uses, through the existing `KA_MONTHS` table. `lastmod` is **never** the date: it is a
+  modification stamp (measured below, §10 route 1, and again here: id 481297's `lastmod` is 2 minutes *after* its
+  own published stamp; id 483456's is a day and an hour after). When the payload and the visible byline both carry a
+  stamp and the two **disagree**, the publication SHALL be stored with `published_at = NULL` and counted `undated`
+  (FR-9) — never one of the two by preference.
+
+- **FR-16.2 An absent id is a gap, not an article.** Imedi answers an id it no longer serves with HTTP **200** and
+  the template `სიახლე ვერ მოიძებნა` ("news not found"), which carries no `publishedAt` and no prose. Such an id
+  SHALL be counted in `gaps`, SHALL store no row, and SHALL NOT be counted `undated`: it is a hole in the id space
+  exactly like a 404 on the two other id walks, and it neither resets nor extends FR-3's grace counter.
+
+
+- **FR-16.3 One request is also the body.** The page read for the date is the page FR-8 needs for text, so the walk
+  SHALL store the excerpt through `store_article` and cache the full body through the single-version cache, and
+  SHALL record `with_text` and `fetched` (FR-6). This is the first route that gives Imedi dated rows *and* their
+  prose; the ~4,100 rows the archive walk already stored stay card-only until the shared body pass reaches them (A5
+  forbids re-dating, not re-reading text).
+
+- **FR-16.4 Bounds and politeness unchanged.** One snapshot request plus one request per article against the same
+  `--max-requests` cap (400 in the runner), the same 2 s fetcher, robots.txt answered per request (SPEC-020 FR-5),
+  a 403/429 ending the run, no other route and no retry through another mechanism.
+
+- **FR-16.5 FR-15 applies unchanged.** `NO_PROGRESS_STOP = 5`, seeded from this cursor's `oldest_date`; a sitemap
+  walk that keeps serving ids this corpus already holds and no earlier day records `stalled_reason` and is never
+  `complete`. The two Imedi routes keep **separate cursors** — `imedi.json` (archive pages) and
+  `imedi-sitemap-route.json` (this one) — so neither resumes in the other's position space.
+
+- **FR-16.6 `coverage_from`** is the earliest date this route actually stored, and each run reports the sitemap's
+  own url count and id range from the snapshot it took, so a shrinking tail is visible in the evidence rather than
+  inferred.
+
+#### 10.1.1 Examples
+
+| # (FR) | Given | Then | Test |
+|---|---|---|---|
+| E33 (FR-16.1) | a saved Imedi article page whose payload and byline both say `05 ოქტომბერი 2026, 21:26` | `published_at` is `2026-10-05 17:26` UTC-naive, minute precision, and every one of the twelve Georgian month names parses | `test_fr16_visible_stamp_parsed_for_every_georgian_month` |
+| E34 (FR-16.1) | a page whose payload says 21:26 and whose byline says 22:26 | the date is NULL and the publication is counted `undated`; nothing is guessed | `test_fr16_disagreeing_stamp_is_undated_never_a_choice` |
+| E35 (FR-16.2) | an id that answers 200 with the `სიახლე ვერ მოიძებნა` template | no row is stored, the id counts as a `gap`, and the walk continues | `test_fr16_not_found_id_is_a_gap_and_stores_no_row` |
+| E36 (FR-16.3) | a sitemap of two ids whose pages carry dates and prose | two requests store two dated publications with text, and the body cache holds each full body | `test_fr16_one_request_stores_date_and_body` |
+| E37 (FR-16) | the same sitemap walked across three capped runs | the snapshot is written once, the later runs recognise it by sha256 instead of writing a duplicate, and each resumes at the next id | `test_fr16_snapshot_written_once_and_resumed_by_id` |
+| E38 (FR-16.5) | a sitemap whose ids keep answering pages this corpus already holds, no earlier day | the walk stops after `K` ids with `stalled_reason` and `complete` false | `test_fr16_sitemap_walk_stalls_instead_of_walking_forever` |
+| E39 (FR-16.1, FR-16.6) | a sitemap whose `lastmod` is months away from every page's own stamp | every stored date is the page's own stamp; `coverage_from` is the earliest stored day | `test_fr16_lastmod_is_never_the_date` |
+| E40 (FR-16.4) | a 403 on one of the sitemap's article ids | the run stops, reports the block, and leaves the cursor over that id | `test_fr16_block_stops_the_walk_and_keeps_the_cursor` |
+| E41 (FR-16.5) | the new route requested for another outlet, and Imedi's default requested with no mechanism | the request is refused before a single request; Imedi's default is still the archive walk, with its own cursor file | `test_fr16_route_is_selected_explicitly_and_refused_for_another_outlet` |
+
+
+#### 10.1.2 The evidence the condition was judged on
+
+Read-only, 2026-12-06 13:44–14:05 UTC, at the 2 s floor, no database write, no cursor touched: **1** sitemap request,
+**4** archive pages (199–202) and **16** article pages — 21 requests. Probes: `.tmp/imedi_article_date.py`,
+`.tmp/imedi_card_vs_page.py`, `.tmp/imedi_context.py`, `.tmp/imedi_published_at.py`,
+`.tmp/imedi_date_occurrences.py`, `.tmp/imedi_extraction.py` (not committed); the HTML they saved is under
+`.tmp/imedi-probe2/` (not committed). The snapshot itself is `data/raw/imedi-sitemap/imedi-sitemap-2026-12-06T1344Z.xml`
+plus its `.json` sidecar — git-ignored, as `data/raw/` is:
+
+| Field | Value |
+|---|---|
+| fetched at | **2026-12-06T13:44:02Z** |
+| bytes | 1,590,052 |
+| `<url>` entries | 5,013 |
+| article urls (path `/ge/`, numeric id) | 5,000 |
+| article ids | **476,269 … 485,817** |
+| `<lastmod>` range | 2026-10-05T19:43:51.874Z … 2026-12-06T13:37:00.199Z (5,013 values) |
+| sha256 | recorded in the sidecar; a re-run with the same bytes reuses the file instead of writing a second 1.6 MB copy |
+
+**Condition 1 — the date element on at least 9 of 10 sampled pages.** Ten ids spread evenly across the sitemap's
+own date order, one page request each:
+
+| id | sitemap `lastmod` | the page's own stamp |
+|---|---|---|
+| 476,269 | 2026-10-05 19:43 | `05 ოქტომბერი 2026, 21:26` |
+| 481,297 | 2026-11-07 13:49 | `07 ნოემბერი 2026, 17:47` |
+| 481,870 | 2026-11-11 10:08 | `11 ნოემბერი 2026, 14:08` |
+| 482,398 | 2026-11-15 07:34 | **none** — HTTP 200 serving `სიახლე ვერ მოიძებნა` ("news not found"), title tag included |
+| 483,004 | 2026-11-18 14:27 | `18 ნოემბერი 2026, 18:27` |
+| 483,456 | 2026-11-22 11:59 | `21 ნოემბერი 2026, 14:17` |
+| 484,150 | 2026-11-26 07:58 | `26 ნოემბერი 2026, 11:55` |
+| 484,701 | 2026-11-29 18:40 | `29 ნოემბერი 2026, 22:16` |
+| 485,272 | 2026-12-03 04:45 | `03 დეკემბერი 2026, 08:45` |
+| 485,815 | 2026-12-06 13:35 | `06 დეკემბერი 2026, 17:24` |
+
+**9 of 10 carry the stamp, and the tenth is not an article at all** (zero occurrences of `publishedAt`, `<time`,
+`datetime=`, any date, or any prose; its `<title>` is "news not found"). Among pages that *are* articles the count is
+9 of 9. **Condition 1 holds.** The tenth is what produced FR-16.2.
+
+The stamp is the same string in two places on every one of the 15 real pages — the byline
+`<span class="text-xs leading-4 font-semibold text-ink-200">… უკან <stamp> …` and the page payload's
+`"publishedAt":"<stamp>"` — with **identical text in all 15** (`.tmp/imedi-probe2/date-occurrences.txt`), so scoping
+is not a guess: there is exactly one `publishedAt` per page and it names this article, while the other ~12 Georgian
+stamps on the page belong to the "latest news" sidebar.
+
+`lastmod` is *not* that date: across the nine articles it is never earlier than the page's own stamp and is later on
+six (by 2 minutes, 3 minutes, 11 minutes, 24 minutes, 2 h 17 m and **1 day 1 h 42 m** — id 483,456), equal to the
+minute on three. That is the shape of a modification stamp, which is why FR-16.1 forbids using it.
+
+
+**Condition 2 — agrees with the archive card date on every overlapping id.** The sitemap sample shares no id with the
+archive's tail (the wall slid past 2026-11-07 between the 05:02 and 13:00 measurements), so the overlap was
+manufactured the only honest way: read the archive's last real pages (199–202, all four serving the same 21 cards
+dated **2026-11-08**) and then fetch the article page of six of the ids they date:
+
+| id | archive card (UTC-naive, as stored) | article page stamp (Tbilisi) | verdict |
+|---|---|---|---|
+| 481,406 | 2026-11-08 17:23 | `08 ნოემბერი 2026, 21:23` | agrees to the minute |
+| 481,407 | 2026-11-08 17:11 | `08 ნოემბერი 2026, 21:11` | agrees to the minute |
+| 481,408 | 2026-11-08 17:20 | `08 ნოემბერი 2026, 21:20` | agrees to the minute |
+| 481,410 | 2026-11-08 17:37 | `08 ნოემბერი 2026, 21:37` | agrees to the minute |
+| 481,411 | 2026-11-08 17:42 | `08 ნოემბერი 2026, 21:42` | agrees to the minute |
+| 481,417 | 2026-11-08 17:47 | `08 ნოემბერი 2026, 21:47` | agrees to the minute |
+
+**6 of 6 agree**, and the agreement also confirms the offset: the cards' UTC stamps are the pages' local stamps
+minus four hours, exactly D-012's reading. **Condition 2 holds.**
+
+Two more measurements, because FR-16.3 promises body text:
+
+- The article pages carry **no** `BODY_CONTAINER_MARKERS` container, so the shared extractor falls back to the whole
+  page: on the 15 real pages it returned excerpts of **455 … 1,500** characters and bodies of **320 … 2,655**
+  (`.tmp/imedi-probe2/extraction.txt`); the not-found page returned 0 and 0. Text is therefore available from the
+  same request, which is what FR-16.3 relies on — the byline prefix the fallback exposes is already normalised by
+  `dedupe_key`'s `_LEADING_STAMP` rule (measured 2026-11-28 for exactly this outlet).
+- The archive's tail is now **2026-11-08 on pages 199, 200, 201 and 202 alike** (20 dated cards each, all one day) —
+  a day further than the 13:00 measurement in the section above, which is the sliding window continuing to slide
+  while the decision was being taken.
+
+#### 10.1.3 What this amendment does not do
+
+- It does not re-date a stored row (A5), does not touch the archive walk or its cursor, and does not change the
+  nightly `ingest-web` listing path.
+- It does not raise a cap, shorten the delay, or use `lastmod` as a date. At the 2 s floor the full 5,000-id walk is
+  ≈ 5,001 requests ≈ 2.8 hours of wall time, i.e. eight 400-request runs; the chunking is the existing cap, not a
+  new limit.
+- It does not promise 2026-10-01. The route reaches exactly what the snapshot still lists: today's tail is
+  **2026-10-05**, and it drops like the archive's does (§10, consequence 2). Running it soon is what buys October;
+  running it in three weeks buys November.
+- It does not run automatically. Ordering (George, 2026-12-06): the route runs **after the current chained backfill
+  finishes and this branch is merged**, so the machine never has two writers of the same corpus at once.
+
 
