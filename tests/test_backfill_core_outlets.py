@@ -7,6 +7,7 @@ walk is judged on — that it is *resumable*, *bounded*, and never reports succe
 
 from __future__ import annotations
 
+import json
 import logging
 from datetime import date, datetime
 from pathlib import Path
@@ -22,9 +23,12 @@ from gtaf.application.backfill import (
     load_cursor,
 )
 from gtaf.domain.web import (
+    KA_MONTHS,
     HttpBlockedError,
     WebFetchError,
     WebSource,
+    imedi_article_absent,
+    parse_imedi_stamp,
     path_is_forbidden,
     publication_id,
 )
@@ -858,4 +862,298 @@ def test_fr15_undated_article_is_progress_not_stagnation(tmp_path: Path) -> None
     )
 
     assert result.undated == len(entries)
+
+
+# ---------------------------------------------------------- SPEC-023 §10.1 FR-16: the Imedi sitemap route
+#
+# E33-E41. The pages these tests feed the walk are the trimmed real ones under
+# `tests/fixtures/web/imedi-article/` (D-034 §6) plus generated pages that carry only the two things the
+# requirement is about: the byline span and the payload's publishedAt.
+
+IMEDI_SITEMAP_URL = "https://imedi.ge/sitemap.xml"
+FIXTURE_DIR = Path(__file__).parent / "fixtures" / "web" / "imedi-article"
+MONTH_BY_NUMBER = {number: name for name, number in KA_MONTHS.items()}
+SITEMAP_PROSE = (
+    "ეს არის სტატიის ტექსტი, რომელიც შეიცავს მნიშვნელოვან ინფორმაციას დღევანდელი დღისთვის და საკმარისად "
+    "გრძელია იმისთვის, რომ ამონაწერის წესები მას სრულ ტექსტად აღიარებდეს."
+)
+
+
+def imedi_fixture(name: str) -> str:
+    """Return one trimmed real Imedi page (D-034 §6)."""
+    return (FIXTURE_DIR / name).read_text(encoding="utf-8")
+
+
+def imedi_article_page(stamp: str, *, byline: str | None = None, prose: str | None = None) -> str:
+    """Return a page carrying the byline span and the payload stamp, and nothing else worth reading."""
+    visible = stamp if byline is None else byline
+    text = SITEMAP_PROSE if prose is None else prose
+    return (
+        "<title>იმედის სიახლე</title>"
+        f"<div><button>უკან</button>"
+        f'<span class="text-xs leading-4 font-semibold text-ink-200">{visible}</span></div>'
+        f'<div class="article-content"><p>{text}</p></div>'
+        '<script>self.__next_f.push([1,"{\\"publishedAt\\":\\"'
+        + stamp
+        + '\\",\\"locale\\":\\"ka\\"}"])</script>'
+    )
+
+
+def imedi_sitemap(*identifiers: int, lastmod: str = "2017-01-01") -> str:
+    """Return an Imedi-shaped sitemap listing ``/ge/politika/<id>/story`` urls."""
+    urls = "".join(
+        f"<url><loc>https://imedi.ge/ge/politika/{identifier}/story</loc>"
+        f"<lastmod>{lastmod}</lastmod></url>"
+        for identifier in identifiers
+    )
+    return f'<?xml version="1.0" encoding="UTF-8"?><urlset>{urls}</urlset>'
+
+
+def imedi_article_url(identifier: int) -> str:
+    """Return the article URL the sitemap above lists."""
+    return f"https://imedi.ge/ge/politika/{identifier}/story"
+
+
+def run_sitemap_route(
+    tmp_path: Path,
+    fetcher: FakeFetcher,
+    store: RecordingStore,
+    *,
+    max_requests: int = 30,
+    body_cache: WebBodyCache | None = None,
+) -> object:
+    """Run the Imedi sitemap route over canned pages.
+
+    The cursor and the snapshot directory are both under ``tmp_path``, so a test can read either back.
+    """
+    return backfill_source(
+        source("imedi", "https://imedi.ge"),
+        fetcher,
+        store,
+        start=START,
+        max_requests=max_requests,
+        cursor_path=cursor_file(tmp_path, "imedi-sitemap-route"),
+        now=MOMENT,
+        body_cache=body_cache,
+        mechanism="imedi-sitemap-route",
+        snapshot_dir=tmp_path / "raw",
+    )
+
+
+def test_fr16_visible_stamp_parsed_for_every_georgian_month() -> None:
+    """E33 (FR-16.1): the page's own stamp parses for all twelve months, at minute precision, Tbilisi local."""
+    for number, name in MONTH_BY_NUMBER.items():
+        page = imedi_article_page(f"05 {name} 2026, 21:26")
+        assert parse_imedi_stamp(page) == datetime(2026, number, 5, 17, 26), name
+
+    october = imedi_fixture("imedi-article-2026-10-05.html")
+    assert parse_imedi_stamp(october) == datetime(2026, 10, 5, 17, 26)
+    november = imedi_fixture("imedi-article-2026-11-08.html")
+    assert parse_imedi_stamp(november) == datetime(2026, 11, 8, 17, 47)
+    december = imedi_fixture("imedi-article-2026-12-06.html")
+    assert parse_imedi_stamp(december) == datetime(2026, 12, 6, 13, 24)
+
+
+def test_fr16_not_found_template_has_no_stamp_and_is_recognised() -> None:
+    """E35's premise: the 200 "news not found" page carries no stamp and is named as absent."""
+    absent = imedi_fixture("imedi-not-found.html")
+    assert parse_imedi_stamp(absent) is None
+    assert imedi_article_absent(absent) is True
+    assert imedi_article_absent(imedi_fixture("imedi-article-2026-10-05.html")) is False
+
+
+def test_fr16_one_request_stores_date_and_body(tmp_path: Path) -> None:
+    """E36 (FR-16.3): one request per article stores its date, its excerpt and its full body."""
+    cache = WebBodyCache(tmp_path / "web-body")
+    pages = {
+        IMEDI_SITEMAP_URL: imedi_sitemap(5003, 5004),
+        imedi_article_url(5004): imedi_fixture("imedi-article-2026-11-08.html"),
+        imedi_article_url(5003): imedi_fixture("imedi-article-2026-10-05.html"),
+    }
+    fetcher = FakeFetcher(pages=pages)
+    store = RecordingStore()
+
+    result = run_sitemap_route(tmp_path, fetcher, store, body_cache=cache)
+
+    # One snapshot request, then exactly one request per publication — no second fetch for the body.
+    assert fetcher.get_calls == [
+        IMEDI_SITEMAP_URL,
+        imedi_article_url(5004),
+        imedi_article_url(5003),
+    ]
+    assert [row[4] for row in store.rows] == [
+        datetime(2026, 11, 8, 17, 47),
+        datetime(2026, 10, 5, 17, 26),
+    ]
+    assert result.stored == 2
+    assert result.with_text == 2
+    assert result.earliest == date(2026, 10, 5)
+    assert result.complete is True
+    assert store.coverage_from() == date(2026, 10, 5)
+    for identifier in (5004, 5003):
+        cached = cache.read(publication_id("imedi", imedi_article_url(identifier)))
+        assert cached is not None and "სტატიის ტექსტი" in cached
+
+
+def test_fr16_lastmod_is_never_the_date(tmp_path: Path) -> None:
+    """E39 (FR-16.1, FR-16.6): a stale sitemap lastmod does not become a publication date."""
+    pages = {
+        IMEDI_SITEMAP_URL: imedi_sitemap(5005, lastmod="2017-05-04"),
+        imedi_article_url(5005): imedi_fixture("imedi-article-2026-12-06.html"),
+    }
+    store = RecordingStore()
+
+    result = run_sitemap_route(tmp_path, FakeFetcher(pages=pages), store)
+
+    assert store.rows[0][4] == datetime(2026, 12, 6, 13, 24)
+    assert result.earliest == date(2026, 12, 6)
+    assert result.complete is True
+
+
+def test_fr16_disagreeing_stamp_is_undated_never_a_choice(tmp_path: Path) -> None:
+    """E34 (FR-16.1): payload and visible byline disagreeing leaves the date NULL and counts it undated."""
+    page = imedi_article_page("08 ნოემბერი 2026, 21:26", byline="08 ნოემბერი 2026, 22:26")
+    pages = {IMEDI_SITEMAP_URL: imedi_sitemap(5006), imedi_article_url(5006): page}
+    store = RecordingStore()
+
+    result = run_sitemap_route(tmp_path, FakeFetcher(pages=pages), store)
+
+    assert parse_imedi_stamp(page) is None
+    assert len(store.rows) == 1  # the publication is stored
+    assert store.rows[0][4] is None  # with no date, rather than one of the two
+    assert result.undated == 1
+    assert result.earliest is None
+
+
+def test_fr16_not_found_id_is_a_gap_and_stores_no_row(tmp_path: Path) -> None:
+    """E35 (FR-16.2): an id serving the 200 "news not found" template is a hole, not an undated article."""
+    pages = {
+        IMEDI_SITEMAP_URL: imedi_sitemap(5007, 5008),
+        imedi_article_url(5008): imedi_fixture("imedi-not-found.html"),
+        imedi_article_url(5007): imedi_fixture("imedi-article-2026-10-05.html"),
+    }
+    store = RecordingStore()
+
+    result = run_sitemap_route(tmp_path, FakeFetcher(pages=pages), store)
+
+    assert result.gaps == 1
+    assert result.undated == 0
+    assert len(store.rows) == 1
+    assert store.rows[0][2] == imedi_article_url(5007)
+    assert result.complete is True
+
+
+def test_fr16_snapshot_written_once_and_resumed_by_id(tmp_path: Path) -> None:
+    """E37 (FR-16): the snapshot is saved once with its evidence, and a second run resumes by id, not by page."""
+    pages = {
+        IMEDI_SITEMAP_URL: imedi_sitemap(5010, 5011, 5012),
+        imedi_article_url(5010): imedi_article_page("10 ნოემბერი 2026, 10:00"),
+        imedi_article_url(5011): imedi_article_page("11 ნოემბერი 2026, 10:00"),
+        imedi_article_url(5012): imedi_article_page("12 ნოემბერი 2026, 10:00"),
+    }
+    fetcher = FakeFetcher(pages=pages)
+    store = RecordingStore()
+
+    first = run_sitemap_route(tmp_path, fetcher, store, max_requests=2)
+    assert first.complete is False
+    snapshots = sorted((tmp_path / "raw").glob("*.xml"))
+    assert len(snapshots) == 1
+    sidecar = json.loads(snapshots[0].with_suffix(".json").read_text(encoding="utf-8"))
+    assert sidecar["article_ids"] == 3
+    assert sidecar["id_min"] == 5010 and sidecar["id_max"] == 5012
+    assert sidecar["sha256"] and sidecar["fetched_at_utc"]
+
+    second = run_sitemap_route(tmp_path, fetcher, store, max_requests=2)
+    # Same bytes: the file is reused rather than written a second time, and the walk resumes at the next id.
+    assert len(sorted((tmp_path / "raw").glob("*.xml"))) == 1
+    assert fetcher.get_calls.count(IMEDI_SITEMAP_URL) == 2  # one snapshot read per run
+    assert imedi_article_url(5011) in fetcher.get_calls
+    assert second.complete is False
+
+    third = run_sitemap_route(tmp_path, fetcher, store)
+    assert third.complete is True
+    assert third.earliest == date(2026, 11, 10)
+
+
+def test_fr16_sitemap_walk_stalls_instead_of_walking_forever(tmp_path: Path) -> None:
+    """E38 (FR-16.5): ids that keep producing prose this corpus already holds stall the walk, not 'complete'."""
+    identifiers = list(range(5100, 5140))
+    pages = {IMEDI_SITEMAP_URL: imedi_sitemap(*identifiers)}
+    for identifier in identifiers:
+        pages[imedi_article_url(identifier)] = imedi_article_page("08 ნოემბერი 2026, 10:00")
+    store = RecordingStore(dedupe=True)
+
+    result = run_sitemap_route(tmp_path, FakeFetcher(pages=pages), store, max_requests=40)
+
+    assert result.stalled_reason is not None
+    assert "no progress" in result.stalled_reason
+    assert result.complete is False
+    # One snapshot, one publication, then K repeats: the cap was never reached.
+    assert result.requests == 1 + 1 + NO_PROGRESS_STOP
+    assert result.next_position == 5100 + len(identifiers) - 1 - (1 + NO_PROGRESS_STOP)
+
+
+def test_fr16_route_is_selected_explicitly_and_refused_for_another_outlet(tmp_path: Path) -> None:
+    """E37 (FR-16.5): the two Imedi routes keep separate cursors, and the new one is never another outlet's."""
+    pages = {
+        IMEDI_SITEMAP_URL: imedi_sitemap(5020),
+        imedi_article_url(5020): imedi_article_page("01 დეკემბერი 2026, 09:00"),
+    }
+
+    sitemap_run = run_sitemap_route(tmp_path, FakeFetcher(pages=pages), RecordingStore())
+    assert sitemap_run.mechanism == "imedi-sitemap-route"
+    assert cursor_file(tmp_path, "imedi-sitemap-route").exists()
+    assert not cursor_file(tmp_path, "imedi").exists()
+
+    default_run = backfill_source(
+        source("imedi", "https://imedi.ge"),
+        FakeFetcher(pages={}),
+        RecordingStore(),
+        start=START,
+        max_requests=1,
+        cursor_path=cursor_file(tmp_path, "imedi"),
+        now=MOMENT,
+    )
+    assert default_run.mechanism == "imedi-archive-pages"
+    assert cursor_file(tmp_path, "imedi").exists()
+
+    refused = backfill_source(
+        source("tvpirveli", "https://tvpirveli.ge", link_pattern=r"/ka/"),
+        FakeFetcher(pages={}),
+        RecordingStore(),
+        start=START,
+        max_requests=1,
+        cursor_path=cursor_file(tmp_path, "tvpirveli"),
+        now=MOMENT,
+        mechanism="imedi-sitemap-route",
+    )
+    assert refused.refused_reason is not None
+    assert refused.requests == 0
+
+
+def test_fr16_block_stops_the_walk_and_keeps_the_cursor(tmp_path: Path) -> None:
+    """E36's block case (FR-10, FR-16.4): a 403 ends the run over the id that was blocked."""
+    pages = {
+        IMEDI_SITEMAP_URL: imedi_sitemap(5030, 5031),
+        imedi_article_url(5031): imedi_article_page("05 დეკემბერი 2026, 12:00"),
+    }
+    fetcher = FakeFetcher(
+        pages=pages,
+        raise_on={imedi_article_url(5030): HttpBlockedError("HTTP 403", status=403)},
+    )
+
+    result = run_sitemap_route(tmp_path, fetcher, RecordingStore())
+
+    assert result.stopped is True
+    assert result.complete is False
+    assert result.next_position == 5030
+    assert (
+        load_cursor(
+            cursor_file(tmp_path, "imedi-sitemap-route"),
+            source_id="imedi-sitemap-route",
+            default_position=0,
+        ).next_position
+        == 5030
+    )
+
     assert result.stalled_reason is None
