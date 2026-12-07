@@ -44,6 +44,7 @@ from gtaf.application.backfill import (
     BackfillProgress,
     backfill_source,
     cursor_file,
+    cursor_name,
 )
 from gtaf.application.collect import (
     ClientBlockedError,
@@ -474,6 +475,14 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_GRACE_STOP,
         help="consecutive articles older than --start that end a --backfill walk (SPEC-023 FR-3)",
+    )
+    ingest.add_argument(
+        "--mechanism",
+        default=None,
+        help=(
+            "explicit walk for --backfill when an outlet has more than one (SPEC-023 FR-16, e.g. "
+            "imedi-sitemap-route); default is the outlet's own"
+        ),
     )
     ingest.add_argument(
         "--refetch-bodies",
@@ -2112,6 +2121,7 @@ def _run_backfill(
     cursor_dir: Path,
     store: DuckDBRepository,
     grace_stop: int = DEFAULT_GRACE_STOP,
+    mechanism: str | None = None,
     body_cache: WebBodyCache | None = None,
     logger: logging.Logger | None = None,
 ) -> int:
@@ -2125,6 +2135,7 @@ def _run_backfill(
         cursor_dir: Directory holding resumable cursors.
         store: Publication persistence.
         grace_stop: Consecutive old articles that end the walk (SPEC-023 FR-3).
+        mechanism: Explicit walk when an outlet has more than one (SPEC-023 FR-16).
         body_cache: Cache that keeps each walked article's prose (SPEC-023 FR-8).
         logger: Structured logger for the ``ingest.*`` events (SPEC-023 FR-11).
 
@@ -2151,11 +2162,12 @@ def _run_backfill(
         store,
         start=date.fromisoformat(start) if start else DEFAULT_COVERAGE_START,
         max_requests=max_requests if max_requests is not None else DEFAULT_MAX_PAGES,
-        cursor_path=cursor_file(cursor_dir, source.source_id),
+        cursor_path=cursor_file(cursor_dir, cursor_name(source.source_id, mechanism)),
         body_cache=body_cache,
         grace_stop=grace_stop,
         logger=logger,
         on_progress=_print_backfill_progress,
+        mechanism=mechanism,
     )
 
     if result.refused_reason is not None:
@@ -2213,6 +2225,7 @@ def _cmd_ingest_web(
     max_requests: int | None = None,
     cursor_dir: Path = Path("data/backfill"),
     grace_stop: int = DEFAULT_GRACE_STOP,
+    mechanism: str | None = None,
     refetch: bool = False,
     log_dir: Path = Path("logs"),
 ) -> int:
@@ -2234,6 +2247,7 @@ def _cmd_ingest_web(
         max_requests: Hard cap on requests for a ``backfill`` run (FR-10).
         cursor_dir: Directory holding resumable backfill cursors.
         grace_stop: Consecutive old articles that end a ``backfill`` walk (SPEC-023 FR-3).
+        mechanism: Explicit walk when an outlet has more than one (SPEC-023 FR-16).
         refetch: Replace cached bodies whose extractor version is not current (SPEC-023 FR-13).
         log_dir: Directory for the JSON log the walks write their ``ingest.*`` events to.
 
@@ -2258,6 +2272,7 @@ def _cmd_ingest_web(
                 cursor_dir=cursor_dir,
                 store=repo,
                 grace_stop=grace_stop,
+                mechanism=mechanism,
                 body_cache=WebBodyCache(BODY_CACHE_ROOT),
                 logger=setup_logging(log_dir),
             )
@@ -3120,6 +3135,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_requests=args.max_requests,
                 cursor_dir=args.cursor_dir,
                 grace_stop=args.grace_stop,
+                mechanism=args.mechanism,
                 refetch=args.refetch_bodies,
                 log_dir=args.log_dir,
             )

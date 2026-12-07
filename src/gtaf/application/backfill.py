@@ -17,6 +17,7 @@ route.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from collections.abc import Callable, Iterable
@@ -51,12 +52,15 @@ from gtaf.domain.web import (
     formula_load_more_url,
     gpb_feed_url,
     imedi_archive_url,
+    imedi_article_absent,
+    imedi_sitemap_url,
     looks_like_article,
     numbered_article_urls,
     parse_article_date,
     parse_formula_cards,
     parse_gpb_feed,
     parse_imedi_cards,
+    parse_imedi_stamp,
     parse_sitemap,
     path_is_forbidden,
     postv_article_url,
@@ -105,6 +109,16 @@ MECHANISMS = {
     "rustavi2": "rustavi2-id-walk",
 }
 
+# A second mechanism for one outlet (SPEC-023 FR-16). Imedi's archive walk cannot pass page 199, so the outlet also
+# has a route over its own `sitemap.xml` that reads each article page for the date and the body. It is never the
+# default: an explicit request selects it, so the nightly chain keeps walking the archive and no existing cursor
+# changes meaning.
+EXTRA_MECHANISMS = {"imedi-sitemap-route": "imedi"}
+
+# Where an Imedi sitemap snapshot is kept (SPEC-023 FR-16). Under `data/raw/`, which `.gitignore` excludes: the file
+# is 1.6 MB of someone else's XML and the sidecar is the evidence that matters.
+IMEDI_SITEMAP_SNAPSHOT_DIR = Path("data/raw/imedi-sitemap")
+
 # First position of each walk when no cursor exists yet. ``0`` is "not started" for the two id walks: neither
 # has a known start id until it has read the site (the sitemap head, or the listing head).
 START_POSITIONS = {
@@ -112,6 +126,7 @@ START_POSITIONS = {
     "formula-load-more": FORMULA_BACKFILL_START_ROW,
     "gpb-feed": 0,
     "imedi-archive-pages": 1,
+    "imedi-sitemap-route": 0,
     "tvpirveli-id-walk": 0,
     "rustavi2-id-walk": 0,
 }
@@ -413,8 +428,10 @@ def backfill_source(
     grace_stop: int = DEFAULT_GRACE_STOP,
     logger: logging.Logger | None = None,
     on_progress: Callable[[BackfillProgress], None] | None = None,
+    mechanism: str | None = None,
+    snapshot_dir: Path = IMEDI_SITEMAP_SNAPSHOT_DIR,
 ) -> BackfillResult:
-    """Walk one source back to ``start`` with a hard cap on requests (FR-8, FR-10; SPEC-023 FR-1).
+    """Walk one source back to ``start`` with a hard cap on requests (FR-8, FR-10; SPEC-023 FR-1, FR-16).
 
     Args:
         source: Configured source; its ``source_id`` selects the mechanism.
@@ -428,6 +445,9 @@ def backfill_source(
         grace_stop: Consecutive dated articles older than ``start`` that end a walk (SPEC-023 FR-3).
         logger: Structured logger; None logs nothing (the walk still runs).
         on_progress: Called at each checkpoint with the run's position (SPEC-023 FR-11); None reports nothing.
+        mechanism: An explicit walk to run instead of the outlet's default (SPEC-023 FR-16). Only a walk that is
+            registered for this outlet is accepted, so a typo cannot crawl the wrong site.
+        snapshot_dir: Where the Imedi sitemap route keeps its snapshots (FR-16); unused by the other walks.
 
     Returns:
         Counts and status for the run.
@@ -437,16 +457,17 @@ def backfill_source(
         wrong outlet. A Formula robots.txt change halts the walk and asks George (FR-12); another outlet's change
         is honoured and logged.
 
-        Imedi's walk requests **cards only** (SPEC-023 A2), so it discovers publications without reading a body:
-        its ``fetched`` count stays 0, and therefore its yield is None. Recording 0 % there would read as "this
-        outlet has no text", which is not what happened — the bodies arrive through the shared body pass.
+        Imedi's archive walk requests **cards only** (SPEC-023 A2), so it discovers publications without reading a
+        body: its ``fetched`` count stays 0, and therefore its yield is None. Recording 0 % there would read as
+        "this outlet has no text", which is not what happened — the bodies arrive through the shared body pass.
+        Its second route (FR-16) does read the article page, so it does produce text.
 
-        Only the three SPEC-023 walks checkpoint mid-run: they are the ones still in flight, and the ones that
+        Only the four SPEC-023 walks checkpoint mid-run: they are the ones still in flight, and the ones that
         spend a cap over more than ten minutes. The three SPEC-020 walks are complete and persist their cursor
         when the run ends, which is all FR-6 asks of them.
     """
-    mechanism = MECHANISMS.get(source.source_id)
-    if mechanism is None:
+    resolved = _resolve_mechanism(source.source_id, mechanism)
+    if resolved is None:
         if logger is not None:
             log_event(
                 logger,
@@ -455,7 +476,15 @@ def backfill_source(
                 source_id=source.source_id,
                 reason="no backfill mechanism",
             )
-        return BackfillResult(source_id=source.source_id, refused_reason="no backfill mechanism")
+        return BackfillResult(
+            source_id=source.source_id,
+            refused_reason=(
+                "no backfill mechanism"
+                if mechanism is None
+                else f"no such backfill mechanism for this source ({mechanism})"
+            ),
+        )
+    mechanism = resolved
 
     robots_changed, robots_action = _robots_gate(source, fetcher, store)
     if logger is not None and robots_changed:
@@ -475,7 +504,10 @@ def backfill_source(
         )
 
     default_position = START_POSITIONS[mechanism]
-    cursor = load_cursor(cursor_path, source_id=source.source_id, default_position=default_position)
+    # A second route for one outlet keeps its own cursor (FR-16.5): the archive cursor records a page number and
+    # the sitemap cursor an article id, so sharing one file would resume each walk in the other's position space.
+    cursor_key = cursor_name(source.source_id, mechanism)
+    cursor = load_cursor(cursor_path, source_id=cursor_key, default_position=default_position)
     if cursor.complete:
         return BackfillResult(
             source_id=source.source_id,
@@ -507,7 +539,7 @@ def backfill_source(
         save_cursor(
             cursor_path,
             BackfillCursor(
-                source_id=source.source_id,
+                source_id=cursor_key,
                 next_position=next_position,
                 requests_total=cursor.requests_total + counters.requests,
                 oldest_date=reported_oldest,
@@ -526,15 +558,34 @@ def backfill_source(
                 )
             )
 
-    if mechanism in ("imedi-archive-pages", "tvpirveli-id-walk", "rustavi2-id-walk"):
+    if mechanism == "imedi-sitemap-route":
+        # FR-16: the sitemap route reads an article page per id, so it also needs the snapshot directory.
+        guard = _ProgressGuard(oldest=cursor.oldest_date)
+        next_position, complete = _walk_imedi_sitemap(
+            source,
+            fetcher,
+            store,
+            start=start,
+            max_requests=max_requests,
+            position=cursor.next_position,
+            moment=moment,
+            counters=counters,
+            body_cache=body_cache,
+            grace_stop=grace_stop,
+            logger=logger,
+            checkpoint=checkpoint,
+            guard=guard,
+            snapshot_dir=snapshot_dir,
+        )
+    elif mechanism in ("imedi-archive-pages", "tvpirveli-id-walk", "rustavi2-id-walk"):
         new_walk = {
             "imedi-archive-pages": _walk_imedi,
             "tvpirveli-id-walk": _walk_tvpirveli,
             "rustavi2-id-walk": _walk_rustavi2,
         }[mechanism]
-        # FR-15: these three walks descend through a page or an id space the outlet controls, and can be served
-        # the same page again for as long as the cap allows. The guard is seeded with the cursor's oldest day so
-        # a resume cannot mistake the repeat for progress it made this run.
+        # FR-15: these walks descend through a page or an id space the outlet controls, and can be served the same
+        # page again for as long as the cap allows. The guard is seeded with the cursor's oldest day so a resume
+        # cannot mistake the repeat for progress it made this run.
         guard = _ProgressGuard(oldest=cursor.oldest_date)
         next_position, complete = new_walk(
             source,
@@ -572,7 +623,7 @@ def backfill_source(
     if counters.earliest is not None and (oldest is None or counters.earliest < oldest):
         oldest = counters.earliest
     updated = BackfillCursor(
-        source_id=source.source_id,
+        source_id=cursor_key,
         next_position=next_position,
         requests_total=cursor.requests_total + counters.requests,
         oldest_date=oldest,
@@ -669,6 +720,103 @@ def backfill_source(
         yield_pct=yield_pct,
         low_yield=is_low_yield(yield_pct),
     )
+
+
+def _resolve_mechanism(source_id: str, requested: str | None) -> str | None:
+    """Return the walk to run for a source, or None when the request names no walk this source has.
+
+    Args:
+        source_id: Configured source key.
+        requested: An explicitly requested mechanism, or None for the outlet's default.
+
+    Returns:
+        The mechanism name, or None when it does not belong to this source.
+
+    Notes:
+        Two questions are separate: which outlet (``source_id``) and which of its measured mechanisms. Imedi has
+        two (SPEC-023 FR-16) and only one of them is the default, so an explicit request is checked against both
+        tables — a request for another outlet's walk must refuse before a single request is made.
+    """
+    default = MECHANISMS.get(source_id)
+    if requested is None:
+        return default
+    if requested == default or EXTRA_MECHANISMS.get(requested) == source_id:
+        return requested
+    return None
+
+
+def cursor_name(source_id: str, mechanism: str | None = None) -> str:
+    """Return the name of the cursor a run uses (SPEC-023 FR-16.5).
+
+    Args:
+        source_id: Configured source key.
+        mechanism: Explicitly requested mechanism, or None for the outlet's default.
+
+    Returns:
+        The source id for a default walk, or the mechanism's own name for a second route.
+
+    Notes:
+        The cursor's ``source_id`` field is what stops a copied file resuming a walk in the wrong position space,
+        and the two Imedi routes count in different spaces — a page number against an article id. Naming the
+        second route's file after the mechanism keeps one rule for both the walk and the caller that opens the
+        file: ``data/backfill/imedi.json`` and ``data/backfill/imedi-sitemap-route.json``.
+    """
+    resolved = _resolve_mechanism(source_id, mechanism)
+    if resolved is None or resolved == MECHANISMS.get(source_id):
+        return source_id
+    return resolved
+
+
+def save_sitemap_snapshot(
+    directory: Path,
+    xml: str,
+    *,
+    fetched_at: datetime,
+    details: dict[str, object] | None = None,
+) -> tuple[Path, bool]:
+    """Write a sitemap snapshot once, keyed by its sha256 (SPEC-023 FR-16).
+
+    Args:
+        directory: Snapshot directory; created when missing.
+        xml: Sitemap body as fetched.
+        fetched_at: When it was fetched, recorded in the sidecar.
+        details: Counts and ranges parsed from the body, written beside it.
+
+    Returns:
+        ``(path, written)`` where ``path`` is the saved XML and ``written`` is False when identical bytes were
+        already stored.
+
+    Notes:
+        The sitemap rolls daily, so each run's snapshot is evidence of what was reachable that day — but the file
+        is 1.6 MB, and re-running a route on an unchanged sitemap must not fill the disk with copies of it. The
+        sidecar is the part a reader uses: fetch time, byte count, sha256, url count and id range.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(xml.encode("utf-8")).hexdigest()
+    for sidecar in sorted(directory.glob("*.json")):
+        try:
+            payload = json.loads(sidecar.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if payload.get("sha256") == digest and sidecar.with_suffix(".xml").exists():
+            return sidecar.with_suffix(".xml"), False
+    stem = f"imedi-sitemap-{fetched_at.strftime('%Y-%m-%dT%H%MZ')}"
+    path = directory / f"{stem}.xml"
+    # `newline=""` keeps the file byte-identical to what was fetched: the default translation turns every `\n`
+    # into `\r\n` on Windows, which grew one measured snapshot by 30,081 bytes and would make "the bytes we saved"
+    # a statement about this machine's line endings rather than about the sitemap.
+    path.write_text(xml, encoding="utf-8", newline="")
+    payload = {
+        "fetched_at_utc": fetched_at.isoformat(),
+        "sha256": digest,
+        "bytes": len(xml.encode("utf-8")),
+        "url_entries": xml.count("<url>"),
+        **(details or {}),
+    }
+    (directory / f"{stem}.json").write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return path, True
 
 
 def _robots_gate(
@@ -1210,6 +1358,182 @@ def _walk_imedi(
         page_number += 1
 
     return page_number, complete
+
+
+def _walk_imedi_sitemap(
+    source: WebSource,
+    fetcher: Fetcher,
+    store: PublicationStore,
+    *,
+    start: date,
+    max_requests: int,
+    position: int,
+    moment: datetime,
+    counters: _Counters,
+    body_cache: BodyCache | None = None,
+    grace_stop: int = DEFAULT_GRACE_STOP,
+    logger: logging.Logger | None = None,
+    checkpoint: Callable[[int], None] | None = None,
+    guard: _ProgressGuard | None = None,
+    snapshot_dir: Path = IMEDI_SITEMAP_SNAPSHOT_DIR,
+) -> tuple[int, bool]:
+    """Walk Imedi's sitemap ids downwards, dating each article from its own page (SPEC-023 FR-16).
+
+    Args:
+        source: Configured Imedi source.
+        fetcher: Page fetcher.
+        store: Publication persistence.
+        start: Earliest day the walk must reach.
+        max_requests: Requests this run may spend.
+        position: Next article id to walk (``0`` = not started, read the head from the sitemap).
+        moment: Fetch timestamp written on stored rows.
+        counters: Per-run counters, updated in place.
+        body_cache: Cache that keeps each article's prose (FR-8).
+        grace_stop: Consecutive dated articles older than ``start`` that end the walk.
+        logger: Unused here; the caller logs the run's outcome.
+        checkpoint: Called with the next id to read at every id boundary.
+        guard: Stops the walk when ids stop producing publications this corpus did not already hold (FR-15).
+        snapshot_dir: Where the run's sitemap snapshot is kept (FR-16).
+
+    Returns:
+        ``(next_id, complete)``.
+
+    Notes:
+        The archive walk is spent — it cannot pass page 199 (SPEC-023 §10) — while the sitemap still lists 5,000
+        articles back to 2026-10-05. This route walks those ids, one request each, and takes the date from the
+        article page's own stamp (FR-16.1); ``lastmod`` is a modification stamp and is never used.
+
+        An id Imedi no longer serves answers 200 with its "news not found" template, so the status tells the walk
+        nothing: only the page's content does. Such an id is a hole in the id space (FR-16.2), counted as a gap and
+        never stored — the same treatment the other two id walks give a 404.
+
+        The request also *is* the body (FR-16.3), so this is the first Imedi route that stores dated rows and their
+        prose, and therefore the first whose yield is a real number rather than None.
+    """
+    del logger  # the caller logs the run's outcome
+    sitemap_url = imedi_sitemap_url(source.base_url)
+    if not _permitted(fetcher, sitemap_url):
+        counters.robots_blocked += 1
+        counters.stopped, counters.stopped_reason = True, f"robots.txt disallows {sitemap_url}"
+        return position, False
+    try:
+        sitemap = fetcher.get(sitemap_url, timeout=60)
+    except (HttpBlockedError, RequestTimeoutError, SiteDownError) as exc:
+        counters.stopped, counters.stopped_reason = True, str(exc)
+        return position, False
+    except WebFetchError as exc:
+        counters.requests += 1
+        counters.failed += 1
+        counters.stopped, counters.stopped_reason = True, str(exc)
+        return position, False
+    counters.requests += 1
+
+    # `/ge/` is the sitemap's own article path prefix (measured: all 5,000 article urls), so it does not come from
+    # the source's listing pattern — the two are different mechanisms and one changing must not silently filter the
+    # other. `looks_like_article` then drops the section roots that carry no numeric id.
+    pairs = numbered_article_urls(parse_sitemap(sitemap, base_url=source.base_url, pattern=r"/ge/"))
+    pairs = tuple((identifier, url) for identifier, url in pairs if looks_like_article(url))
+    if not pairs:
+        counters.stopped, counters.stopped_reason = True, "the sitemap listed no article URLs"
+        return position, False
+
+    identifiers = [identifier for identifier, _url in pairs]
+    save_sitemap_snapshot(
+        snapshot_dir,
+        sitemap,
+        fetched_at=moment,
+        details={
+            "source": sitemap_url,
+            "article_urls": len(pairs),
+            "article_ids": len(pairs),
+            "id_min": min(identifiers),
+            "id_max": max(identifiers),
+        },
+    )
+
+    current = position if position > 0 else pairs[0][0]
+    consecutive_old = 0
+    complete = False
+    paused = False
+
+    for identifier, url in pairs:
+        if identifier > current:
+            continue  # walked by an earlier run
+        if counters.requests >= max_requests:
+            paused = True
+            break
+        # The id about to be read is the position a kill would resume from; every higher id is stored.
+        _report_progress(checkpoint, identifier)
+        if not _permitted(fetcher, url):
+            counters.robots_blocked += 1
+            current = identifier - 1
+            continue
+        try:
+            page = fetcher.get(url)
+        except (HttpBlockedError, RequestTimeoutError, SiteDownError) as exc:
+            counters.stopped, counters.stopped_reason = True, str(exc)
+            return current, False
+        except WebFetchError as exc:
+            counters.requests += 1
+            if exc.status in ABSENT_PAGE_HTTP:
+                counters.gaps += 1
+                current = identifier - 1
+                continue
+            counters.failed += 1
+            counters.stopped, counters.stopped_reason = True, str(exc)
+            return current, False
+        counters.requests += 1
+        counters.fetched += 1
+        current = identifier - 1
+
+        published = parse_imedi_stamp(page)
+        if published is None and imedi_article_absent(page):
+            # FR-16.2: a 200 that is not an article. Nothing is stored and the guard is not touched: this is the id
+            # space's hole, not a page that failed to move the walk.
+            counters.gaps += 1
+            continue
+
+        outcome = store_article(
+            source, url=url, title="", page=page, published_at=published, moment=moment, store=store
+        )
+        if outcome.duplicate:
+            counters.duplicates += 1
+            counters.with_text += (
+                1  # its prose is already stored under the URL that carried it first
+            )
+        else:
+            counters.stored += outcome.stored
+            if outcome.with_text:
+                counters.with_text += 1
+            _cache_body(body_cache, publication_id(source.source_id, canonical_url(url)), page)
+
+        if guard is not None and guard.step(
+            None if outcome.duplicate else canonical_url(url),
+            None if outcome.published_at is None else outcome.published_at.date(),
+        ):
+            counters.stalled_reason = guard.reason()
+            return current, False
+
+        if outcome.published_at is None:
+            if not outcome.duplicate:
+                counters.undated += 1
+            continue
+        day = outcome.published_at.date()
+        if counters.earliest is None or day < counters.earliest:
+            counters.earliest = day
+        if day < start:
+            consecutive_old += 1
+            if consecutive_old >= grace_stop:
+                complete = True
+                break
+        else:
+            consecutive_old = 0
+
+    if not complete and not paused:
+        # Every id the sitemap lists has been read: the snapshot is walked out, which FR-2 records as the earliest
+        # date actually reached rather than as a shortfall.
+        complete = True
+    return current, complete
 
 
 def _walk_tvpirveli(

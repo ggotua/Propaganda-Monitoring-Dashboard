@@ -1279,6 +1279,90 @@ def parse_imedi_cards(
     return parse_listing(fragment, base_url=base_url, link_pattern=link_pattern)
 
 
+# Imedi's robots.txt declares `Sitemap: https://imedi.ge/sitemap.xml`, and that sitemap is the one listing that
+# still reaches October: measured 2026-12-06, 1.59 MB, 5,013 `<url>` entries, 5,000 article ids 476,269…485,817,
+# `lastmod` running 2026-10-05 … 2026-12-06. Its `/archive` cannot go there — page 199 is its last real page
+# (SPEC-023 §10) — so the sitemap is the discovery mechanism and the article page supplies the date (FR-16).
+IMEDI_SITEMAP_PATH = "/sitemap.xml"
+
+# The article page's own publication stamp, measured on 15 pages on 2026-12-06 (SPEC-023 §10.1): the byline
+# element `<button>უკან</button><span class="text-xs leading-4 font-semibold text-ink-200">05 ოქტომბერი 2026,
+# 21:26</span>` sitting directly above the `<h1>`, and the same string inside the page payload as
+# `{"publishedAt":"05 ოქტომბერი 2026, 21:26","locale":"ka"}`. Both say the same thing on every page measured,
+# so the page *is* a date source — which the archive walk could not use, because A2 kept it to cards.
+IMEDI_STAMP_CLASS = "text-xs leading-4 font-semibold text-ink-200"
+IMEDI_BYLINE_PREFIX = "უკან</button>"
+_IMEDI_PAYLOAD_STAMP = re.compile(r'\\?"publishedAt\\?"\s*:\s*\\?"([^"\\]+)')
+_IMEDI_BYLINE = re.compile(
+    re.escape(IMEDI_BYLINE_PREFIX)
+    + rf'<span[^>]*class="[^"]*{re.escape(IMEDI_STAMP_CLASS)}[^"]*"[^>]*>(.*?)</span>',
+    re.DOTALL,
+)
+# An id Imedi no longer serves answers 200 with this template and nothing else (measured 2026-12-06, id 482,398).
+IMEDI_ABSENT_MARKER = "სიახლე ვერ მოიძებნა"
+
+
+def imedi_sitemap_url(base_url: str) -> str:
+    """Return Imedi's sitemap URL (SPEC-023 FR-16).
+
+    Args:
+        base_url: Imedi origin, e.g. ``https://imedi.ge``.
+
+    Returns:
+        ``<origin>/sitemap.xml``, the address the outlet's own robots.txt declares.
+    """
+    return f"{base_url.rstrip('/')}{IMEDI_SITEMAP_PATH}"
+
+
+def parse_imedi_stamp(page: str) -> datetime | None:
+    """Return an Imedi article page's own publication stamp, as a naive UTC datetime (SPEC-023 FR-16.1).
+
+    Args:
+        page: Article HTML.
+
+    Returns:
+        Naive UTC datetime at minute precision, or None when the page does not date itself.
+
+    Notes:
+        The stamp is `05 ოქტომბერი 2026, 21:26` — full Georgian month name, comma, Tbilisi local time — and the
+        page carries it twice: in the payload's ``publishedAt`` field and in the byline span above the headline.
+        The payload is read first because it is the page's own field and appears exactly once (measured 15/15);
+        the byline must then *agree* when it carries a stamp at all, because two renderings that disagree are
+        not something this pipeline may choose between (FR-9: never guess). Minute precision is all the page
+        offers, which is what FR-16.1 records.
+    """
+    match = _IMEDI_PAYLOAD_STAMP.search(page)
+    if match is None:
+        return None
+    parsed = parse_ka_date(match.group(1))
+    if parsed is None:
+        return None
+    byline = _IMEDI_BYLINE.search(page)
+    if byline is not None:
+        visible = parse_ka_date(clean_text(byline.group(1)))
+        if visible is not None and visible != parsed:
+            return None
+    return parsed
+
+
+def imedi_article_absent(page: str) -> bool:
+    """Return True when a 200 response is Imedi's "news not found" template rather than an article.
+
+    Args:
+        page: Article HTML.
+
+    Returns:
+        True when the page carries no ``publishedAt`` and is the absent-article template.
+
+    Notes:
+        Measured 2026-12-06: id 482,398 answers **200** with `<title>სიახლე ვერ მოიძებნა</title>`, no
+        ``publishedAt``, no ``<time>``, no ``datetime=`` and no prose. Storing it would invent a publication and
+        counting it undated would inflate the undated share, so the walk counts it as a hole in the id space
+        instead (FR-16.2), exactly as it counts a 404 on the other two id walks.
+    """
+    return _IMEDI_PAYLOAD_STAMP.search(page) is None and IMEDI_ABSENT_MARKER in page
+
+
 # TV Pirveli's listing does not paginate, but its CMS sitemap lists every article URL with an id in the path.
 # Every `<lastmod>` in it is the same value — the regeneration time — so the date must come from the article
 # page (FR-4), and the sitemap is used only to enumerate ids and their slugs.
