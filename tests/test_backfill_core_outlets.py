@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -17,14 +17,18 @@ import pytest
 from gtaf.application.backfill import (
     NO_PROGRESS_STOP,
     PROGRESS_EVERY,
+    BackfillCursor,
     BackfillProgress,
     backfill_source,
     cursor_file,
     load_cursor,
+    save_cursor,
 )
+from gtaf.application.politeness import RATE_LIMIT_COOLDOWN, delay_for
 from gtaf.domain.web import (
     KA_MONTHS,
     HttpBlockedError,
+    RateLimitError,
     WebFetchError,
     WebSource,
     imedi_article_absent,
@@ -1159,3 +1163,160 @@ def test_fr16_block_stops_the_walk_and_keeps_the_cursor(tmp_path: Path) -> None:
     )
 
     assert result.stalled_reason is None
+
+
+# --- D-052: a rate block (HTTP 429/503) rests the outlet for the whole chain session ------------------
+
+
+def test_d052_429_stops_outlet_and_records_cooldown(tmp_path: Path) -> None:
+    """A 429 ends the outlet's run, keeps Retry-After, and marks the cursor so the chain can rest it (D-052).
+
+    Measured 2026-12-06: Rustavi 2 answered HTTP 429 for ~60 consecutive runs because nothing turned a single
+    block into a session-wide pause. The marker on the cursor is what lets the chain skip the outlet instead of
+    walking it into the wall again.
+    """
+    path = cursor_file(tmp_path, "rustavi2")
+    pages = {
+        "https://rustavi2.ge/ka/news": '<a href="/ka/news/373643"><h3>სიახლე დღის განმავლობაში</h3></a>',
+        "https://rustavi2.ge/ka/news/373643": article_page("2026-10-05"),
+    }
+    fetcher = FakeFetcher(
+        pages=pages,
+        raise_on={
+            "https://rustavi2.ge/ka/news/373642": RateLimitError(
+                "HTTP 429 for https://rustavi2.ge/ka/news/373642", status=429, retry_after=120
+            )
+        },
+    )
+
+    result = backfill_source(
+        source("rustavi2", "https://rustavi2.ge", link_pattern=r"/ka/news/\d"),
+        fetcher,
+        RecordingStore(),
+        start=START,
+        max_requests=10,
+        cursor_path=path,
+        now=MOMENT,
+    )
+
+    assert result.stopped is True
+    assert result.stopped_reason is not None and "429" in result.stopped_reason
+    assert result.retry_after == 120
+    assert result.rate_limited_until == MOMENT + RATE_LIMIT_COOLDOWN
+    # The block is written to the cursor, keyed to the run's instant, so a later process can read it.
+    stored = load_cursor(path, source_id="rustavi2", default_position=0)
+    assert stored.rate_limited_at == MOMENT
+    assert stored.retry_after == 120
+
+
+def test_d052_503_also_arms_the_cooldown(tmp_path: Path) -> None:
+    """A 503 is a rate block too: it arms the cooldown even when the response names no Retry-After (D-052)."""
+    path = cursor_file(tmp_path, "rustavi2")
+    pages = {
+        "https://rustavi2.ge/ka/news": '<a href="/ka/news/373643"><h3>სიახლე დღის განმავლობაში</h3></a>',
+        "https://rustavi2.ge/ka/news/373643": article_page("2026-10-05"),
+    }
+    fetcher = FakeFetcher(
+        pages=pages,
+        raise_on={
+            "https://rustavi2.ge/ka/news/373642": RateLimitError(
+                "HTTP 503 for https://rustavi2.ge/ka/news/373642", status=503
+            )
+        },
+    )
+
+    result = backfill_source(
+        source("rustavi2", "https://rustavi2.ge", link_pattern=r"/ka/news/\d"),
+        fetcher,
+        RecordingStore(),
+        start=START,
+        max_requests=10,
+        cursor_path=path,
+        now=MOMENT,
+    )
+
+    assert result.stopped is True
+    assert result.retry_after is None
+    assert result.rate_limited_until == MOMENT + RATE_LIMIT_COOLDOWN
+    assert load_cursor(path, source_id="rustavi2", default_position=0).rate_limited_at == MOMENT
+
+
+def test_d052_deferred_inside_cooldown_spends_no_request(tmp_path: Path) -> None:
+    """A run inside the cooldown spends no request and reports when the outlet may resume (D-052)."""
+    path = cursor_file(tmp_path, "rustavi2")
+    save_cursor(
+        path,
+        BackfillCursor(
+            source_id="rustavi2",
+            next_position=373642,
+            requests_total=500,
+            rate_limited_at=MOMENT,
+            retry_after=120,
+        ),
+    )
+    fetcher = FakeFetcher(
+        pages={
+            "https://rustavi2.ge/ka/news": '<a href="/ka/news/373643"><h3>სიახლე</h3></a>',
+            "https://rustavi2.ge/ka/news/373643": article_page("2026-10-05"),
+        }
+    )
+
+    result = backfill_source(
+        source("rustavi2", "https://rustavi2.ge", link_pattern=r"/ka/news/\d"),
+        fetcher,
+        RecordingStore(),
+        start=START,
+        max_requests=10,
+        cursor_path=path,
+        now=MOMENT + timedelta(hours=1),
+    )
+
+    assert result.requests == 0
+    assert fetcher.get_calls == []  # not a single GET, not even the listing head
+    assert result.rate_limited_until == MOMENT + RATE_LIMIT_COOLDOWN
+    assert result.retry_after == 120
+    # The marker is preserved, so the next process keeps waiting out the same cooldown.
+    assert load_cursor(path, source_id="rustavi2", default_position=0).rate_limited_at == MOMENT
+
+
+def test_d052_walk_resumes_after_cooldown_and_clears_marker(tmp_path: Path) -> None:
+    """Once the cooldown has passed, the walk runs normally and a clean run clears the marker (D-052)."""
+    path = cursor_file(tmp_path, "rustavi2")
+    save_cursor(
+        path,
+        BackfillCursor(
+            source_id="rustavi2",
+            next_position=373644,
+            requests_total=500,
+            rate_limited_at=MOMENT,
+            retry_after=120,
+        ),
+    )
+    pages = {
+        "https://rustavi2.ge/ka/news": '<a href="/ka/news/373643"><h3>სიახლე</h3></a>',
+        "https://rustavi2.ge/ka/news/373643": article_page("2026-10-05"),
+    }
+    fetcher = FakeFetcher(pages=pages)
+
+    result = backfill_source(
+        source("rustavi2", "https://rustavi2.ge", link_pattern=r"/ka/news/\d"),
+        fetcher,
+        RecordingStore(),
+        start=START,
+        max_requests=2,
+        cursor_path=path,
+        now=MOMENT + RATE_LIMIT_COOLDOWN + timedelta(hours=1),
+    )
+
+    assert result.requests > 0
+    assert result.rate_limited_until is None
+    # A healthy run clears the stale marker so the outlet is walked normally next time.
+    assert load_cursor(path, source_id="rustavi2", default_position=0).rate_limited_at is None
+
+
+def test_d052_delay_for_lifts_rustavi2_only() -> None:
+    """The per-outlet delay floor lifts Rustavi 2 to 6 s and leaves every other outlet at the caller's value."""
+    assert delay_for("rustavi2", 2.0) == 6.0
+    assert delay_for("rustavi2", 10.0) == 10.0  # an override can slow it further, never speed it up
+    assert delay_for("imedi", 2.0) == 2.0
+    assert delay_for("tvpirveli", 3.0) == 3.0

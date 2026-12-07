@@ -1,4 +1,4 @@
-"""SPEC-020 FR-8 backfill — walk an outlet's discovery mechanism back to the coverage window.
+"""SPEC-020 FR-8 backfill вЂ” walk an outlet's discovery mechanism back to the coverage window.
 
 No outlet exposes a paginated archive that reaches 2026-10-01 (measured 2026-12-04), so each needs its own walk:
 
@@ -35,6 +35,7 @@ from gtaf.application.ingest_web import (
     is_low_yield,
     store_article,
 )
+from gtaf.application.politeness import RATE_LIMIT_COOLDOWN
 from gtaf.domain.web import (
     ABSENT_PAGE_HTTP,
     FORMULA_BACKFILL_START_ROW,
@@ -44,6 +45,7 @@ from gtaf.domain.web import (
     POSTV_STOP_GRACE,
     ROBOTS_ABSENT_HASH,
     HttpBlockedError,
+    RateLimitError,
     RequestTimeoutError,
     SiteDownError,
     WebFetchError,
@@ -90,7 +92,7 @@ PROGRESS_EVERY = 25
 
 # How many consecutive pages or ids may add no publication *and* move the oldest date not at all before a walk
 # is declared stalled (SPEC-023 FR-15). Measured 2026-12-06: Imedi answers `/archive?page=N` with the same final
-# page for every N past ~205 — 200 OK, twenty dated cards, nothing empty, nothing erroring — so a walk that only
+# page for every N past ~205 вЂ” 200 OK, twenty dated cards, nothing empty, nothing erroring вЂ” so a walk that only
 # stops on an empty page or an old card read 1,250 pages and reached no further back than it already had. Five
 # is shorter than any real stall a day's worth of pages produces (a day of 100+ articles spans five pages of
 # new links and keeps resetting the count) and long enough that one repeated page is not mistaken for the end.
@@ -145,6 +147,11 @@ class BackfillCursor:
         stalled_reason: Why the walk stopped making progress, or None (FR-15). A stalled cursor is a measured
             shortfall, not a pause: re-running it reads the same pages and stalls again, so a runner must
             record the gap and move on instead of resuming forever.
+        rate_limited_at: When the outlet last answered HTTP 429/503, or None (D-052). The chain rests the outlet
+            for ``RATE_LIMIT_COOLDOWN`` from this instant and spends no request on it until the cooldown passes,
+            keeping the block out of the walk and letting the chain move to its next step.
+        retry_after: Seconds the rate-block response asked us to wait (``Retry-After``), or None when it named
+            none вЂ” recorded for the human even though the cooldown is the floor we honour.
         updated_at: ISO timestamp of the last update, for a human reading the file.
     """
 
@@ -154,6 +161,8 @@ class BackfillCursor:
     oldest_date: date | None = None
     complete: bool = False
     stalled_reason: str | None = None
+    rate_limited_at: datetime | None = None
+    retry_after: int | None = None
     updated_at: str | None = None
 
 
@@ -201,6 +210,8 @@ def load_cursor(path: Path, *, source_id: str, default_position: int) -> Backfil
         oldest_date=date.fromisoformat(oldest) if oldest else None,
         complete=bool(payload.get("complete", False)),
         stalled_reason=payload.get("stalled_reason"),
+        rate_limited_at=_parse_optional_datetime(payload.get("rate_limited_at")),
+        retry_after=_parse_optional_int(payload.get("retry_after")),
         updated_at=payload.get("updated_at"),
     )
 
@@ -222,6 +233,10 @@ def save_cursor(path: Path, cursor: BackfillCursor) -> None:
                 "oldest_date": cursor.oldest_date.isoformat() if cursor.oldest_date else None,
                 "complete": cursor.complete,
                 "stalled_reason": cursor.stalled_reason,
+                "rate_limited_at": (
+                    cursor.rate_limited_at.isoformat() if cursor.rate_limited_at else None
+                ),
+                "retry_after": cursor.retry_after,
                 "updated_at": cursor.updated_at,
             },
             indent=2,
@@ -229,6 +244,36 @@ def save_cursor(path: Path, cursor: BackfillCursor) -> None:
         + "\n",
         encoding="utf-8",
     )
+
+
+def _parse_optional_datetime(value: object) -> datetime | None:
+    """Read a stored ISO timestamp back into a naive datetime, or None when absent/unreadable."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed.replace(tzinfo=None) if parsed.tzinfo is not None else parsed
+
+
+def _parse_optional_int(value: object) -> int | None:
+    """Read a stored integer back, or None when absent/unreadable."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _now(now: datetime | None) -> datetime:
+    """Return the run's clock: the injected ``now`` for tests, else the naive UTC wall clock."""
+    return now if now is not None else datetime.now(UTC).replace(tzinfo=None)
+
+
+def _rate_limit_resume_at(cursor: BackfillCursor) -> datetime | None:
+    """Return when a rate-limited cursor may be walked again, or None when it is not resting (D-052)."""
+    if cursor.rate_limited_at is None:
+        return None
+    return cursor.rate_limited_at + RATE_LIMIT_COOLDOWN
 
 
 @dataclass
@@ -252,6 +297,30 @@ class _Counters:
     stopped: bool = False
     stopped_reason: str | None = None
     stalled_reason: str | None = None
+    rate_limited: bool = False
+    rate_limit_status: int | None = None
+    retry_after: int | None = None
+
+    def record_stop(self, exc: Exception) -> None:
+        """Record that a request ended the walk, and whether it did so by rate-limiting us.
+
+        Every ``except`` branch that ends a walk calls this instead of setting the two stop fields by hand,
+        so no exit path can forget to notice a rate block (D-052).
+
+        Args:
+            exc: The exception the fetcher raised.
+
+        Notes:
+            A :class:`RateLimitError` is a 429/503 вЂ” politeness, not a permission block вЂ” so it arms the
+            cooldown and keeps ``Retry-After``. Any other error stops the walk exactly as before; it does not
+            arm a cooldown, because a timeout or a dead host is not the outlet asking us to rest.
+        """
+        self.stopped = True
+        self.stopped_reason = str(exc)
+        if isinstance(exc, RateLimitError):
+            self.rate_limited = True
+            self.rate_limit_status = exc.status
+            self.retry_after = exc.retry_after
 
 
 class _ProgressGuard:
@@ -259,7 +328,7 @@ class _ProgressGuard:
 
     A descending walk makes progress when a page hands it a publication it did not have, or a day earlier than
     any it has already reached. When neither happens for ``limit`` consecutive pages, the outlet is serving the
-    same page again and every further request is wasted — which is exactly what Imedi does past its last page.
+    same page again and every further request is wasted вЂ” which is exactly what Imedi does past its last page.
 
     Attributes:
         best_oldest: Earliest day reached, seeded with the cursor's so a resume cannot claim a day it did not
@@ -347,11 +416,11 @@ class BackfillResult:
         requests: Requests spent this run (every GET counts, including a 404).
         fetched: Article pages that answered with content.
         stored: Publications written (new or updated).
-        with_text: Articles whose body text was extracted — a duplicate counts, since its prose is already
+        with_text: Articles whose body text was extracted вЂ” a duplicate counts, since its prose is already
             stored under the URL that carried it first (FR-6).
         duplicates: Articles skipped because their body already existed under another URL.
         undated: Articles stored with no reliable date (FR-9).
-        gaps: Ids that answered 404/410 — a hole in the id space, not a stop.
+        gaps: Ids that answered 404/410 вЂ” a hole in the id space, not a stop.
         failed: Pages that failed for another HTTP reason.
         robots_blocked: URLs the robots policy forbade (never requested).
         earliest: Earliest publication date reached this run.
@@ -360,13 +429,16 @@ class BackfillResult:
         stopped: True when a 403/429, timeout or dead host ended the run (FR-10).
         stopped_reason: The block that ended the run.
         stalled_reason: Set when the walk stopped because K consecutive pages added nothing new and moved the
-            oldest date not at all (FR-15) — the outlet cannot be walked further back by this mechanism, which is
+            oldest date not at all (FR-15) вЂ” the outlet cannot be walked further back by this mechanism, which is
             a shortfall to record, not a block to retry.
         robots_changed: True when robots.txt differs from the stored hash (FR-12).
         robots_action: ``halt`` for Formula, ``honour`` for any other outlet.
         refused_reason: Set when no backfill mechanism exists for the source.
         yield_pct: ``with_text / fetched``, or None when the walk discovered nothing (FR-6).
         low_yield: True when the yield is below ``min_yield_pct``.
+        rate_limited_until: When the outlet may be walked again after a 429/503 rate block, or None when it
+            was not rate-limited this run (D-052). A caller reads this to rest the outlet and move on.
+        retry_after: Seconds the rate-block response asked us to wait, or None (D-052).
     """
 
     source_id: str
@@ -391,6 +463,8 @@ class BackfillResult:
     refused_reason: str | None = None
     yield_pct: float | None = None
     low_yield: bool = False
+    rate_limited_until: datetime | None = None
+    retry_after: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -459,7 +533,7 @@ def backfill_source(
 
         Imedi's archive walk requests **cards only** (SPEC-023 A2), so it discovers publications without reading a
         body: its ``fetched`` count stays 0, and therefore its yield is None. Recording 0 % there would read as
-        "this outlet has no text", which is not what happened — the bodies arrive through the shared body pass.
+        "this outlet has no text", which is not what happened вЂ” the bodies arrive through the shared body pass.
         Its second route (FR-16) does read the article page, so it does produce text.
 
         Only the four SPEC-023 walks checkpoint mid-run: they are the ones still in flight, and the ones that
@@ -518,7 +592,31 @@ def backfill_source(
             robots_action=robots_action,
         )
 
-    moment = now or datetime.now(UTC).replace(tzinfo=None)
+    # D-052: a rate block rests the outlet for the whole chain session and a cooldown beyond it. A run made
+    # inside that window spends no request and reports when the outlet may resume, so the chain records the
+    # pause and moves to its next step instead of retrying the wall.
+    resume_at = _rate_limit_resume_at(cursor)
+    if resume_at is not None and _now(now) < resume_at:
+        if logger is not None:
+            log_event(
+                logger,
+                logging.WARNING,
+                "ingest.rate_limited_deferred",
+                source_id=source.source_id,
+                resume_after=resume_at.isoformat(),
+                retry_after=cursor.retry_after,
+            )
+        return BackfillResult(
+            source_id=source.source_id,
+            mechanism=mechanism,
+            next_position=cursor.next_position,
+            robots_changed=robots_changed,
+            robots_action=robots_action,
+            rate_limited_until=resume_at,
+            retry_after=cursor.retry_after,
+        )
+
+    moment = _now(now)
     counters = _Counters()
 
     def checkpoint(next_position: int) -> None:
@@ -622,6 +720,13 @@ def backfill_source(
     oldest = cursor.oldest_date
     if counters.earliest is not None and (oldest is None or counters.earliest < oldest):
         oldest = counters.earliest
+    # D-052: a 429/503 this run arms the cooldown; a clean run clears any earlier marker so a rested outlet is
+    # walked normally next time. The marker is the block's instant, which the resume guard measures the cooldown
+    # from, so the pause survives across processes — the chain reads it instead of the exception, which is gone.
+    rate_limited_at = moment if counters.rate_limited else None
+    rate_limited_until = (
+        rate_limited_at + RATE_LIMIT_COOLDOWN if rate_limited_at is not None else None
+    )
     updated = BackfillCursor(
         source_id=cursor_key,
         next_position=next_position,
@@ -629,12 +734,14 @@ def backfill_source(
         oldest_date=oldest,
         complete=complete,
         stalled_reason=counters.stalled_reason,
+        rate_limited_at=rate_limited_at,
+        retry_after=counters.retry_after if counters.rate_limited else None,
         updated_at=moment.isoformat(),
     )
     save_cursor(cursor_path, updated)
     # FR-6: the walk is an ingest path, so it records its own yield. The denominator is what the walk
     # discovered and read (``fetched``): an id answering 404 is a hole in the id space, not a publication, and
-    # a robots-blocked or failed request leaves existence unknown — neither can enter a discovered count.
+    # a robots-blocked or failed request leaves existence unknown вЂ” neither can enter a discovered count.
     yield_pct = compute_yield(counters.fetched, counters.with_text)
     store.record_source_run(source_id=source.source_id, coverage_from=oldest, yield_pct=yield_pct)
     if logger is not None:
@@ -662,8 +769,20 @@ def backfill_source(
                 source_id=source.source_id,
                 reason=counters.stopped_reason,
             )
+        if counters.rate_limited:
+            # D-052: the outlet asked us to rest. Reported apart from a generic stop so a reader can see the
+            # cooldown and the Retry-After, not just "stopped".
+            log_event(
+                logger,
+                logging.WARNING,
+                "ingest.source_rate_limited",
+                source_id=source.source_id,
+                status=counters.rate_limit_status,
+                retry_after=counters.retry_after,
+                resume_after=rate_limited_until.isoformat() if rate_limited_until else None,
+            )
         if counters.stalled_reason is not None:
-            # FR-15: not a block — the outlet answered every request and simply had nothing older to give.
+            # FR-15: not a block вЂ” the outlet answered every request and simply had nothing older to give.
             log_event(
                 logger,
                 logging.WARNING,
@@ -719,6 +838,8 @@ def backfill_source(
         robots_action=robots_action,
         yield_pct=yield_pct,
         low_yield=is_low_yield(yield_pct),
+        rate_limited_until=rate_limited_until,
+        retry_after=counters.retry_after if counters.rate_limited else None,
     )
 
 
@@ -735,7 +856,7 @@ def _resolve_mechanism(source_id: str, requested: str | None) -> str | None:
     Notes:
         Two questions are separate: which outlet (``source_id``) and which of its measured mechanisms. Imedi has
         two (SPEC-023 FR-16) and only one of them is the default, so an explicit request is checked against both
-        tables — a request for another outlet's walk must refuse before a single request is made.
+        tables вЂ” a request for another outlet's walk must refuse before a single request is made.
     """
     default = MECHANISMS.get(source_id)
     if requested is None:
@@ -757,7 +878,7 @@ def cursor_name(source_id: str, mechanism: str | None = None) -> str:
 
     Notes:
         The cursor's ``source_id`` field is what stops a copied file resuming a walk in the wrong position space,
-        and the two Imedi routes count in different spaces — a page number against an article id. Naming the
+        and the two Imedi routes count in different spaces вЂ” a page number against an article id. Naming the
         second route's file after the mechanism keeps one rule for both the walk and the caller that opens the
         file: ``data/backfill/imedi.json`` and ``data/backfill/imedi-sitemap-route.json``.
     """
@@ -787,7 +908,7 @@ def save_sitemap_snapshot(
         already stored.
 
     Notes:
-        The sitemap rolls daily, so each run's snapshot is evidence of what was reachable that day — but the file
+        The sitemap rolls daily, so each run's snapshot is evidence of what was reachable that day вЂ” but the file
         is 1.6 MB, and re-running a route on an unchanged sitemap must not fill the disk with copies of it. The
         sidecar is the part a reader uses: fetch time, byte count, sha256, url count and id range.
     """
@@ -878,7 +999,7 @@ def _walk_postv(
 
     Notes:
         A 404 is a hole in the id space (measured 2026-12-04: `?p=25500` is empty while `?p=25200` is not), so it
-        counts against the request cap and advances the cursor — it never ends the walk. The walk ends after
+        counts against the request cap and advances the cursor вЂ” it never ends the walk. The walk ends after
         ``POSTV_STOP_GRACE`` consecutive dated articles older than ``start``, so a single back-dated publication
         cannot stop it early.
     """
@@ -895,10 +1016,10 @@ def _walk_postv(
         try:
             page = fetcher.get(url)
         except HttpBlockedError as exc:
-            counters.stopped, counters.stopped_reason = True, str(exc)
+            counters.record_stop(exc)
             return current, False
         except (RequestTimeoutError, SiteDownError) as exc:
-            counters.stopped, counters.stopped_reason = True, str(exc)
+            counters.record_stop(exc)
             return current, False
         except WebFetchError as exc:
             counters.requests += 1
@@ -910,7 +1031,7 @@ def _walk_postv(
             # Any other status says nothing about whether the id holds an article, so the run stops on it and the
             # cursor stays over that id: stepping past it would drop a publication and report success.
             counters.failed += 1
-            counters.stopped, counters.stopped_reason = True, str(exc)
+            counters.record_stop(exc)
             return current, False
 
         counters.requests += 1
@@ -929,7 +1050,7 @@ def _walk_postv(
         if outcome.duplicate:
             # A republished article is not a new publication and is not undated either: it has a date, the walk
             # just did not create a row for it. Its prose is stored under the URL that carried it first, so the
-            # text was retrieved and counts in the yield numerator — otherwise a resumed walk that re-reads
+            # text was retrieved and counts in the yield numerator вЂ” otherwise a resumed walk that re-reads
             # ids it already stored would report a yield of 0 % for an outlet that lost nothing (FR-6).
             counters.duplicates += 1
             counters.with_text += 1
@@ -1003,7 +1124,7 @@ def _walk_formula(
         try:
             fragment = fetcher.get(block_url)
         except (HttpBlockedError, RequestTimeoutError, SiteDownError, WebFetchError) as exc:
-            counters.stopped, counters.stopped_reason = True, str(exc)
+            counters.record_stop(exc)
             return row, False
         counters.requests += 1
 
@@ -1025,7 +1146,7 @@ def _walk_formula(
             try:
                 page = fetcher.get(card.url)
             except (HttpBlockedError, RequestTimeoutError, SiteDownError) as exc:
-                counters.stopped, counters.stopped_reason = True, str(exc)
+                counters.record_stop(exc)
                 return row, False
             except WebFetchError as exc:
                 counters.requests += 1
@@ -1034,7 +1155,7 @@ def _walk_formula(
                     counters.gaps += 1
                     continue
                 counters.failed += 1
-                counters.stopped, counters.stopped_reason = True, str(exc)
+                counters.record_stop(exc)
                 return row, False
             counters.requests += 1
             counters.fetched += 1
@@ -1112,7 +1233,7 @@ def _walk_gpb(
         Each item already carries the publication timestamp, but FR-9 gives the article page's own meta tag
         priority; the feed timestamp is the fallback when the page has none, which keeps a page without a date
         from being counted as undated. The walk ends at a block boundary when the block's *newest* item is older
-        than ``start`` — the feed is newest first, so every later offset is older still.
+        than ``start`` вЂ” the feed is newest first, so every later offset is older still.
     """
     offset = position
     complete = False
@@ -1126,12 +1247,12 @@ def _walk_gpb(
         try:
             body = fetcher.get(feed_url)
         except (HttpBlockedError, RequestTimeoutError, SiteDownError) as exc:
-            counters.stopped, counters.stopped_reason = True, str(exc)
+            counters.record_stop(exc)
             return offset, False
         except WebFetchError as exc:
             counters.requests += 1
             counters.failed += 1
-            counters.stopped, counters.stopped_reason = True, str(exc)
+            counters.record_stop(exc)
             return offset, False
         counters.requests += 1
 
@@ -1153,7 +1274,7 @@ def _walk_gpb(
             try:
                 page = fetcher.get(card.url)
             except (HttpBlockedError, RequestTimeoutError, SiteDownError) as exc:
-                counters.stopped, counters.stopped_reason = True, str(exc)
+                counters.record_stop(exc)
                 return offset, False
             except WebFetchError as exc:
                 counters.requests += 1
@@ -1162,7 +1283,7 @@ def _walk_gpb(
                     counters.gaps += 1
                     continue
                 counters.failed += 1
-                counters.stopped, counters.stopped_reason = True, str(exc)
+                counters.record_stop(exc)
                 return offset, False
             counters.requests += 1
             counters.fetched += 1
@@ -1259,7 +1380,7 @@ def _walk_imedi(
         position: First archive page to read.
         moment: Fetch timestamp written on stored rows.
         counters: Per-run counters, updated in place.
-        body_cache: Unused — a card-only walk reads no article page, so it has no body to cache (A2).
+        body_cache: Unused вЂ” a card-only walk reads no article page, so it has no body to cache (A2).
         grace_stop: Consecutive dated cards older than ``start`` that end the walk.
         logger: Unused here; the caller logs the run's outcome.
         checkpoint: Called with the next page to read at every page boundary.
@@ -1273,7 +1394,7 @@ def _walk_imedi(
     Notes:
         Cards only: the page carries twenty dated cards and the article pages carry no machine-readable date at
         all, so the card stamp is both the discovery and the date. Article pages are not requested, which is
-        what keeps this walk at ≈ 695 requests instead of ≈ 13,900 (A2).
+        what keeps this walk at в‰€ 695 requests instead of в‰€ 13,900 (A2).
     """
     del body_cache, logger  # a card-only walk has no article page to read
     page_number = max(position, 1)
@@ -1291,7 +1412,7 @@ def _walk_imedi(
         try:
             fragment = fetcher.get(url)
         except (HttpBlockedError, RequestTimeoutError, SiteDownError) as exc:
-            counters.stopped, counters.stopped_reason = True, str(exc)
+            counters.record_stop(exc)
             return page_number, False
         except WebFetchError as exc:
             counters.requests += 1
@@ -1300,7 +1421,7 @@ def _walk_imedi(
                 complete = True
                 break
             counters.failed += 1
-            counters.stopped, counters.stopped_reason = True, str(exc)
+            counters.record_stop(exc)
             return page_number, False
         counters.requests += 1
 
@@ -1352,7 +1473,7 @@ def _walk_imedi(
             break
         if guard is not None and guard.observe(produced):
             # FR-15: the page held nothing this walk had not already stored, and no day earlier than the one it
-            # had already reached — the archive is not descending any more.
+            # had already reached вЂ” the archive is not descending any more.
             counters.stalled_reason = guard.reason()
             break
         page_number += 1
@@ -1399,13 +1520,13 @@ def _walk_imedi_sitemap(
         ``(next_id, complete)``.
 
     Notes:
-        The archive walk is spent — it cannot pass page 199 (SPEC-023 §10) — while the sitemap still lists 5,000
+        The archive walk is spent -- it cannot pass page 199 (SPEC-023 section 10) -- while the sitemap still lists 5,000
         articles back to 2026-10-05. This route walks those ids, one request each, and takes the date from the
         article page's own stamp (FR-16.1); ``lastmod`` is a modification stamp and is never used.
 
         An id Imedi no longer serves answers 200 with its "news not found" template, so the status tells the walk
         nothing: only the page's content does. Such an id is a hole in the id space (FR-16.2), counted as a gap and
-        never stored — the same treatment the other two id walks give a 404.
+        never stored вЂ” the same treatment the other two id walks give a 404.
 
         The request also *is* the body (FR-16.3), so this is the first Imedi route that stores dated rows and their
         prose, and therefore the first whose yield is a real number rather than None.
@@ -1419,17 +1540,17 @@ def _walk_imedi_sitemap(
     try:
         sitemap = fetcher.get(sitemap_url, timeout=60)
     except (HttpBlockedError, RequestTimeoutError, SiteDownError) as exc:
-        counters.stopped, counters.stopped_reason = True, str(exc)
+        counters.record_stop(exc)
         return position, False
     except WebFetchError as exc:
         counters.requests += 1
         counters.failed += 1
-        counters.stopped, counters.stopped_reason = True, str(exc)
+        counters.record_stop(exc)
         return position, False
     counters.requests += 1
 
     # `/ge/` is the sitemap's own article path prefix (measured: all 5,000 article urls), so it does not come from
-    # the source's listing pattern — the two are different mechanisms and one changing must not silently filter the
+    # the source's listing pattern вЂ” the two are different mechanisms and one changing must not silently filter the
     # other. `looks_like_article` then drops the section roots that carry no numeric id.
     pairs = numbered_article_urls(parse_sitemap(sitemap, base_url=source.base_url, pattern=r"/ge/"))
     pairs = tuple((identifier, url) for identifier, url in pairs if looks_like_article(url))
@@ -1471,7 +1592,7 @@ def _walk_imedi_sitemap(
         try:
             page = fetcher.get(url)
         except (HttpBlockedError, RequestTimeoutError, SiteDownError) as exc:
-            counters.stopped, counters.stopped_reason = True, str(exc)
+            counters.record_stop(exc)
             return current, False
         except WebFetchError as exc:
             counters.requests += 1
@@ -1480,7 +1601,7 @@ def _walk_imedi_sitemap(
                 current = identifier - 1
                 continue
             counters.failed += 1
-            counters.stopped, counters.stopped_reason = True, str(exc)
+            counters.record_stop(exc)
             return current, False
         counters.requests += 1
         counters.fetched += 1
@@ -1576,7 +1697,7 @@ def _walk_tvpirveli(
         The sitemap is read first, once per run, because it is the only place the (id, slug) pairs exist and
         because a bare id answers 200 with *some* page: a wrong slug would be stored as a real publication. Its
         ``lastmod`` is worthless (one value for all 13,708 URLs, measured 2026-12-05), so every date comes from
-        the article page — which is also its body for FR-8.
+        the article page вЂ” which is also its body for FR-8.
 
         A nonexistent id answers with a page rather than a 404, so the walk cannot use the status to decide
         anything; only the date and the grace rule can end it.
@@ -1590,12 +1711,12 @@ def _walk_tvpirveli(
     try:
         sitemap = fetcher.get(sitemap_url, timeout=60)
     except (HttpBlockedError, RequestTimeoutError, SiteDownError) as exc:
-        counters.stopped, counters.stopped_reason = True, str(exc)
+        counters.record_stop(exc)
         return position, False
     except WebFetchError as exc:
         counters.requests += 1
         counters.failed += 1
-        counters.stopped, counters.stopped_reason = True, str(exc)
+        counters.record_stop(exc)
         return position, False
     counters.requests += 1
 
@@ -1625,7 +1746,7 @@ def _walk_tvpirveli(
         try:
             page = fetcher.get(url)
         except (HttpBlockedError, RequestTimeoutError, SiteDownError) as exc:
-            counters.stopped, counters.stopped_reason = True, str(exc)
+            counters.record_stop(exc)
             return current, False
         except WebFetchError as exc:
             counters.requests += 1
@@ -1634,7 +1755,7 @@ def _walk_tvpirveli(
                 current = identifier - 1
                 continue
             counters.failed += 1
-            counters.stopped, counters.stopped_reason = True, str(exc)
+            counters.record_stop(exc)
             return current, False
         counters.requests += 1
         counters.fetched += 1
@@ -1743,12 +1864,12 @@ def _walk_rustavi2(
         try:
             listing = fetcher.get(listing_url)
         except (HttpBlockedError, RequestTimeoutError, SiteDownError) as exc:
-            counters.stopped, counters.stopped_reason = True, str(exc)
+            counters.record_stop(exc)
             return position, False
         except WebFetchError as exc:
             counters.requests += 1
             counters.failed += 1
-            counters.stopped, counters.stopped_reason = True, str(exc)
+            counters.record_stop(exc)
             return position, False
         counters.requests += 1
         head = rustavi2_head_id(listing)
@@ -1771,7 +1892,7 @@ def _walk_rustavi2(
         try:
             page = fetcher.get(url)
         except (HttpBlockedError, RequestTimeoutError, SiteDownError) as exc:
-            counters.stopped, counters.stopped_reason = True, str(exc)
+            counters.record_stop(exc)
             return current, False
         except WebFetchError as exc:
             counters.requests += 1
@@ -1780,7 +1901,7 @@ def _walk_rustavi2(
                 current -= 1
                 continue
             counters.failed += 1
-            counters.stopped, counters.stopped_reason = True, str(exc)
+            counters.record_stop(exc)
             return current, False
         counters.requests += 1
         counters.fetched += 1

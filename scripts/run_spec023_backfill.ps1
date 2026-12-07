@@ -28,7 +28,8 @@
     Interpreter to use. Default: the project virtual environment.
 
 .PARAMETER Delay
-    Seconds between requests to one origin. Never below 2 (SPEC-020 FR-5).
+    Seconds between requests to one origin. Never below 2 (SPEC-020 FR-5). An outlet whose floor in
+    gtaf.application.politeness is higher (Rustavi 2: 6 s) is walked at that floor, never faster (D-052).
 
 .PARAMETER MaxRequests
     Requests per walk invocation. Default 400 (SPEC-020 FR-8 / SPEC-023 section 4).
@@ -150,6 +151,27 @@ function Get-CacheVersions {
     return $counts
 }
 
+function Get-OutletRateLimitResumeAt {
+    <#
+        Return the instant an outlet's cursor says it may be walked again after a rate block, or $null when the
+        cursor holds no block or the cooldown has already passed (D-052). A 429/503 rests the outlet; the chain
+        reads the marker so it does not resume the wall, and moves on to its next step instead.
+    #>
+    param([string]$Outlet, [int]$CooldownHours)
+    $path = "data/backfill/$Outlet.json"
+    if (-not (Test-Path $path)) { return $null }
+    $cursor = Get-Content $path -Raw | ConvertFrom-Json
+    if (-not $cursor.rate_limited_at) { return $null }
+    $blockedAt = [datetime]::Parse(
+        $cursor.rate_limited_at,
+        [System.Globalization.CultureInfo]::InvariantCulture,
+        [System.Globalization.DateTimeStyles]::AssumeUniversal
+    )
+    $resumeAt = $blockedAt.AddHours($CooldownHours)
+    if ((Get-Date).ToUniversalTime() -lt $resumeAt) { return $resumeAt }
+    return $null
+}
+
 # --- Self-test: the step plumbing only, no database and no network ---------------------------------
 if ($SelfTest) {
     Write-Step "self-test: step plumbing only (no database, no network, no walk)"
@@ -227,7 +249,11 @@ if ($SelfTest) {
 
 $started = Get-Date
 $extractorVersion = (& $Python -c "from gtaf.domain.web import EXTRACTOR_VERSION; print(EXTRACTOR_VERSION)").Trim()
+# D-052: the rate-block cooldown is defined once in gtaf.application.politeness; read it so the chain and the
+# walk cannot disagree about how long a 429/503 rests an outlet.
+$cooldownHours = [int]((& $Python -c "from gtaf.application.politeness import RATE_LIMIT_COOLDOWN; print(int(RATE_LIMIT_COOLDOWN.total_seconds() // 3600))").Trim())
 Write-Step "SPEC-023 backfill sequence starting (delay ${Delay}s, $MaxRequests requests/run, window from $Start, extractor v$extractorVersion)"
+Write-Step "Per-outlet delay floors and a ${cooldownHours}h cooldown after HTTP 429/503 come from gtaf.application.politeness (D-052)."
 Write-Step "Only writer: the GTAF daily collection and validation tasks are disabled (D-051)."
 
 # --- Step 1: the cache must be single-version before any walk starts -------------------------------
@@ -268,7 +294,15 @@ foreach ($outlet in @("imedi", "tvpirveli", "rustavi2")) {
         "tvpirveli" { "3/5" }
         "rustavi2" { "4/5" }
     }
-    Write-Step "step $label - walk $outlet back to $Start (FR-1, FR-2)"
+    # D-052: the effective delay is the larger of --delay and the outlet's floor (politeness.py), and a cursor
+    # that marks a live rate block rests the outlet: skip it this session rather than resume the wall.
+    $outletDelay = [int]((& $Python -c "from gtaf.application.politeness import delay_for; print(int(delay_for('$outlet', $Delay)))").Trim())
+    Write-Step "step $label - walk $outlet back to $Start (FR-1, FR-2) at ${outletDelay}s/request"
+    $resumeAt = Get-OutletRateLimitResumeAt -Outlet $outlet -CooldownHours $cooldownHours
+    if ($resumeAt) {
+        Write-Step "  $outlet is rate-limited (HTTP 429/503); resting it until $($resumeAt.ToString('yyyy-MM-dd HH:mm:ss')) UTC (D-052); not retrying this session; moving to the next step"
+        continue
+    }
     $runs = 0
     $previous = -1
     while ($true) {
@@ -279,7 +313,7 @@ foreach ($outlet in @("imedi", "tvpirveli", "rustavi2")) {
         }
         $code = Invoke-Gtaf -Arguments @(
             "ingest-web", "--source", $outlet, "--backfill",
-            "--start", $Start, "--max-requests", "$MaxRequests", "--delay", "$Delay"
+            "--start", $Start, "--max-requests", "$MaxRequests", "--delay", "$outletDelay"
         ) -Label "backfill $outlet"
         if ($code -ne 0) {
             Write-Step "STOP: backfill $outlet exited $code"
@@ -290,6 +324,21 @@ foreach ($outlet in @("imedi", "tvpirveli", "rustavi2")) {
             $cursor = Get-Content $cursorPath -Raw | ConvertFrom-Json
             Write-Step "  cursor: next=$($cursor.next_position) requests=$($cursor.requests_total) oldest=$($cursor.oldest_date) complete=$($cursor.complete)"
             if ($cursor.complete -eq $true) { break }
+            if ($cursor.rate_limited_at) {
+                # D-052: the outlet answered a request with HTTP 429/503. That is politeness, not progress:
+                # resting it for the cooldown and moving to the next step is the fix for the 2026-12-06 hammering.
+                $blockedAt = [datetime]::Parse(
+                    $cursor.rate_limited_at,
+                    [System.Globalization.CultureInfo]::InvariantCulture,
+                    [System.Globalization.DateTimeStyles]::AssumeUniversal
+                )
+                $resumeAt = $blockedAt.AddHours($cooldownHours)
+                if ((Get-Date).ToUniversalTime() -lt $resumeAt) {
+                    $retry = if ($null -ne $cursor.retry_after) { ", Retry-After $($cursor.retry_after)s" } else { "" }
+                    Write-Step "  $outlet asked us to rest (HTTP 429/503 at $($cursor.rate_limited_at) UTC$retry); not retrying this session; it may resume after $($resumeAt.ToString('yyyy-MM-dd HH:mm:ss')) UTC (D-052); moving to the next step"
+                    break
+                }
+            }
             if ($cursor.stalled_reason) {
                 # Measured 2026-12-06: Imedi's /archive stops descending at page 199 and answers every higher
                 # page with the same 21 cards, so the outlet cannot be walked further back by this mechanism.

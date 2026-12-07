@@ -78,6 +78,7 @@ from gtaf.application.initialize import (
 )
 from gtaf.application.methods import ACTIVE_SEG_METHOD, EMBED_STRATEGY, FIT_SAMPLE
 from gtaf.application.networks import build_network
+from gtaf.application.politeness import delay_for
 from gtaf.application.report import build_report
 from gtaf.application.report_public import build_public_report
 from gtaf.application.report_web import ConcordanceBlock, build_web_report
@@ -2158,7 +2159,7 @@ def _run_backfill(
 
     result = backfill_source(
         source,
-        BrowserFetcher(delay_s=fetcher_delay),
+        BrowserFetcher(delay_s=delay_for(source.source_id, fetcher_delay)),
         store,
         start=date.fromisoformat(start) if start else DEFAULT_COVERAGE_START,
         max_requests=max_requests if max_requests is not None else DEFAULT_MAX_PAGES,
@@ -2180,6 +2181,12 @@ def _run_backfill(
     status = "ok"
     if result.robots_action == "halt":
         status = "robots changed — ask George (walk not started)"
+    elif result.rate_limited_until is not None:
+        retry = f", Retry-After {result.retry_after}s" if result.retry_after is not None else ""
+        status = (
+            f"rate-limited by the outlet{retry} — resting it; do not walk before "
+            f"{result.rate_limited_until.isoformat()}Z, move to the next step (D-052)"
+        )
     elif result.complete:
         status = "complete — reached the coverage start"
     elif result.stalled_reason is not None:
@@ -2280,6 +2287,7 @@ def _cmd_ingest_web(
             fetcher = BrowserFetcher(delay_s=delay)
             print(f"{'source':12} {'redated':>7}")
             for source in sources:
+                fetcher.delay_s = delay_for(source.source_id, delay)
                 written = redate_undated(source, fetcher, repo)
                 print(f"{source.source_id:12} {written:>7}")
             return EXIT_OK
@@ -2292,6 +2300,7 @@ def _cmd_ingest_web(
                 f"{'refused':>7} {'blocked':>7} {'failed':>6} {'left':>5}"
             )
             for source in sources:
+                fetcher.delay_s = delay_for(source.source_id, delay)
                 refreshed = refetch_bodies(
                     source,
                     fetcher,
@@ -2322,6 +2331,7 @@ def _cmd_ingest_web(
                 f"{'blocked':>7} {'failed':>6}"
             )
             for source in sources:
+                fetcher.delay_s = delay_for(source.source_id, delay)
                 filled = backfill_bodies(
                     source,
                     fetcher,

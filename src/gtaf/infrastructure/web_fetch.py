@@ -13,15 +13,19 @@ The fetcher also rate-limits per origin, so a nightly run does not become a burs
 
 from __future__ import annotations
 
+import email.utils
 import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from urllib.parse import urlparse
 
 from gtaf.domain.web import (
+    RATE_LIMIT_HTTP,
     HttpBlockedError,
+    RateLimitError,
     RequestTimeoutError,
     SiteDownError,
 )
@@ -212,8 +216,10 @@ class BrowserFetcher:
             Response body as text.
 
         Raises:
-            HttpBlockedError: On HTTP 403/429 — a permission or rate block, reported as itself rather than
-                hidden as a generic failure.
+            RateLimitError: On HTTP 429/503 — the origin asked us to slow down; carries ``Retry-After`` when
+                the response named one (D-052).
+            HttpBlockedError: On HTTP 403 — a permission block, reported as itself rather than hidden as a
+                generic failure.
             RequestTimeoutError: When the request exceeds ``timeout``.
             SiteDownError: When the host cannot be reached at the transport level.
             FetchError: On any other HTTP or transport failure, with the reason preserved.
@@ -225,8 +231,14 @@ class BrowserFetcher:
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 return str(response.read().decode("utf-8", errors="replace"))
         except urllib.error.HTTPError as exc:
-            if exc.code in (403, 429):
-                raise HttpBlockedError(f"HTTP {exc.code} for {url}") from exc
+            if exc.code in RATE_LIMIT_HTTP:
+                raise RateLimitError(
+                    f"HTTP {exc.code} for {url}",
+                    status=exc.code,
+                    retry_after=_parse_retry_after(exc),
+                ) from exc
+            if exc.code == 403:
+                raise HttpBlockedError(f"HTTP {exc.code} for {url}", status=exc.code) from exc
             raise FetchError(f"HTTP {exc.code} for {url}", status=exc.code) from exc
         except TimeoutError as exc:
             raise RequestTimeoutError(f"timeout for {url}") from exc
@@ -289,6 +301,36 @@ class BrowserFetcher:
             True when allowed.
         """
         return self.robots(url).allows(_path(url))
+
+
+def _parse_retry_after(exc: urllib.error.HTTPError) -> int | None:
+    """Return the seconds a rate-block response named in ``Retry-After``, or None.
+
+    Args:
+        exc: The ``HTTPError`` a 429/503 raised.
+
+    Returns:
+        Whole seconds to wait, or None when the response carried no header or an unparseable one.
+
+    Notes:
+        RFC 9110 allows either delta-seconds (``120``) or an HTTP-date. A delta is read directly; a date is
+        measured against the wall clock. A value we cannot read is None rather than a guess — the caller rests
+        the outlet for its own floor anyway (D-052).
+    """
+    raw = exc.headers.get("Retry-After")
+    if raw is None:
+        return None
+    raw = raw.strip()
+    if raw.isdigit():
+        return int(raw)
+    try:
+        when = email.utils.parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    delta = int((when - datetime.now(UTC)).total_seconds())
+    return max(0, delta)
 
 
 def _origin(url: str) -> str:

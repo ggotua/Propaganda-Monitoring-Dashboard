@@ -2123,3 +2123,52 @@ Consequences: broadcast collection stays frozen (D-033) and its corpus does not 
 job writes `logs/app.jsonl`, so a gap in that log is expected rather than a symptom. Revisit if broadcast collection is
 reopened: re-enable both tasks only after re-checking the YouTube block (SPEC-010) and confirming no walk is running.
 
+
+## D-052: A rate block rests the outlet for the chain session; Rustavi 2 walks at a 6 s floor
+
+Status: Accepted (2026-12-07). Recorded by the agent. The rule is entirely in code -- `application/politeness.py`,
+a cooldown marker on the backfill cursor, and `RateLimitError` raised by the fetcher. No requirement is reversed;
+this adds a politeness guard the backfill was missing.
+
+Context: on 2026-12-06 the SPEC-023 backfill walked Rustavi 2 into an HTTP 429 and kept walking into it. The walk had
+no memory of the block: each process started fresh, fetched the same page, got 429, stopped, and the next process (and
+the schedule) immediately tried the same page again. A single block never turned into a pause. The log shows the
+first 429 at **2026-12-06 20:57:35 local** and the last blocked run ending **21:57:23Z** -- about 60 consecutive runs
+across ~1 hour, each spending a request only to be refused. That is the defect: a host that asked for quiet received
+a steady drumbeat of requests instead.
+
+The immediate cost is the measured hour of wasted requests. The structural cost is the one that matters: any outlet
+can rate-limit, and none should be walked back into the wall for the length of a chain session.
+
+Decision:
+- The fetcher maps **HTTP 429 and 503** to a new `RateLimitError` (a subclass of `HttpBlockedError`) and reads
+  `Retry-After` -- delta-seconds or an HTTP-date -- into `retry_after`. A **403 stays a plain `HttpBlockedError`**: a
+  rate block and a permission block are different facts and are not conflated.
+- When a rate block ends an outlet's run, the run writes `rate_limited_at` (the run's instant) and the outlet's
+  `retry_after` onto that outlet's backfill cursor. The cooldown is `RATE_LIMIT_COOLDOWN` (6 h) measured from
+  `rate_limited_at`. Because it lives on the cursor, it survives the process: a later run reads the marker, not the
+  exception.
+- A run that starts inside the cooldown spends **zero requests** -- no listing head, no article page -- and returns
+  the resume instant. The chain skips the outlet and moves to its next step rather than resuming the wall.
+- A **clean run clears the marker**, so the outlet is walked normally next time; the cooldown is not a permanent block.
+- A per-outlet delay floor (`OUTLET_DELAY_OVERRIDES`, currently `rustavi2` at 6 s) is applied through `delay_for`,
+  which returns the larger of the caller's `--delay` and the floor. A manual delay can slow an outlet further, never
+  speed a resting one.
+- Every stop path funnels through `_Counters.record_stop`, so no branch can record a rate block without arming the
+  cooldown, and a distinct `ingest.source_rate_limited` event is logged alongside the existing `ingest.source_stopped`.
+
+Rejected:
+- **Treat 429 like 403 and just stop the walk.** That is exactly the observed defect: stopping the process does not
+  stop the next process, and the chain retries within the hour.
+- **Sleep inside the process for the cooldown.** A 6 h sleep holds the single database writer and blocks the rest of
+  the chain; the other outlets are ready to walk now.
+- **Exponential backoff on the same page.** Still spends requests against a host that asked for quiet, and still
+  cannot distinguish "slow down" (429/503) from "go away" (403).
+- **Guess a Retry-After when the header is absent.** "Never guess a classification": a 503 with no header records no
+  number and rests for the project's own floor.
+
+Consequences: a 429 or 503 now costs one refused request and then six hours of silence for that outlet, and the
+chain's remaining steps run instead of being blocked on a wall. The cooldown is per outlet, so one resting outlet does
+not stall the others. Revisit if outlets still rate-limit inside a normal session at the delay floor -- the floor or
+the cooldown length is then the lever, not the mechanism.
+

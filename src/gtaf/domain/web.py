@@ -28,15 +28,34 @@ class WebFetchError(RuntimeError):
     Attributes:
         status: HTTP status code the failure carried, or None when there was no HTTP response at all (a timeout,
             a transport failure) or the code did not matter to the caller.
+        retry_after: Seconds the origin asked us to wait before retrying, from a ``Retry-After`` header, or None
+            when the response named none. Only a rate block carries one.
     """
 
-    def __init__(self, message: str, *, status: int | None = None) -> None:
+    def __init__(
+        self, message: str, *, status: int | None = None, retry_after: int | None = None
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.retry_after = retry_after
 
 
 class HttpBlockedError(WebFetchError):
-    """HTTP 403/429 — a permission or rate block, not a transient failure (SPEC-020 FR-10)."""
+    """HTTP 403 — a permission block, not a transient failure (SPEC-020 FR-10)."""
+
+
+class RateLimitError(HttpBlockedError):
+    """HTTP 429/503 — the origin asked us to slow down (a rate block, not a permission one).
+
+    A subclass of :class:`HttpBlockedError` so every walk that already stops on a permission block stops on a
+    rate block the same way, while a caller that must tell the two apart — the SPEC-023 backfill circuit breaker
+    (D-052) — can. Distinct from a 403 because a 429/503 is politeness, not permission: the outlet will answer
+    again once it has rested, so the correct response is a cooldown, never a retry against the wall.
+    """
+
+
+# HTTP statuses that mean "slow down" rather than "forbidden" (SPEC-020 FR-10, D-052).
+RATE_LIMIT_HTTP = frozenset({429, 503})
 
 
 class SiteDownError(WebFetchError):
