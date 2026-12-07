@@ -1,6 +1,6 @@
 # STATUS — GTAF
 
-Last updated: **2026-12-06** (branch `report1-prep`) — **SPEC-023 §10.1 approved and implemented: Imedi's sitemap
+Last updated: **2026-12-07**. (2026-12-07 coverage pass: corpus 19,953 rows / 17,351 dated in-window (2026-10-01..2026-11-30); body cache 11,988 all at v2 covers Imedi 97.0 %, TV Pirveli 100 %, Rustavi 2 99.5 %, but GPB 7.9 %, POSTV 21.0 %, Formula 47.8 % -- below SPEC-022's 0.75 floor from an incomplete `--bodies` backfill (the pass ran ~5 times, ~400/source each, and recovered ~100 % of what it attempted -- not missing text). Imedi's 112 in-window no-body pages are structural (91 dead "News not found" links, 19 weather stub, 2 deleted since ingest), 0 extractor defects. Rustavi 2's id walk to 2026-10-01 is running detached (6 s/request, bodies cached by the walk); the SPEC-022 §4.3 measurement in `WEB-TOPIC-EVAL.md` is pending its end. See `COVERAGE-REPORT1.md`.) Previous state (2026-12-06, branch `report1-prep`) — **SPEC-023 §10.1 approved and implemented: Imedi's sitemap
 route.** George pre-approved the amendment on a measurement condition — the date element had to be found on **≥ 9 of
 10** sampled article pages *and* agree with the archive card date on every overlapping id — and both hold: **9 of 10**
 pages carry the stamp (the tenth is Imedi's own HTTP 200 `სიახლე ვერ მოიძებნა` template, i.e. not an article) and
