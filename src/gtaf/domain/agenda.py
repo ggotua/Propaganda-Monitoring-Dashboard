@@ -445,6 +445,33 @@ def body_coverage(n_stored: int, n_with_body: int) -> float:
     return n_with_body / n_stored
 
 
+def body_coverage_text_bearing(
+    bodies_with_prose: int, active_dated_in_window: int, structural_no_prose: int
+) -> float:
+    """Return coverage against the *text-bearing* population (SPEC-022 Amendment A1, FR-A1.5).
+
+    Args:
+        bodies_with_prose: Cached bodies that actually contain prose.
+        active_dated_in_window: Active, dated publications in the window (the gate's denominator).
+        structural_no_prose: Active publications that legitimately carry no prose (video / weather
+            stub / teaser). These are subtracted so the companion figure describes the retrievable
+            prose corpus, not the dead weight.
+
+    Returns:
+        ``bodies_with_prose / (active_dated_in_window - structural_no_prose)``, or 0.0 when the
+        text-bearing denominator is not positive (never a division by zero).
+
+    Notes:
+        This is a **companion** to :func:`body_coverage`, never a replacement: the gate
+        ``body_coverage >= MIN_BODY_COVERAGE`` stays on the full active denominator and is not
+        weakened by this figure (§A1.4, FR-A1.5).
+    """
+    denominator = active_dated_in_window - structural_no_prose
+    if denominator <= 0:
+        return 0.0
+    return bodies_with_prose / denominator
+
+
 def outlier_rate(n_modelled: int, n_outliers: int) -> float:
     """Return the share of modelled publications the fit left unclassified (FR-4, FR-9).
 

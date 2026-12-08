@@ -29,6 +29,7 @@ from gtaf.domain.web import (
     dedupe_key,
     extract_body,
     extract_excerpt,
+    imedi_article_absent,
     looks_like_article,
     newest_first,
     parse_article_date,
@@ -419,6 +420,10 @@ def store_article(
         rules end up drifting between them.
     """
     canonical = canonical_url(url)
+    if imedi_article_absent(page):
+        # FR-A1.1: a 200 "news not found" template is not a publication. Store nothing; the walk counts
+        # it as a hole in the id space (FR-16.2), exactly as it counts a 404 on the other id walks.
+        return StoredArticle(stored=0, with_text=False, duplicate=False, published_at=published_at)
     excerpt = extract_excerpt(page)
     digest: str | None = None
     chars = 0

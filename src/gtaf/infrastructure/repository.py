@@ -26,7 +26,7 @@ from gtaf.domain.framing import ClusterRecord, EntmanFunctions, FrameRow, TopicP
 from gtaf.domain.models import Channel, Programme, Video
 from gtaf.domain.segment import SegmentDraft
 from gtaf.domain.topics import TopicAssignment, TopicSummary
-from gtaf.domain.web import WebSource
+from gtaf.domain.web import PUBLICATION_ACTIVE_STATUS, WebSource
 
 
 def _utc_now() -> datetime:
@@ -796,7 +796,9 @@ class DuckDBRepository:
             "SELECT p.source_id, s.leaning, count(*), count(p.published_at), "
             "CAST(min(p.published_at) AS DATE), CAST(max(p.published_at) AS DATE) "
             "FROM publications p JOIN sources s ON s.source_id = p.source_id "
-            "GROUP BY 1, 2 ORDER BY 1"
+            "WHERE p.status = ? "
+            "GROUP BY 1, 2 ORDER BY 1",
+            [PUBLICATION_ACTIVE_STATUS],
         ).fetchall()
         return tuple(
             (
@@ -826,8 +828,8 @@ class DuckDBRepository:
         rows = self._conn.execute(
             "SELECT publication_id, title, coalesce(excerpt, '') FROM publications "
             "WHERE source_id = ? AND published_at IS NOT NULL "
-            "AND CAST(published_at AS DATE) BETWEEN ? AND ?",
-            [source_id, start, end],
+            "AND CAST(published_at AS DATE) BETWEEN ? AND ? AND status = ?",
+            [source_id, start, end, PUBLICATION_ACTIVE_STATUS],
         ).fetchall()
         return tuple((str(row[0]), str(row[1]), str(row[2])) for row in rows)
 
@@ -1557,9 +1559,10 @@ class DuckDBRepository:
               FROM publications
              WHERE published_at IS NOT NULL
                AND CAST(published_at AS DATE) BETWEEN ? AND ?
+               AND status = ?
              ORDER BY published_at, publication_id
             """,
-            [start, end],
+            [start, end, PUBLICATION_ACTIVE_STATUS],
         ).fetchall()
         return tuple(
             WebPublication(

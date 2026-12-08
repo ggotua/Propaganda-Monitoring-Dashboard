@@ -635,6 +635,11 @@ def extract_body(page: str) -> str:
 #       searched.
 EXTRACTOR_VERSION = 2
 
+# Publication lifecycle (SPEC-022 Amendment A1). A row is 'active' while its page is the stored
+# publication, and 'gone' once a 200 now answers the outlet's "news not found" template. Every
+# denominator filters on this value (FR-A1.3), so a retired row is never counted.
+PUBLICATION_ACTIVE_STATUS = "active"
+
 
 # Typographic quote marks normalised out of the dedupe key. Written as escapes so the linter does not read them
 # as ambiguous punctuation: U+201E, U+201C, U+201D, U+0022, U+0027, U+2018, U+2019, U+00AB, U+00BB.
