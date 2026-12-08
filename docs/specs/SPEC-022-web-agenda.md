@@ -671,3 +671,55 @@ and every answer in §16 stands as recorded there.
    George's and is recorded as a `decisions.md` entry. Until then FR-19 holds: the web report presents no
    topic figure as a finding.
 
+
+## 19. Amendment A1 (2026-12-07, George's decision) — "news not found" pages are not publications
+
+**Status: approved by George, 2026-12-07.** Implemented tests-first against migration `019`.
+
+Recorded from George's 2026-12-07 direction after the Coverage Report 1 measurement. This amends §4.4 and
+§14; it changes **no** threshold in §5. Implementation is gated on the body-backfill chain finishing (the
+database is single-writer, D-005) and is written **tests-first** against migration `019`.
+
+### A1.1 The finding
+
+Of Imedi's 112 in-window pages with no cached body, **91 are a dead link**: the id now answers an HTTP **200**
+with the template `<title>სიახლე ვერ მოიძებნა</title>` ("news not found") and no article container. These 91
+rows were stored as publications at discovery time. They are not publications, so counting them in any
+denominator is wrong: it makes the outlet's coverage look worse than the retrievable corpus and inflates the
+no-body count. (The other 21 are client-rendered weather stubs and two deleted-since-ingest articles; see A1.4.)
+
+### A1.2 The rule
+
+- **FR-A1.1 (not a publication).** A 200 response recognised by `domain.web.imedi_article_absent` (title is
+  `სიახლე ვერ მოიძებნა` with no `publishedAt` / `<time>` / `datetime=` stamp) SHALL NOT be stored as a
+  publication at ingest. `store_article` returns "stored 0" and the discovery counts it as a hole, exactly as
+  a 404 is counted on the id walks (FR-16.2). The recogniser already exists; this makes the ingest paths
+  honour it.
+- **FR-A1.2 (existing rows are retired, not deleted).** The 91 already-stored rows SHALL be marked
+  `status = 'gone'` via a new `publications.status` column (`'active' | 'gone'`, `NOT NULL DEFAULT 'active'`)
+  added by migration `019_publication_status.sql` (schema **18 → 19**). Rows are never deleted: a stored row
+  is evidence of what the crawler saw, and `agenda.body_missing` (§14) already names `gone` as a reason.
+- **FR-A1.3 (excluded from every denominator).** Every population that counts publications — the coverage
+  report, the agenda fit's `MIN_PUBLICATIONS` / `body_coverage` denominator, the weekly shares, and the
+  per-outlet window counts — SHALL filter `status = 'active'`. One shared predicate/constant is used so no
+  query can forget it (the same discipline as the `seg_method` filter on `segments`).
+- **FR-A1.4 (weather stubs are structural, not gone).** Client-rendered daily-weather stubs and
+  deleted-since-ingest articles whose page still **is** the stored publication are NOT `gone`; they stay in the
+  denominator as structural no-prose (they legitimately have no prose to cache).
+- **FR-A1.5 (companion metric, never a weaker gate).** Alongside `body_coverage` the run SHALL publish
+  `body_coverage_text_bearing = bodies_with_prose ÷ (active_dated_in_window − structural_no_prose)`. The
+  **gate** `body_coverage ≥ MIN_BODY_COVERAGE` stays on the full active denominator (never weakened).
+
+### A1.3 Acceptance tests (written before implementation)
+
+- `imedi_article_absent` is `True` for the saved not-found fixture and `False` for a body-bearing Imedi article.
+- `store_article` on an absent-template page writes no publication and reports a hole (FakeStore, no DB).
+- Migration 019 round-trip on a throwaway DB: `status` defaults to `'active'`; marking a row `'gone'` removes
+  it from the coverage population **and** the agenda fit input, while the row stays present in the table.
+- `body_coverage_text_bearing` equals the hand-computed value on a small fixed fixture.
+
+### A1.4 What this amendment does NOT do
+
+- It does not change `MIN_BODY_COVERAGE`, `MIN_PUBLICATIONS`, `MAX_OUTLIER_RATE` or any §5 threshold.
+- It does not delete the 91 rows, and it does not re-walk Imedi. No new walk runs without George's word.
+
