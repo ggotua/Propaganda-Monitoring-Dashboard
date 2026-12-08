@@ -1,21 +1,16 @@
 # Coverage report 1 — six outlets and the independent sites, 2026-10-01 … 2026-11-30
 
-Measured **2026-12-07** against `data/gtaf.duckdb` (schema version **18**), read-only, plus the article-body
-cache under `data/web-body/`. Corpus at measurement: **19,953 publications** across nine sources; **17,351**
-fall inside the window (dated `published_at` in 2026-10-01…2026-11-30); **51** are undated.
+Measured **2026-12-07** against `data/gtaf.duckdb` (schema version **18**, read-only) plus the article-body
+cache under `data/web-body/`. Corpus: **22,902 publications** across nine sources; **20,180** fall inside the
+window (dated `published_at` in 2026-10-01…2026-11-30); the rest are undated or out of window.
 
-The cache holds **11,988** bodies, all at extractor version **2** (single-version). Only **10,031** of them
-belong to a dated in-window publication; the rest are for out-of-window or undated rows. Overall in-window
-body coverage is therefore **10,031 / 17,351 = 57.8 %**.
-
-> **The headline is a body-coverage finding, and it corrects the working assumption.** The SPEC-023 chain
-> reported "complete" with 11,988 cached bodies, but the shared body pass (`gtaf ingest-web --bodies`) ran only
-> about **five** passes over `postv, formula, gpb, imedi, tvpirveli`. Each pass caches at most ~400 bodies per
-> source, so the three largest text sources are far from covered: **GPB 7.85 %, POSTV 20.95 %, Formula
-> 47.83 %** — all below SPEC-022's `MIN_BODY_COVERAGE = 0.75`. This is *recoverable*, not structural: the pass
-> recovered essentially every body it attempted (GPB 400/400, Formula 395/400 in the sampled runs); it simply
-> did not attempt enough. Imedi (97.0 %), TV Pirveli (100 %), Rustavi 2 (99.5 %) and the independent sites are
-> above the floor.
+> **The body backfill this report first flagged as incomplete has now run to completion.** Overall in-window
+> body coverage is **19,797 / 20,180 = 98.10 %** (the first snapshot measured 57.8 %). Every large source is now
+> above `MIN_BODY_COVERAGE = 0.75`: **GPB 99.77 %, POSTV 89.92 %, Formula 98.89 %** (were 7.85 %, 20.95 %,
+> 47.83 %); Imedi 97.02 %, Rustavi 2 99.02 %, TV Pirveli 100 %. The remaining no-body pages are **structural**
+> — a video, a live stream, a JavaScript shell or a dead link — not a page the backfill failed to reach. A
+> 30-page sample of each residual (POSTV 30/30, Rustavi 2 30/30, Imedi 30/30) found **no extractor defect**
+> (Section 3).
 
 ## 1. Per-outlet coverage inside the window
 
@@ -177,4 +172,68 @@ passes); and the structural classification of Imedi's 112 empty pages.
 **Does not support:** any six-outlet weekly *publication* comparison until the body backfill completes for the
 three large sources; any October figure for Rustavi 2 until its walk finishes; or any claim that GPB/POSTV/
 Formula lack text — they have it, it is simply not cached yet.
+
+## 7. Update — post-backfill refresh (2026-12-07)
+
+Sections 1–2 above are the **first snapshot** (body coverage 57.8 %, measured before the body pass finished).
+This update supersedes Section 1's coverage column and Section 2 with the completed-backfill figures. Figures
+come from `scripts/body_coverage.py` and `scripts/remaining_bodies.py` (read-only); classification from
+`scripts/classify_nobody.py`, which fetches each page at the outlet's floor through `BrowserFetcher` and scores
+it with the pipeline's own `extract_body`.
+
+### 7.1 Refresh of Section 1 (bodies with prose and coverage)
+
+| Source | In window | Bodies with prose | Body coverage | Days | First |
+|---|---:|---:|---|---:|---|
+| GPB | 5,552 | 5,539 | 99.77 % | 61/61 | 2026-10-01 |
+| Rustavi 2 | 4,182 | 4,141 | 99.02 % | 38/61 | 2026-10-24 |
+| Imedi | 3,755 | 3,643 | 97.02 % | 28/61 | 2026-10-05 |
+| TV Pirveli | 3,718 | 3,718 | 100.00 % | 61/61 | 2026-10-01 |
+| POSTV | 2,043 | 1,837 | 89.92 % | 61/61 | 2026-10-01 |
+| Formula | 897 | 887 | 98.89 % | 61/61 | 2026-10-01 |
+| Netgazeti | 32 | 31 | 96.88 % | 3/61 | 2026-11-26 |
+| Publika | 1 | 1 | 100.00 % | 1/61 | 2026-11-27 |
+| **Total** | **20,180** | **19,797** | **98.10 %** | | |
+
+Rustavi 2's id walk to 2026-10-01 completed: 4,182 in-window rows across 38/61 days, the oldest 2026-10-24
+(the archive gave nothing older on this walk); 163 rows are undated. Section 2's "below the floor" finding no
+longer holds — GPB 99.77 %, POSTV 89.92 %, Formula 98.89 % now clear `MIN_BODY_COVERAGE = 0.75`.
+
+### 7.2 The Imedi 28/61-day finding (SPEC-023 sitemap route)
+
+Imedi covers 28 of 61 days: 2026-11-04 to 2026-11-30 (full) plus a single 2026-10-05. The 33 missing days are
+2026-10-01 to 2026-11-03 (except 10-05). `logs/imedi-days.log` shows this is a **sitemap-coverage** limit, not a
+route skip: the saved sitemap snapshot holds 5,000 article ids in range 476269–485920 and the sitemap-route
+cursor is `complete=true, oldest_date=2026-10-05, next_position=476268` — the route walked every id the
+sitemap contains and reached no article older than 2026-10-05. The archive walk, too, stalls past page ~199 at
+the same day. So the October shortfall is "the sitemap does not list those ids", not "the route skipped them";
+no re-walk through these mechanisms can add October. (1,347 sitemap ids in range are not stored — non-article
+ids, duplicates under a reused slug, or pages that no longer serve an article.)
+
+### 7.3 Residual no-body pages are structural, across outlets
+
+A 30-page even sample of each residual set (fetched at the outlet's polite floor; scored with `extract_body`):
+
+| Outlet | uncached in window | sampled | video/embed | JS/live | thin/gone | extractor defects |
+|---|---:|---:|---:|---:|---:|---:|
+| POSTV | 206 | 30 | 29 | 1 | 0 | **0** |
+| Rustavi 2 | 41 | 30 | 7 | 0 | 23 | **0** |
+| Imedi | 112 | 30 | 0 | 0 | 30 | **0** |
+
+POSTV is a video outlet: its no-body pages are `<video>`/embed posts plus one live-stream ("live broadcast")
+shell. Rustavi 2's are video posts and thin/gone pages. Imedi's are dead links + weather stubs. In every case
+the page carries no server-rendered article prose for `extract_body` to find — the extractor is not the defect,
+so no extraction code is changed.
+
+### 7.4 A1 (approved 2026-12-07): the 91 Imedi dead links are retired, not deleted
+
+Amendment A1 (SPEC-022 §19) makes `store_article` reject a 200 "news not found" template (FR-A1.1) and adds
+`publications.status` (active|gone) via migration 019 so the 91 already-stored dead links are retired, never
+deleted (FR-A1.2). Every denominator filters `status = 'active'` through one constant (FR-A1.3). Counting only
+active Imedi rows, body coverage is **99.43 % (3,643 / 3,664)** and the companion **text-bearing** coverage is
+**100 %** — the 21 remaining active no-prose rows are weather stubs / deleted-since pages (FR-A1.4), which
+legitimately carry no prose. The gate is unchanged: `body_coverage >= 0.75` still runs on the full active
+denominator (FR-A1.5). Migration 019 and the shared filter are implemented and tested (`tests/test_publication_status.py`);
+applying the migration to the live database is the one remaining data step, deferred until the single writer
+is free (D-005).
 
