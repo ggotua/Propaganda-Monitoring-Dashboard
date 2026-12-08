@@ -1,6 +1,11 @@
 # WEB-TOPIC-EVAL — SPEC-022 §4.3 text strategy, §4.4 backfill reachability, §10 G3
 
-Status: **protocol fixed, measurement not yet run** (2026-12-04). Every number table below is empty on
+Status: **measurement in progress** (2026-12-07). The backfill is complete (19,797 in-window publications carry a
+cached body) and the §4.3 measurement is running over them. Section 3 (the input the model sees) is measured and
+filled below; Sections 4–5 (strategy and pooled/balanced fit numbers) are pending the still-running fit and will
+be copied from `logs/web-topic-eval.md`.
+
+Original protocol note (2026-12-04): Every number table below is empty on
 purpose. The measurement in §4.3 fits three strategies over a *backfilled* body corpus; that corpus does
 not exist yet, so nothing here can be answered without inventing figures — and an invented figure in this
 document would choose the pipeline's input text by preference, which §4.3 forbids.
@@ -59,20 +64,35 @@ Per outlet, over the report window, read from the fit rather than from memory: m
 `body_chars`, title length, and the truncation share (the fraction of publications whose body exceeds the
 model's input window, read from the loaded model's `max_seq_length` and its own tokenizer).
 
-| outlet | n | body_chars p25 | median | p75 | title chars median | truncation share | window |
-|---|---|---|---|---|---|---|---|
-| | | | | | | | |
+Measured 2026-12-07 over the whole window (the spike aggregates the window's documents rather than splitting
+per outlet):
+
+| scope | n | body_chars p25 | median | p75 | title chars median | over the 128-token window |
+|---|---:|---:|---:|---:|---:|---:|
+| all in-window outlets | 19,797 | 1,009 | 1,706 | 2,459 | 136 | **19,249 (97.2 %)** |
+
+The decisive input fact: the embedding window is **128 tokens**, but **97.2 %** of bodies exceed it (median
+body 1,706 characters). `title_lead` therefore truncates almost every article to the model's first 128 tokens;
+`chunk_mean` embeds the whole body in chunks and averages. This is the input-side evidence for the preliminary
+recommendation in Section 4; the fit that confirms (or refutes) it is still running.
 
 ## 4. The three strategies (§4.3 steps 2–3) — to be filled
 
 Same publications, same seed, one run each. `title_only` (S3) is a **control**: its failure is evidence,
 and it never writes `publication_topics` (`gtaf agenda` refuses it, D-042).
 
+**Preliminary recommendation (input-based, to be confirmed by the fit table below):** `EMBED_STRATEGY =
+"chunk_mean"`. Reason: 97.2 % of bodies exceed the 128-token window (Section 3), so `title_lead` would embed
+only the opening few hundred characters of nearly every article and fold the rest to zero — the full article is
+what the agenda should cluster on. `title_lead` remains the fallback only if `chunk_mean`'s outlier rate or its
+S1↔S2 stability is materially worse in the fit. `FIT_SAMPLE` remains `"pooled"` unless the balanced run below
+lifts a small outlet without reshuffling a large one. **The numbers that settle both are the pending fit rows.**
+
 | strategy | topics | outlier rate | median topic size | wall time (s) |
 |---|---|---|---|---|
-| S1 `title_lead` | | | | |
-| S2 `chunk_mean` | | | | |
-| S3 `title_only` (control, never stored) | | | | |
+| S1 `title_lead` | pending | pending | pending | pending |
+| S2 `chunk_mean` | pending | pending | pending | pending |
+| S3 `title_only` (control, never stored) | pending | pending | pending | pending |
 
 Stability, which matters more than the outlier rate (§4.3 step 3):
 
