@@ -61,6 +61,37 @@ table is the evidence that closes that condition, and `MIN_PUBLICATIONS = 200` i
 counts, not against the pre-backfill snapshot in §1 of the spec.
 
 
+### 2.1 Imedi day coverage: an empty October, and why (§4.4 reachability)
+
+Measured 2026-12-09 with `scripts/imedi_days.py` (read-only: the database and the saved snapshot, no
+network request, no walk started).
+
+Over the 61-day window Imedi has publications on **28 days** — 3,755 rows, 91 of them now retired. The 33
+missing days are **contiguous: 2026-10-01 … 2026-11-03**. The corpus starts on 2026-11-04; the only earlier
+rows are three articles dated 2026-10-05.
+
+The cause is the **snapshot, not the route**:
+
+- The saved snapshot `data/raw/imedi-sitemap/imedi-sitemap-2026-12-07T1110Z.xml` holds exactly 5,000 article
+  ids, spanning 476,269 … 485,920.
+- The route finished rather than skipping: its cursor reads `{"next_position": 476268, "requests_total":
+  4979, "oldest_date": "2026-10-05", "complete": true, "stalled_reason": null}`. Position 476,268 is exactly
+  `id_min − 1`, so the walk visited every id in the snapshot from the newest down to the floor and stopped
+  because nothing was left to read.
+- The snapshot is a **rolling window of the newest ~5,000 URLs** and is sparse below 480,816. Stored ids run
+  480,816 (2026-11-04) → 485,879 (2026-12-07) without a gap; the only ids under that (476,269 / 476,276 /
+  476,298) are all dated 2026-10-05. Between 476,400 and 480,815 the snapshot holds **no** ids at all, so no
+  walk of it could have recovered 2026-10-06 … 2026-11-03. At ~150 articles a day, 5,000 URLs is ≈33 days of
+  archive — exactly the 33 missing days.
+- 354 ids that the snapshot does hold were never stored, and 91 stored rows are `gone`. Those 354 sit inside
+  the *covered* date range (smallest missing id 480,830), so they are not the cause of the October hole; the
+  likeliest reading is that they were holes at discovery time (a 404, or the absent template of FR-16.2).
+  That reading is **not re-verified**, because A1.4 forbids a new walk without George's word.
+
+Consequence for the report window: Imedi's October is unreachable through the sitemap route. Recovering it
+would need a different discovery mechanism (archive-listing pagination, or a rate-limited id walk across the
+476,400–480,815 gap) — a strategy decision, not a re-run of the same command.
+
 ## 3. What the model sees (§4.3 step 1) — to be filled
 
 Per outlet, over the report window, read from the fit rather than from memory: median and quartiles of
