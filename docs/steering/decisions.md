@@ -78,7 +78,8 @@ never a bulk one.
 
 ## D-003: Reports are produced every two months (6 per year)
 
-Status: Accepted (2026-11-11)
+Status: Accepted (2026-11-11). **Superseded by D-053 -- first-window wording only** (2026-12-09): the two-month
+cadence above stands; which window is *first* is now the one-month pilot D-053 fixes.
 
 Context: `KICKOFF.md` Task 0 asked whether "bimonthly" meant every two months or twice
 a month. `APP-OVERVIEW.md` contains no report cadence at all — the word does not appear
@@ -2171,4 +2172,61 @@ Consequences: a 429 or 503 now costs one refused request and then six hours of s
 chain's remaining steps run instead of being blocked on a wall. The cooldown is per outlet, so one resting outlet does
 not stall the others. Revisit if outlets still rate-limit inside a normal session at the delay floor -- the floor or
 the cooldown length is then the lever, not the mechanism.
+
+## D-053: The first deliverable is a one-month pilot; the two-month cadence resumes after it
+
+Status: Accepted (2026-12-09). Decided by George in session. **Supersedes D-003's first-window wording only**: the
+two-month cadence, the six-reports-a-year rhythm and the M6 requirement for fixed-length comparison periods all
+stand as D-003 wrote them.
+
+Context: D-003 fixed a report every two months, and named its own cost -- "the first report's period [is] a silent
+assumption". Nobody since has said which window is the first one, so the assumption stayed silent while the corpus
+grew. It can no longer stay silent: the corpus starts 2026-10-01 and its first month is not uniform. Imedi holds
+**no publication dated 2026-10-01 ... 2026-11-03** (SPEC-022 A1 §2.1; measured 2026-12-09, its first November
+publication is 2026-11-04 11:13), and the one route that reaches into that hole is partial and decaying (SPEC-023
+§10.2: the Internet Archive's index holds ~a quarter of it, and an id listed on 2026-12-07 already answered "news
+not found" on 2026-12-09). A first window of 2026-10-01 ... 2026-11-30 would therefore lead with a month in which
+the largest pro-government outlet is silent for a reason that is ours, and every later "change versus previous
+period" figure would inherit that hole as its baseline.
+
+Decision:
+
+- The **first deliverable is a pilot report for 2026-11-01 ... 2026-11-30** -- one calendar month, all six outlets.
+- **Bimonthly reports follow from 2026-12-01 ... 2027-01-31**, then every two months (2027-02-01 ... 03-31, and so
+  on): D-003's cadence resumes at the second report.
+- **The pilot is the baseline period.** "Change versus the previous period" in every later report compares against
+  2026-11-01 ... 2026-11-30. No period before it is a baseline, and the pilot itself carries no change figures.
+- **Imedi's 2026-11-01 ... 11-03 gap is stated, never filled by estimate.** The pilot reports Imedi on 27 of the
+  30 days and names the three missing ones in its coverage block. Rows recovered later through the Internet Archive
+  carry `discovery_source = archive` and are **excluded from every pilot share** (SPEC-023 §10.2 route A, which
+  George approved for exactly this purpose on 2026-12-09).
+- **The window is a parameter.** Neither window is hardcoded: the pilot month and the two-month periods are
+  arguments to the same run, and every figure carries its window (SPEC-022 FR-6/FR-20, SPEC-019 field 9).
+- In the report series **the pilot is report 1**, which is what "the baseline period" means in SPEC-019 and in
+  ANALYSIS-BRIEF §6: reports 1 and 2 carry no narrative cards, report 2 (2026-12-01 ... 2027-01-31) is the first
+  "change versus previous period" report, and cards begin with report 3 (2027-02-01 ... 03-31).
+
+Rejected:
+
+- **First window = 2026-10-01 ... 2026-11-30** (D-003 read literally, two calendar months). Its first half is the
+  month the pipeline cannot see Imedi in, and that footnote would be carried by report 1 and by every comparison
+  measured against it.
+- **Leave the baseline implicit** ("report 1 is whatever the first report turns out to be"). The baseline is the
+  denominator of every change figure; an implicit baseline is the silent assumption D-003 already priced.
+- **Wait for October to be filled, then report two months.** The fill is partial (~a quarter, SPEC-023 §10.2.3), it
+  decays day by day, and waiting spends reachable history to protect a window shape.
+- **A separate "pilot" that is not report 1** (so numbering starts clean at 2026-12-01). It would leave the project
+  with two baselines -- the pilot's and report 1's -- and no rule for which one a change figure means.
+
+Consequences: the pilot window holds **13,072** six-outlet publications measured 2026-12-09 (12,797 with a cached
+body, 97.90 %; five of the six cover all 30 days, Imedi 27), so a one-month pilot is a smaller denominator than a
+two-month report and every share must show it. D-003's fixed-length rule applies to every comparison from report 2
+onward, where every window is two months; the **single** exception is report 2 versus the pilot, which compares a
+two-month window against a one-month baseline -- **shares are comparable, absolute counts are not**, and that
+asymmetry is stated wherever the two are placed side by side. `docs/COVERAGE-REPORT-PILOT.md` is the pilot's
+coverage evidence; the first real topic fit runs on this window once the §4.3 measurement settles `EMBED_STRATEGY`
+and `FIT_SAMPLE`. Revisit if: the audience wants the pilot repeated on a two-month window (then report 2's change
+figures would need re-basing), or if Imedi's October gap is ever filled far enough that a 2026-10-01 baseline
+becomes the better one -- that would be a new decision, not a reinterpretation of this one.
+
 
