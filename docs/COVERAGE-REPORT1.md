@@ -233,7 +233,46 @@ deleted (FR-A1.2). Every denominator filters `status = 'active'` through one con
 active Imedi rows, body coverage is **99.43 % (3,643 / 3,664)** and the companion **text-bearing** coverage is
 **100 %** — the 21 remaining active no-prose rows are weather stubs / deleted-since pages (FR-A1.4), which
 legitimately carry no prose. The gate is unchanged: `body_coverage >= 0.75` still runs on the full active
-denominator (FR-A1.5). Migration 019 and the shared filter are implemented and tested (`tests/test_publication_status.py`);
-applying the migration to the live database is the one remaining data step, deferred until the single writer
-is free (D-005).
+denominator (FR-A1.5). Migration 019 and the shared filter are implemented and tested (`tests/test_publication_status.py`).
+The live-database step that this snapshot left open was performed on **2026-12-09** — see §7.5.
+
+### 7.5 A1 applied to the live database (2026-12-09)
+
+The single writer was free, so the migration and the retirement ran for real, each with its own evidence rather
+than an assumption:
+
+1. **Migration 019 applied.** `gtaf init-db data/gtaf.duckdb` printed `db.migrated … (schema_version=19, applied
+   1 migration(s))`; `gtaf schema-version` then printed `19`. A copy of the pre-migration file was taken first
+   (`.tmp/gtaf.duckdb.pre-019.bak`, git-ignored). Live counts after it: **22,811 `active`, 91 `gone`**, all 91
+   under `imedi`.
+2. **The 91 dead links were re-read before being retired**, not retired on this report's word. A new read-only-by-
+   default tool (`scripts/retire_imedi_gone.py`) fetched all **112** active uncached in-window Imedi pages at 2 s
+   through the project's polite `BrowserFetcher` (robots honoured, no extractor change) and asked the pipeline's
+   own `imedi_article_absent`: **91 absent(gone), 21 article(stays active), 0 robots-blocked, 0 fetch errors.** The
+   script then marked exactly those 91 `status = 'gone'` (one `UPDATE` per row inside one transaction) and deleted
+   nothing. Per-id evidence: `logs/retire-imedi-gone.log`. The 21 that stay active are the weather stubs and the
+   deleted-since-ingest articles FR-A1.4 keeps in the denominator.
+3. **Coverage re-measured on the active denominator** (`scripts/body_coverage.py`, `scripts/remaining_bodies.py`,
+   both now filtering `status = 'active'`):
+
+| Source | In window (active) | Bodies with prose | Uncached | Body coverage |
+|---|---:|---:|---:|---|
+| GPB | 5,552 | 5,539 | 13 | 99.77 % |
+| Rustavi 2 | 4,182 | 4,141 | 41 | 99.02 % |
+| Imedi | 3,664 | 3,643 | 21 | **99.43 %** |
+| TV Pirveli | 3,718 | 3,718 | 0 | 100.00 % |
+| POSTV | 2,043 | 1,837 | 206 | 89.92 % |
+| Formula | 897 | 887 | 10 | 98.89 % |
+| Netgazeti | 32 | 31 | 1 | 96.88 % |
+| Publika | 1 | 1 | 0 | 100.00 % |
+| **Total** | **20,089** | **19,797** | **292** | **98.55 %** |
+
+The 91 retired rows are the difference between this table's 20,089 and the 20,180 in §1 and §7.1; the body count
+(19,797) is unchanged because none of the retired rows had a body. Imedi's companion figure is
+`body_coverage_text_bearing = 3,643 / (3,664 − 21) = 100 %`. **The gate itself is untouched**: the FR-8 check still
+runs `body_coverage >= 0.75` on the full active denominator (FR-A1.5), which Imedi clears at 99.43 % before any
+companion figure is consulted.
+
+Reproduce (read-only): `python scripts/body_coverage.py`, `python scripts/remaining_bodies.py`, and
+`python scripts/retire_imedi_gone.py` (dry run; add `--apply` to write).
 
