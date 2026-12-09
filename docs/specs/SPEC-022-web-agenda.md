@@ -36,9 +36,9 @@ Three design decisions carry the spec:
    publication is the unit of evidence D-034 §5 fixed, and it is not interchangeable with a 30-second
    segment (D-034 §1). Web-specific parameters are chosen by measurement (§4.3), not carried over by
    assumption.
-3. **The window is the report period** (two months, D-003). A fit is versioned, and re-fitting later is
-   a new run with a new `method_version`, because a topic model's clusters are not stable objects across
-   corpus growth (§15, risk 1).
+3. **The window is the report period** (D-003's two-month cadence; the first report is the one-month pilot
+   2026-11-01 … 2026-11-30, D-053). A fit is versioned, and re-fitting later is a new run with a new
+   `method_version`, because a topic model's clusters are not stable objects across corpus growth (§15, risk 1).
 
 ### Volume at hand — an illustrative *pre-backfill* snapshot (`docs/STATUS.md`, 2026-12-04)
 
@@ -183,6 +183,13 @@ topics?* Protocol, recorded in `docs/WEB-TOPIC-EVAL.md`:
 `title_only` (S3) is fitted **as a control only**. It never writes `publication_topics`: D-042 already
 established that labelling a publication from its title measures the headline, not the article.
 
+**Which window the measurement runs on, and which window uses it.** The measurement (§4.3) runs once, on the
+widest window the corpus holds (2026-10-01 … 2026-11-30, the window `docs/WEB-TOPIC-EVAL.md` measures): its job is
+to settle a *method*, and a method is not a property of a month. The values it settles are then applied to the
+**pilot window 2026-11-01 … 2026-11-30**, which is the first real fit and the report series' baseline (D-053). No
+number from the measurement run reaches a report: the run that produces report 1's figures is a fit on the pilot
+window with the settled `EMBED_STRATEGY` and `FIT_SAMPLE`.
+
 ### 4.4 The body text does not exist yet — this spec creates the cache
 
 D-034 §6 decided that body text is *transient — a git-ignored cache, used for analysis and not
@@ -226,7 +233,7 @@ and no rationale below depends on a snapshot number.
 | Outliers | stored as a count on the run; **not** written to `publication_topics` | §3 Never. |
 | `method_version` | `webtopic-<model>-<strategy>-1` | D-009: a re-run with a different strategy must not look like the same method. |
 | `LABEL_PROMPT_VERSION` | `webtopic-label-v1` | Prompt changes invalidate the label cache (SPEC-005). |
-| Window | the report period (two months, D-003) | The unit of delivery, and long enough that weekly cells can be computed by grouping, not by a second fit. |
+| Window | the report period — the pilot month **2026-11-01 … 2026-11-30** first, then D-003's two months (D-053) | The unit of delivery, and long enough that weekly cells can be computed by grouping, not by a second fit. The window is a parameter, never a constant. |
 
 ## 6. Data model and write protocol
 

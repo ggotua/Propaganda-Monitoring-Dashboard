@@ -1,10 +1,10 @@
 # Georgian TV Agenda & Framing — Analysis Brief
 
-**Version:** 2.0
-**Date:** 2026-12-01
-**Status:** `planning` — **NOT approved.** See [ANALYSIS-BRIEF.status](ANALYSIS-BRIEF.status). Only George sets
-that file to `approved`; the earlier delegation of approvals ended with
-[D-047](steering/decisions.md). Until then this brief authorises nothing.
+**Version:** 2.1
+**Date:** 2026-12-09
+**Status:** `approved` — v2.1 amends **windows and baseline only** (D-053), at George's direction of 2026-12-09.
+See [ANALYSIS-BRIEF.status](ANALYSIS-BRIEF.status). Only George sets that file to `approved`; the earlier
+delegation of approvals ended with [D-047](steering/decisions.md). The analytical content of v2.0 is unchanged.
 **Analyst:** George
 **System:** GTAF (Georgian TV Agenda & Framing) — see [APP-OVERVIEW.md](../APP-OVERVIEW.md)
 **Rigor tier:** `[DA]`/`[ML]` = Formal SDD-DA; `[SW]` = Structured SDD-V2 ([D-001](steering/decisions.md))
@@ -14,9 +14,12 @@ that file to `approved`; the earlier delegation of approvals ended with
 ## 1. Background & Context
 
 Six Georgian broadcasters — Imedi, TV Pirveli, Rustavi 2, POSTV, GPB (First Channel) and Formula — publish text
-on their own websites as well as video on YouTube. The archive begins **2026-10-01** and grows daily; a report is
-produced **every two months, six per year** ([D-003](steering/decisions.md)), for an audience of experts,
-activists, politicians and diplomats.
+on their own websites as well as video on YouTube. The archive begins **2026-10-01** and grows daily. Reporting
+begins with a **one-month pilot for 2026-11-01 … 2026-11-30**, which is the **baseline period**; **two-month
+reports follow from 2026-12-01 … 2027-01-31 and then every two months, six per year**
+([D-003](steering/decisions.md), [D-053](steering/decisions.md)), for an audience of experts, activists,
+politicians and diplomats. The window is a **parameter**, never a constant: the same run produces the pilot month
+and every later two-month period.
 
 As of 2026-11-26 the **broadcast corpus is frozen**: YouTube blocks transcript access from this project's IP at
 the transport layer ([D-033](steering/decisions.md): a `429` in our client, `IpBlocked` in an independent one, and
@@ -101,6 +104,13 @@ Facts in this section are traceable to existing documents. POSTV, GPB and Formul
 | Outlet yield differs | Rustavi 2: 16 of 43 discovered pages carried usable text (video-heavy/blocked article pages) | D-046 |
 | `supportive` class | structurally rare — 6 rows corpus-wide; hard news rarely carries praise and reported self-praise is `neutral` by rule | D-046 |
 
+**Measured corpus at v2.1 (2026-12-09, read-only, schema 19):** **22,902 publications** across nine sources, of
+which the **pilot month 2026-11-01 … 2026-11-30 holds 13,105** (six outlets 13,072; independents 33). Body coverage
+on the pilot window is **97.90 %** for the six outlets. Five of the six outlets publish on all 30 days; **Imedi has
+no publication dated 2026-11-01 … 11-03** — a stated gap, with no rows dated earlier than 2026-11-04 11:13 — so the
+pilot reports Imedi on 27 of 30 days. The per-outlet figures, the per-day table and the residual no-body rows are in
+[COVERAGE-REPORT-PILOT.md](COVERAGE-REPORT-PILOT.md).
+
 Every web figure is a statement about publications, not broadcasts. Body text is **cached from first collection**,
 because pages get edited or removed, and the cache stays within D-034 §6: body text is transient, git-ignored and
 never redistributed.
@@ -133,9 +143,14 @@ is coverage and classification error, both reported rather than tested away.
 
 - **Workbench** — a Streamlit app (English UI) to pick outlets, period and programme type, run or refresh methods,
   set the prevalent-topic threshold, and compose chart blocks.
-- **Report** — one self-contained bilingual HTML dashboard per two-month window, with a methodology block,
-  validation figures and an "AI-generated, verify against source" notice linking to the publication URL.
-- **Narrative Card** — from report 3 onwards. Reports 1 and 2 contain no cards; report 1 is the baseline period.
+- **Report** — one self-contained bilingual HTML dashboard per reporting window, with a methodology block,
+  validation figures and an "AI-generated, verify against source" notice linking to the publication URL. Report 1
+  is the **pilot month 2026-11-01 … 2026-11-30** and the **baseline period**; report 2 covers
+  **2026-12-01 … 2027-01-31** and carries the first "change versus previous period" figures; from report 2 onward
+  every window is two months ([D-053](steering/decisions.md)). The one comparison of a two-month window against
+  the one-month pilot compares **shares**, not absolute counts, and says so.
+- **Narrative Card** — from report 3 onwards. Reports 1 and 2 contain no cards; report 1 is the baseline period
+  (the pilot month, D-053).
   A card has these nine fields:
   1. name (EN/KA);
   2. a 2–3 sentence description;
@@ -178,9 +193,9 @@ The analysis is complete for a window when:
 | R6 | **Pages change or disappear.** | A figure computed today may not be re-computable next month. | Body text cached from first collection (D-034 §6); date and commit hash recorded with measured facts. |
 
 **Assumptions stated as assumptions, not facts:** that the websites' published text is a meaningful proxy for
-what an outlet chooses to emphasise; that two months is long enough for a frame to be visible and short enough to
-be current; and that the three unmeasured-at-scale outlets collect at a rate that satisfies the analytical-policy
-gates.
+what an outlet chooses to emphasise; that the pilot month is long enough to calibrate the pipeline and that two
+months afterwards is long enough for a frame to be visible and short enough to be current (D-053); and that the
+three unmeasured-at-scale outlets collect at a rate that satisfies the analytical-policy gates.
 
 ---
 
@@ -188,9 +203,10 @@ gates.
 
 - [APP-OVERVIEW.md](../APP-OVERVIEW.md) — system master plan
 - [steering/decisions.md](steering/decisions.md) — D-033/D-034 (two corpora), D-045/D-046 (concordance withdrawn,
-  leaning unassigned), D-047 (this pivot)
+  leaning unassigned), D-047 (this pivot), D-053 (the pilot month and the baseline)
 - [ANALYTICAL-POLICY.md](ANALYTICAL-POLICY.md) — the binding publication gates
 - [SOURCE-FEASIBILITY.md](SOURCE-FEASIBILITY.md) — POSTV/GPB/Formula measurement (2026-12-01)
+- [COVERAGE-REPORT-PILOT.md](COVERAGE-REPORT-PILOT.md) — the pilot window's coverage, per outlet and per day
 - [WEB-FINDINGS.md](WEB-FINDINGS.md) — first web-corpus findings and their limits
 - [STATUS.md](STATUS.md) — session state and the "waiting for George" list
 
