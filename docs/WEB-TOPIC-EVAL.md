@@ -1,9 +1,12 @@
 # WEB-TOPIC-EVAL — SPEC-022 §4.3 text strategy, §4.4 backfill reachability, §10 G3
 
-Status: **measurement in progress** (2026-12-07). The backfill is complete (19,797 in-window publications carry a
-cached body) and the §4.3 measurement is running over them. Section 3 (the input the model sees) is measured and
-filled below; Sections 4–5 (strategy and pooled/balanced fit numbers) are pending the still-running fit and will
-be copied from `logs/web-topic-eval.md`.
+Status: **measurement in progress** (run restarted 2026-12-09, output `logs/web-topic-eval.md`). The backfill is
+complete (19,797 in-window publications carry a cached body) and the §4.3 measurement is running over them.
+Section 3 (the input the model sees) is measured and filled below; Sections 4–5 (strategy and pooled/balanced fit
+numbers) are pending the running fit and will be copied from `logs/web-topic-eval.md`. The 2026-12-07 run stopped
+after `title_lead` without writing the remaining rows; this restart runs all three strategies and both fit samples
+in one pass, and the loader this time filters `status = 'active'` (A1, FR-A1.3) — the population is unchanged,
+because no retired row ever had a body.
 
 Original protocol note (2026-12-04): Every number table below is empty on
 purpose. The measurement in §4.3 fits three strategies over a *backfilled* body corpus; that corpus does
