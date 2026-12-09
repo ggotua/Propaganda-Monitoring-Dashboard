@@ -881,6 +881,40 @@ the hole**, not all of it. It is, however, the only October source measured to e
 4. **Order matters more than usual.** 480,830 went from "in the snapshot" to "news not found" in two days, so the
    Archive's list is a decaying asset in the same way the sitemap is; waiting costs coverage.
 
+#### 10.2.6 George's decision (2026-12-09): route A, marked and excluded from pilot shares
+
+**Route A is approved** — recorded as [D-054](../../steering/decisions.md). The approval is narrow and it is
+conditional in exactly one place: nothing runs until the SPEC-022 §4.3 measurement has finished, because that
+measurement owns the machine and the topic question outranks one outlet's October.
+
+The requirement this amendment adds, **FR-17**, in the shape the implementation must take:
+
+- **FR-17** THE SYSTEM SHALL discover publications for one outlet from a **saved Internet-Archive CDX URL list**
+  (a file on disk, not a live index query at run time), fetch each listed URL **at the live outlet** through the
+  existing article-page read (FR-16.1's stamp, FR-16.3's body, A1's absent-template check), and record
+  `discovery_source = 'archive'` on every row it stores. It SHALL keep a cursor over the list, apply D-052's 429/503
+  cooldown, honour the 2 s floor, and never request `web.archive.org` itself.
+- **FR-17.1** THE SYSTEM SHALL skip a listed URL whose page is the absent template (a hole, never an undated row)
+  and SHALL count it separately from a URL it did not reach.
+- **FR-17.2** A publication's date SHALL come from the page's own stamp (FR-16.1). The archive's capture timestamp
+  is **not** a publication date and SHALL NOT be stored as one.
+- **FR-17.3** Rows with `discovery_source = 'archive'` SHALL be **excluded from every pilot share** (D-053) and
+  SHALL be counted, and reported, separately in the coverage block — the pilot's numbers and the recovered rows are
+  two different facts.
+- **FR-17.4** BEFORE the first walk, THE SYSTEM SHALL replay **5 mid-band ids (477,xxx … 480,xxx)** from the saved
+  list and record their outcome, because the only two October articles measured in 10.2.1 are 2026-10-05 ids — the
+  one day the corpus already covers — and the mid-band behaviour is untested.
+
+`discovery_source` needs a column: **migration 020**, `publications.discovery_source TEXT NOT NULL DEFAULT 'native'`
+(values `native` — the outlet's own listing, sitemap or feed — and `archive`), so every existing row is `native`
+without a backfill and the *filter* is a plain equality on a non-null column rather than a three-valued NULL test
+(the same discipline as `status` in A1). One shared constant holds the value, and one shared predicate holds the
+pilot-share filter, so no query can include archive rows by accident.
+
+Cost, unchanged from 10.2.4: **1,547 requests ≈ 52 min** at the 2 s floor, run as four capped runs of ~400, which
+is also how it avoids competing with anything else for the writer. Priority order after the decision: the §4.3
+measurement finishes → this walk → the first fit on the pilot window (D-053).
+
 #### 10.2.5 What this amendment does not do
 
 - It runs no walk, opens no database, writes no cursor, re-dates no row (A5), and changes no requirement: FR-15 and
@@ -888,7 +922,8 @@ the hole**, not all of it. It is, however, the only October source measured to e
 - It does not claim the page changed: 476,276 returns the same 823 characters §8.1 measured, at its own URL. What
   changed is the number of URL forms that serve it.
 - It does not decide A, B, C or D, does not raise a cap, and does not touch the SPEC-022 topic measurement that was
-  running throughout.
+  running throughout. *(Written 2026-12-09 before George's answer; §10.2.6 is that answer — route A — so read this
+  section as the record of what the measurement alone decided.)*
 
 
 

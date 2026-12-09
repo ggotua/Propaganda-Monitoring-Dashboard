@@ -2229,4 +2229,52 @@ and `FIT_SAMPLE`. Revisit if: the audience wants the pilot repeated on a two-mon
 figures would need re-basing), or if Imedi's October gap is ever filled far enough that a 2026-10-01 baseline
 becomes the better one -- that would be a new decision, not a reinterpretation of this one.
 
+## D-054: Route A fills Imedi's October gap — archive-discovered rows, marked and kept out of pilot shares
+
+Status: Accepted (2026-12-09). Decided by George in session, on the evidence recorded in SPEC-023 §10.2 (the
+amendment text was written the same day; §10.2.6 is the decision). No approved requirement is reversed: this adds a
+discovery mechanism (SPEC-023 FR-17) in front of the article-page read FR-16 already approved.
+
+Context: Imedi has **no publication dated 2026-10-01 ... 2026-11-03**. Four routes were measured (§10.2): the id
+route is **dead** — every URL shape answers HTTP 200 with a Next.js shell that carries no `<h1>`, no stamp and no
+prose, and only the exact slug serves an article; the live id walk can therefore store undated empty rows, which is
+worse than a gap (route C). The sitemap route reaches 2026-10-05 and no further, and its tail drops (route D). The
+Internet Archive's CDX index, by contrast, holds **1,298 distinct article ids / 1,547 URLs inside the hole's id band
+(476,269 … 480,815)** — about a quarter of the missing month — with those pages captured while they were live.
+
+Decision:
+
+- **Route A is the route.** The saved CDX URL list is the discovery source; each URL is fetched **at the live
+  outlet**, politely (2 s, robots honoured, D-052's 429/503 cooldown), and the page's **own** stamp and body are
+  stored through SPEC-023 FR-16.1/16.3. `web.archive.org` is never requested for a page: the Archive supplies the
+  list, not the text.
+- **Every such row is marked `discovery_source = 'archive'`** (migration 020, default `native` so no existing row
+  needs a backfill) and **excluded from every pilot share** ([D-053](#d-053-the-first-deliverable-is-a-one-month-pilot-the-two-month-cadence-resumes-after-it)):
+  the pilot's denominator stays the corpus the outlet's own mechanisms reached.
+- **An absent page is a hole, not an undated row** (FR-17.1): the A1 template check applies, and the capture
+  timestamp is never used as a publication date (FR-17.2).
+- **Five mid-band ids are replayed before the walk** (477,xxx … 480,xxx). The two October articles measured were
+  both 2026-10-05 ids — the one October day the corpus already covers — so the behaviour across the days that are
+  actually missing is still untested.
+- **Sequencing:** the SPEC-022 §4.3 measurement finishes first (it owns the machine and decides the method), then
+  this walk in four capped runs of ~400 requests, then the first topic fit on the pilot window.
+
+Rejected:
+
+- **Route B (replay through `web.archive.org`)** — the decode probe was never run (George's limit was index queries
+  only), it would make a second host the source of the text, and archive.org answers 429 to polite clients at this
+  cadence. Kept in the record as the fallback for the remainder if A's yield disappoints.
+- **Route C (synthesize URLs and walk the id space)** — measured dead: 4,416 requests for shells, and the shells
+  would store undated rows with no prose, i.e. invent a corpus.
+- **Route D alone** — it cannot reach 2026-10-01 ... 10-04 at all.
+- **Wait for a better source.** An id captured on 2026-12-07 answered "news not found" by 2026-12-09; the list is a
+  decaying asset and waiting spends it.
+
+Consequences: about a quarter of Imedi's missing month becomes dateable evidence, and it does **not** change the
+pilot's figures by construction — the pilot reports Imedi on 27 of 30 days either way (D-053). The recovered rows are
+reported beside the pilot, never inside it, which is also the honest way to present them: they are a sample of what
+the outlet published, not an equally-sampled corpus. Revisit if: route A's live yield falls below roughly half the
+list (the decay is then faster than the walk, and route B's probe becomes the next measurement), or if it recovers
+enough to justify offering George a re-based 2026-10-01 baseline — a new decision, not a reinterpretation of D-053.
+
 
