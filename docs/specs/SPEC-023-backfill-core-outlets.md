@@ -749,4 +749,146 @@ Two more measurements, because FR-16.3 promises body text:
 - It does not run automatically. Ordering (George, 2026-12-06): the route runs **after the current chained backfill
   finishes and this branch is merged**, so the machine never has two writers of the same corpus at once.
 
+### Amendment 10.2 (2026-12-09, evidence only, nothing approved): the URL alone decides whether Imedi serves an article
+
+**The question.** SPEC-022 A1 §2.1 measured Imedi's corpus as 28 covered days of 61, with **2026-10-01 …
+2026-11-03 contiguous and empty**, and recorded that the 5,000-id snapshot cannot fill it. George then asked for
+the two remaining feasibilities, read-only and inside one budget: **(a)** does an article resolve by id alone (the
+URL with a wrong or an empty slug), and **(b)** what does the Internet Archive's index hold for those 33 days.
+
+**What ran.** 2026-12-09, 22:45–23:35 local, while the SPEC-022 topic measurement was running on the same machine:
+**26 requests to `imedi.ge`** two seconds apart (one of them an accidental duplicate re-fetch after a
+console-encoding crash in the probe script — disclosed rather than dropped), sent through the pipeline's own
+`REQUEST_HEADERS` (`GTAF-web-monitor/1.0`) and judged by its own recognisers (`parse_imedi_stamp`,
+`imedi_article_absent`, `extract_excerpt`), plus **3 CDX index queries** to `web.archive.org`, one of which timed
+out and was retried. **No database was opened, no walk started, no cursor touched, and nothing was downloaded from
+archive.org.** Probes: `.tmp/imedi_idroute.py`, `.tmp/imedi_idroute2.py`, `.tmp/imedi_idroute3.py`,
+`.tmp/imedi_canon.py`, `.tmp/imedi_www.py`, `.tmp/imedi_html_look.py`, `.tmp/imedi_cdx.py`,
+`.tmp/imedi_cdx_summary.py` (not committed); the HTML they saved is under `.tmp/imedi-idroute/` (not committed).
+
+#### 10.2.1 (a) An id resolves, and resolving is all it does
+
+Every request below answered **HTTP 200 with no redirect** (`final` = requested on all of them); the outlet never
+returned a 404.
+
+| # | Request | Result |
+|---|---|---|
+| 1 | `/robots.txt` | 200, 121 B, unchanged (`Allow: /`, `Disallow: /api/`, `Sitemap: …/sitemap.xml`) |
+| 2 | `/ge/politika/476276` (no slug) | 200, 54,290 B, correct `<title>`, **no `<h1>`, no stamp, 0 excerpt chars** |
+| 3 | `/ge/politika/476276/zzz-wrong-slug` | 200, 54,336 B, same title, same shell: **no `<h1>`, no stamp, 0 excerpt chars** |
+| 4 | `/ge/politika/476276/` (trailing slash) | 200, 54,290 B, identical to #2 |
+| 5 | `/ge/news/476276` (wrong section) | 200, 53,825 B, article-sized (not the 49,706 B absent template); identity not checked |
+| 6 | `/ge/476276` (id alone, no section) | 200, 46,506 B, `<title>კატეგორია - იმედი - IMEDI.GE</title>` — a **category page**, not the article |
+
+The three empty-slug forms are not the article. They are the outlet's Next.js shell for that id: the article's
+`<title>` is server-rendered, but `self.__next_f` fires 4 times, 20 `<script>` tags load the body, and there is no
+`<h1>`, no `publishedAt`, no `<time>`, no Georgian month name anywhere in the 54 KB — `extract_excerpt` returns
+**0 characters**.
+
+**The same id, requested at its own URL, is a complete article.** The two October ids were re-requested at the
+*exact* URL the Internet Archive indexed for them, and a covered id at the exact URL the sitemap snapshot lists —
+the shape both sources share (section + id + slug):
+
+| id | URL form | status | bytes | `<h1>` | `parse_imedi_stamp` | excerpt chars |
+|---|---|---|---|---|---|---|
+| 476,276 | `www.imedi.ge/ge/politika/476276/shalva-papuashvili-…-gaemgzavra` | 200 | 80,688 | 1 | **2026-10-05 17:55** | **823** |
+| 476,266 | `www.imedi.ge/ge/politika/476266/gia-abashidze-…-ar-jdeba` | 200 | 87,239 | 1 | **2026-10-05 17:25** | **1,500** |
+| 485,879 | `imedi.ge/ge/sazogadoeba/485879/garemos-erovnuli-…-aprtkhilebs` | 200 | 80,851 | 1 | **2026-12-07 08:13** | **1,141** |
+| 485,879 | `imedi.ge/ge/politika/485879` (no slug) | 200 | 54,309 | 0 | none | 0 |
+
+So the host is irrelevant (`www` and bare both work), a wrong section still answered an article-sized page (identity
+not checked), and **the exact slug is what turns the page into an article**. 476,276's 823 characters are exactly
+the 823 §8.1 measured for that page on 2026-12-05, so the page has not changed: only the URL decides whether its
+markup is delivered or deferred to the client.
+
+**What this means for an id walk.** An id walk can synthesize `/ge/<section>/<id>/<anything>` and learn that an
+article exists and what its title is — nothing else. It has no date, no prose, and no way to guess the slug, which
+is the part it would need. Together with 10.2.3 (the id space under 476,269 holds **seven** article ids in 34 days
+of archive), the answer to (a) is **no: an id route is not a date or body source, and is not worth its 2 s.**
+
+#### 10.2.2 The absent template is a hole, and deletion is real but not uniform
+
+Of the nine ids sampled in the October band, seven answered the 200 `სიახლე ვერ მოიძებნა` template at exactly
+49,706 B (`imedi_article_absent` = True: 476,268, 476,100, 476,000, 475,800, 475,700, 475,650, 475,600), one
+answered an article shell carrying a title (476,200), and two answered full articles at their own URLs (476,266,
+476,276). Two points keep those seven from being read as "October deleted":
+
+- **The id space is not a date proxy below the floor.** The Archive's index of the same period (10.2.3) contains
+  **seven** article ids in the whole of 475,600 … 476,268 (476,252 … 476,265) and 1,298 in 476,269 … 480,815. The
+  ~153-ids-a-day calibration (480,816 → 485,879 across 33 days) therefore says nothing below 476,269: those
+  "absent" ids are far likelier never to have been articles than to have been deleted.
+- **Deletion does happen, and fast.** Id 480,830 is listed in the snapshot taken 2026-12-07T11:10Z and answered
+  `სიახლე ვერ მოიძებნა` on 2026-12-09, two days later. That is the first direct evidence for the reading §2.1
+  offered for the 354 snapshot ids the corpus never stored, and it means a sitemap snapshot decays within days.
+
+Nothing here changes FR-16.2: a 200 that is not an article is a gap, neither stored nor counted undated. It does
+add one residual risk worth stating: a **shell** is also a 200, is not the absent template, and carries no stamp,
+so a walk that ever requests a URL the outlet has since re-shaped would store an **undated** publication with an
+empty body instead of a gap. The route as implemented requests the snapshot's own `<loc>` verbatim
+(`src/gtaf/application/backfill.py`, `_walk_imedi_sitemap`, the `for identifier, url in pairs` loop), so it is not
+exposed today; a slug change at the outlet would expose it.
+
+#### 10.2.3 (b) The Archive's index of the gap: 1,547 article URLs, 1,298 article ids
+
+One CDX index query over the capture window 2026-10-01 … 2026-11-03
+(`url=imedi.ge/ge/&matchType=prefix&from=20261001&to=20261103&output=text&fl=original,timestamp,statuscode&collapse=urlkey`,
+HTTP 200):
+
+| Measure | Value |
+|---|---|
+| distinct URLs (`collapse=urlkey`) | **3,899** |
+| article-shaped URLs (`/ge/<section>/<id>/…`) | **2,121** |
+| distinct article ids | **1,778** |
+| id range | 7 … 480,546 |
+| capture status | 200: 3,137, revisit `-`: 373, 308: 172, 301: 161, 403: 51, 504: 3, 404: 2 |
+
+By id band, which is what decides whether the gap is recoverable:
+
+| id band | distinct ids | URLs | reading |
+|---|---|---|---|
+| **476,269 … 480,815** (the snapshot's floor up to 2026-11-04) | **1,298** | **1,547** | exactly the hole: the Archive crawled these while they were live |
+| 475,600 … 476,268 (the estimated 2026-10-01 … 10-05 ids) | 7 | 7 | the id space is nearly empty here — not a date range a walk can enumerate |
+| 480,816 and above | 0 | 0 | nothing later was captured in this window, as expected |
+| below 475,600 | 473 | 567 | 2024-era articles recrawled in these months, not October news |
+
+Capture volume per day (all captured URLs, articles or not): 2026-10-05 **433**, 10-11 366, 10-12 300, 10-07/08/09
+252/257/262, 10-16 213, 10-13 206, 10-01/02/03/04 only 3/24/33/39, and then a thin tail — 10-18 to 10-31 between
+**8 and 62 a day**, 11-01/02/03 at 61/124/43. The Archive was densest exactly where the corpus already has
+coverage (2026-10-05) and thinnest across the days that are actually missing.
+
+At ~150 articles a day the 33 missing days would hold ~5,000 articles, so 1,298 distinct ids is about **a quarter of
+the hole**, not all of it. It is, however, the only October source measured to exist.
+
+#### 10.2.4 Routes, with cost — proposed, nothing approved
+
+| Route | Requests | Wall time at the 2 s floor | What it would yield | Where it fails |
+|---|---|---|---|---|
+| **A.** replay the Archive's 1,547 URLs at the live outlet (exact archived URL) | 1,547 | **≈ 52 min** (four `--max-requests 400` runs) | the page's own stamp and body through FR-16.1/16.3 — the mechanism already approved — for every URL still served | about a quarter of the hole, and it decays: an id from the 12-07 snapshot was already absent on 12-09 |
+| **B.** replay the remainder through `web.archive.org` | the remainder | ~2 s each | the same two fields from the 2026-10 copy | needs a decode probe first (not run — George's limit was index queries, no page downloads); archive.org rate limits |
+| **C.** live id walk with synthesized URLs (476,400 … 480,815) | 4,416 | 2 h 27 min | article titles of survivors, nothing else | measured dead (10.2.1): shells carry no date and no prose |
+| **D.** FR-16 sitemap walk, as approved | 5,001 | 2 h 47 min | stamps and bodies for ids ≥ 476,269 | cannot reach 2026-10-01 … 10-04 at all, and its tail drops (today's floor is 2026-10-05) |
+
+**Recommendation, for George — no decision taken here.**
+
+1. **Route A is the only measured way to date Imedi from the gap**, and it is cheap: one CDX query (free, ~1 min) plus
+   1,547 polite requests ≈ 52 min, i.e. four capped runs.
+2. It is **not covered by any FR**. It is a *discovery* mechanism — a URL list — feeding the article-page read FR-16
+   already approved, so it needs its own requirement (source = a saved CDX list, cursor = position in that list,
+   429 policy, the absent template as a gap, FR-15's stop rule optional) rather than an implementation under FR-16.
+3. **Before it is built**, a small probe (5 requests) should replay a few mid-band ids (477,xxx … 480,xxx) from the
+   same list: both October URLs measured in 10.2.1 are 2026-10-05 ids, the one day the corpus already covers, so
+   the mid-band behaviour is the part still untested.
+4. **Order matters more than usual.** 480,830 went from "in the snapshot" to "news not found" in two days, so the
+   Archive's list is a decaying asset in the same way the sitemap is; waiting costs coverage.
+
+#### 10.2.5 What this amendment does not do
+
+- It runs no walk, opens no database, writes no cursor, re-dates no row (A5), and changes no requirement: FR-15 and
+  FR-16 stand exactly as approved, and the eight E33–E41 tests are untouched.
+- It does not claim the page changed: 476,276 returns the same 823 characters §8.1 measured, at its own URL. What
+  changed is the number of URL forms that serve it.
+- It does not decide A, B, C or D, does not raise a cap, and does not touch the SPEC-022 topic measurement that was
+  running throughout.
+
+
 
