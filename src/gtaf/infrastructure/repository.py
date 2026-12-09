@@ -965,11 +965,13 @@ class DuckDBRepository:
 
         Returns:
             Rows whose ``published_at`` is NULL, so a re-date pass can fetch each article page once.
+            Retired (``status = 'gone'``) rows are skipped: the pass exists to fetch the page, and a
+            retired page is the outlet's "not found" template rather than an article (FR-A1.3).
         """
         rows = self._conn.execute(
             "SELECT publication_id, url FROM publications "
-            "WHERE source_id = ? AND published_at IS NULL",
-            [source_id],
+            "WHERE source_id = ? AND published_at IS NULL AND status = ?",
+            [source_id, PUBLICATION_ACTIVE_STATUS],
         ).fetchall()
         return tuple((str(row[0]), str(row[1])) for row in rows)
 
@@ -1589,12 +1591,20 @@ class DuckDBRepository:
         Returns:
             One triple per dated publication, oldest first. Undated publications are excluded: the
             backfill is bounded by publication day, and a publication with no day cannot be placed.
+            Retired (``status = 'gone'``) rows are excluded too: their page is still the outlet's
+            "not found" template, so a pass that listed them would spend a request per row for ever and
+            its work list would not match the denominator the coverage report quotes (FR-A1.3).
 
         Notes:
             Only the URL is read — the body lives in the file cache, never in the database (FR-5).
         """
-        clauses = ["source_id = ?", "published_at IS NOT NULL", "url IS NOT NULL"]
-        params: list[object] = [source_id]
+        clauses = [
+            "source_id = ?",
+            "published_at IS NOT NULL",
+            "url IS NOT NULL",
+            "status = ?",
+        ]
+        params: list[object] = [source_id, PUBLICATION_ACTIVE_STATUS]
         if start is not None:
             clauses.append("CAST(published_at AS DATE) >= ?")
             params.append(start)

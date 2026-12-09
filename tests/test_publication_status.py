@@ -154,6 +154,60 @@ def test_frA1_2_3_gone_row_leaves_denominators_but_stays(initialized_db: Path) -
         conn.close()
 
 
+def test_frA1_3_dated_backfill_list_skips_gone(initialized_db: Path) -> None:
+    """A bodies pass never re-probes a retired page, while an active stub is still listed (FR-A1.3, §4.4).
+
+    The dated candidate list feeds the body pass: it must skip ``gone`` rows, or every pass spends polite
+    requests on pages that are still the not-found template, and the work list disagrees with the
+    denominator the coverage report quotes. An active row with no body must remain in the list — the
+    filter is ``status``, never "already has a body".
+    """
+    conn = connect(initialized_db)
+    try:
+        repo = DuckDBRepository(conn)
+        _insert_publication(conn, "imedi-active-2", status=None)
+        _insert_publication(conn, "imedi-gone-2", status="gone")
+
+        listed = repo.list_publication_urls(
+            source_id="imedi",
+            start=datetime(2026, 10, 1).date(),
+            end=datetime(2026, 11, 30).date(),
+        )
+        assert [row[0] for row in listed] == ["imedi-active-2"]
+
+        unbounded = repo.list_publication_urls(source_id="imedi")
+        assert "imedi-gone-2" not in {row[0] for row in unbounded}
+    finally:
+        conn.close()
+
+
+def test_frA1_3_undated_backfill_list_skips_gone(initialized_db: Path) -> None:
+    """The undated work list (re-date and stale-body passes) skips retired rows too (FR-A1.3)."""
+    conn = connect(initialized_db)
+    try:
+        repo = DuckDBRepository(conn)
+        for publication_id, status in (
+            ("imedi-undated-active", None),
+            ("imedi-undated-gone", "gone"),
+        ):
+            conn.execute(
+                "INSERT INTO publications (publication_id, source_id, url, title, published_at,"
+                " body_chars, fetched_at, status) VALUES (?, 'imedi', ?, ?, NULL, 0, ?, ?)",
+                [
+                    publication_id,
+                    f"https://imedi.ge/ge/politika/{publication_id}/story",
+                    "სათაური",
+                    "2026-12-01 00:00:00",
+                    status or "active",
+                ],
+            )
+
+        undated = repo.undated_publication_urls(source_id="imedi")
+        assert [row[0] for row in undated] == ["imedi-undated-active"]
+    finally:
+        conn.close()
+
+
 def test_frA1_5_text_bearing_coverage_is_companion_not_weaker() -> None:
     """The companion figure compares to a hand value and 0.0 when the denominator is not positive."""
     assert body_coverage_text_bearing(80, 100, 20) == 80 / 80
