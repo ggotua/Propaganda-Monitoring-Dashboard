@@ -49,8 +49,9 @@ Shares of the six-outlet total (the shares a report would carry, each with its d
 | Formula | 3.30 % | | | | |
 
 The pro-government/opposition split is a **volume** fact about publishing rates, not an agenda result: Rustavi 2
-publishes roughly nine times as often as Formula, and no figure here is adjusted for that. An outlet's share of a
-topic is computed against its own publication count, never against the corpus total (SPEC-022 FR-6).
+publishes roughly eight times as often as Formula (3,323 against 432), and no figure here is adjusted for that. An
+outlet's share of a topic is computed against its own publication count, never against the corpus total
+(SPEC-022 FR-6).
 
 ## 2. Every day of the window, and the daily volume
 
