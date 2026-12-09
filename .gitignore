@@ -20,8 +20,13 @@ data/web-body/
 data/backfill/
 
 # --- Logs ----------------------------------------------------------------
+# Everything under logs/ is a runtime artefact: a command's structured event stream, or the redirected
+# stdout/stderr and markdown report of a detached run. Reproduce with the command named in the artefact.
 logs/*.jsonl
 logs/*.log
+logs/*.err
+logs/*.out
+logs/*.md
 !logs/.gitkeep
 
 # --- Python --------------------------------------------------------------
