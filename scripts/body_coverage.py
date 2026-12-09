@@ -16,6 +16,7 @@ from pathlib import Path
 
 import duckdb
 
+from gtaf.domain.web import PUBLICATION_ACTIVE_STATUS
 from gtaf.infrastructure.web_body_cache import WebBodyCache
 
 DB = "data/gtaf.duckdb"
@@ -30,9 +31,9 @@ def main() -> int:
         rows = conn.execute(
             "SELECT source_id, publication_id FROM publications "
             "WHERE published_at IS NOT NULL "
-            "AND CAST(published_at AS DATE) BETWEEN ? AND ? "
+            "AND CAST(published_at AS DATE) BETWEEN ? AND ? AND status = ? "
             "ORDER BY source_id",
-            [START, END],
+            [START, END, PUBLICATION_ACTIVE_STATUS],
         ).fetchall()
     finally:
         conn.close()
@@ -53,7 +54,9 @@ def main() -> int:
         else:
             empty[sid] = empty.get(sid, 0) + 1
 
-    print(f"{'source':12} {'in_window':>9} {'uncached':>8} {'prose':>7} {'empty':>6} {'coverage':>9}")
+    print(
+        f"{'source':12} {'in_window':>9} {'uncached':>8} {'prose':>7} {'empty':>6} {'coverage':>9}"
+    )
     grand_total = 0
     grand_prose = 0
     for sid in sorted(total):

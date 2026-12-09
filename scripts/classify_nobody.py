@@ -24,6 +24,7 @@ import duckdb
 
 from gtaf.domain.web import (
     FULL_BODY_PARAGRAPH_MIN,
+    PUBLICATION_ACTIVE_STATUS,
     WebFetchError,
     _is_markup,
     _is_navigation,
@@ -77,9 +78,9 @@ def _uncached_in_window(source: str) -> list[tuple[str, str, str]]:
         rows = conn.execute(
             "SELECT publication_id, url, CAST(published_at AS DATE) FROM publications "
             "WHERE source_id=? AND published_at IS NOT NULL "
-            "AND CAST(published_at AS DATE) BETWEEN ? AND ? "
+            "AND CAST(published_at AS DATE) BETWEEN ? AND ? AND status = ? "
             "ORDER BY published_at, publication_id",
-            [source, START, END],
+            [source, START, END, PUBLICATION_ACTIVE_STATUS],
         ).fetchall()
     finally:
         conn.close()
@@ -111,7 +112,9 @@ def main() -> int:
     fetcher = BrowserFetcher(delay_s=args.delay)
 
     tally: dict[str, int] = {}
-    print(f"# classify {args.source}: {len(uncached)} uncached in-window, sampling {len(sample)} at {args.delay}s")
+    print(
+        f"# classify {args.source}: {len(uncached)} uncached in-window, sampling {len(sample)} at {args.delay}s"
+    )
     print(f"{'#':>3} {'date':10} {'id':12} {'prose':>6} {'body':>5} {'exc':>5} vid  class | title")
     for index, (pid, url, day) in enumerate(sample, 1):
         try:

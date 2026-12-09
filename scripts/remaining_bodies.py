@@ -13,6 +13,8 @@ from pathlib import Path
 
 import duckdb
 
+from gtaf.domain.web import PUBLICATION_ACTIVE_STATUS
+
 DB = "data/gtaf.duckdb"
 BODY_ROOT = Path("data/web-body")
 START = "2026-10-01"
@@ -25,9 +27,9 @@ def main() -> int:
         rows = conn.execute(
             "SELECT source_id, publication_id FROM publications "
             "WHERE published_at IS NOT NULL "
-            "AND CAST(published_at AS DATE) BETWEEN ? AND ? "
+            "AND CAST(published_at AS DATE) BETWEEN ? AND ? AND status = ? "
             "ORDER BY source_id",
-            [START, END],
+            [START, END, PUBLICATION_ACTIVE_STATUS],
         ).fetchall()
     finally:
         conn.close()
