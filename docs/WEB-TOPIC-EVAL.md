@@ -1,12 +1,17 @@
 # WEB-TOPIC-EVAL — SPEC-022 §4.3 text strategy, §4.4 backfill reachability, §10 G3
 
-Status: **measurement in progress** (run restarted 2026-12-09, output `logs/web-topic-eval.md`). The backfill is
-complete (19,797 in-window publications carry a cached body) and the §4.3 measurement is running over them.
-Section 3 (the input the model sees) is measured and filled below; Sections 4–5 (strategy and pooled/balanced fit
-numbers) are pending the running fit and will be copied from `logs/web-topic-eval.md`. The 2026-12-07 run stopped
-after `title_lead` without writing the remaining rows; this restart runs all three strategies and both fit samples
-in one pass, and the loader this time filters `status = 'active'` (A1, FR-A1.3) — the population is unchanged,
-because no retired row ever had a body.
+Status: **measured** (run finished 2026-12-10 00:37, output `logs/web-topic-eval.md`). The backfill is complete
+(19,797 in-window publications carry a cached body) and the §4.3 measurement ran once over them, over the widest
+window the corpus holds (2026-10-01 … 2026-11-30). Sections 3–5 carry the measured rows; Section 6 is the pilot
+fit that follows them. The 2026-12-07 run stopped after `title_lead` without writing the remaining rows; the
+2026-12-09 restart ran all three strategies and both fit samples in one pass, and its loader filters
+`status = 'active'` (A1, FR-A1.3) — the population is unchanged, because no retired row ever had a body.
+
+The measurement settles the pipeline's inputs: **D-055** fixes `EMBED_STRATEGY = "chunk_mean"` and
+`FIT_SAMPLE = "balanced"` in `src/gtaf/application/methods.py`, on the numbers in Sections 4–5, with a
+pre-registered fallback (Section 4) that the first real fit is checked against. Until 2026-12-10 those two switches
+read `title_lead` / `pooled` as placeholders; the runs they produced carry that fact in `runs.params_json`, and
+**G3 has not been performed**, so no topic figure is published (SPEC-022 FR-19).
 
 Original protocol note (2026-12-04): Every number table below is empty on
 purpose. The measurement in §4.3 fits three strategies over a *backfilled* body corpus; that corpus does
@@ -15,13 +20,12 @@ document would choose the pipeline's input text by preference, which §4.3 forbi
 
 Two consequences a reader must carry:
 
-- `EMBED_STRATEGY = "title_lead"` and `FIT_SAMPLE = "pooled"` in `src/gtaf/application/methods.py` are
-  **provisional placeholders**, not results. They name what a fit runs with until this document is filled
-  in. No claim that `title_lead` beats `chunk_mean`, or that `pooled` beats `balanced`, may be made from
-  them.
-- The run still records what it actually used: `method_version` on the run, `web_topic_metrics` beside the
-  figures, and the `agenda.fit` event. A provisional switch is visible to a reader of any figure it
-  produced; it is not silently presented as settled.
+- A run's switch is visible to whoever reads its figures: `method_version` on the run, `web_topic_metrics` beside
+  the figures, and the `agenda.fit` event. A fit made under the old placeholders is not silently presented as
+  settled.
+- The measurement window is not a report window. It settled a *method* (SPEC-022 §4.3); the figures a report carries
+  come from the pilot-window fit (D-053), and none of them is publishable while G3 is pending.
+
 
 ---
 
@@ -110,64 +114,90 @@ body 1,706 characters). `title_lead` therefore truncates almost every article to
 `chunk_mean` embeds the whole body in chunks and averages. This is the input-side evidence for the preliminary
 recommendation in Section 4; the fit that confirms (or refutes) it is still running.
 
-## 4. The three strategies (§4.3 steps 2–3) — to be filled
+## 4. The three strategies (§4.3 steps 2–3) — measured 2026-12-10
 
-Same publications, same seed, one run each. `title_only` (S3) is a **control**: its failure is evidence,
-and it never writes `publication_topics` (`gtaf agenda` refuses it, D-042).
-
-**Preliminary recommendation (input-based, to be confirmed by the fit table below):** `EMBED_STRATEGY =
-"chunk_mean"`. Reason: 97.2 % of bodies exceed the 128-token window (Section 3), so `title_lead` would embed
-only the opening few hundred characters of nearly every article and fold the rest to zero — the full article is
-what the agenda should cluster on. `title_lead` remains the fallback only if `chunk_mean`'s outlier rate or its
-S1↔S2 stability is materially worse in the fit. `FIT_SAMPLE` remains `"pooled"` unless the balanced run below
-lifts a small outlet without reshuffling a large one. **The numbers that settle both are the pending fit rows.**
+Same publications (19,797 with a cached body, 2026-10-01 … 2026-11-30), same seed, one run each. `title_only` (S3)
+is a **control**: its failure is evidence, and it never writes `publication_topics` (`gtaf agenda` refuses it, D-042).
 
 | strategy | topics | outlier rate | median topic size | wall time (s) |
-|---|---|---|---|---|
-| S1 `title_lead` | pending | pending | pending | pending |
-| S2 `chunk_mean` | pending | pending | pending | pending |
-| S3 `title_only` (control, never stored) | pending | pending | pending | pending |
+|---|---:|---:|---:|---:|
+| S1 `title_lead` | 123 | 42.1 % | 54 | 1,783.6 |
+| S2 `chunk_mean` | 139 | **33.6 %** | 58 | 8,842.4 |
+| S3 `title_only` (control, never stored) | 110 | 42.3 % | 64 | 687.3 |
 
 Stability, which matters more than the outlier rate (§4.3 step 3):
 
 | comparison | share of publications with an identical assignment |
-|---|---|
-| S1 vs S2 | |
+|---|---:|
+| S1 vs S2 | **19.7 %** |
 
 A strategy that halves the outlier rate but reshuffles 40 % of assignments has moved the noise, not
-improved the model.
+improved the model. Here the outlier rate falls by 8.5 points and fewer than one publication in five keeps its
+assignment, so `chunk_mean` is **not** a small correction to `title_lead`: it clusters a different text and finds a
+different structure. That is the expected consequence of Section 3 — `title_lead` reads the first 128 tokens of
+97.2 % of the corpus — and it is why the choice was made on the input fact plus the outlier rate rather than on
+stability, which by construction cannot favour a genuinely different input.
 
-## 5. Balanced against unbalanced (§4.3 step 5) — to be filled
+**Decision (D-055): `EMBED_STRATEGY = "chunk_mean"`.** The whole article is what the agenda should cluster on. The
+1,783.6 s / 8,842.4 s wall-time difference is the price of embedding whole bodies and it is paid once per fit.
 
-Same winning strategy, fitted twice: `pooled` (every publication with a body) and `balanced` (each
-outlet's most recent publications up to `FIT_BALANCED_CAP`, then **all** publications assigned against
-that model).
+**Pre-registered fallback (D-055).** `balanced` was measured on `title_lead`, not on `chunk_mean`, so the pair was
+never measured together. The first real fit (Section 6) **is** that measurement: if its overall outlier rate exceeds
+**27.5 %** (the `title_lead` + `balanced` row in Section 5), the fit is repeated as `title_lead` + `balanced` and both
+numbers are reported. The threshold was fixed before the run.
 
-| fit sample | outlier rate per outlet (imedi / rustavi2 / formula / …) | stability vs pooled | topics |
-|---|---|---|---|
-| `pooled` | | — | |
-| `balanced` | | | |
+## 5. Balanced against unbalanced (§4.3 step 5) — measured 2026-12-10
 
-Neither is automatically better: a balanced fit can lift a small outlet's coverage while moving a large
-outlet's assignments. The winner and the cap it used belong in `docs/steering/decisions.md` as their own
-entry (an ADR is required by §4.3 step 6; this document records the numbers, the ADR records the choice).
+Same winning strategy, fitted twice: `pooled` (every publication with a body) and `balanced` (each outlet's most
+recent publications up to `FIT_BALANCED_CAP`, then **all** publications assigned against that model). Measured on
+`title_lead`, the strategy the comparison ran under (cap **692** = largest outlet's count ÷ outlets; the fit used
+**4,184** of the 19,797 publications):
 
-## 6. Reading the labels under the winner (§4.3 step 4, §10) — to be filled
+| fit sample | topics | outlier rate | median topic size | wall time (s) | stability vs pooled |
+|---|---:|---:|---:|---:|---:|
+| `pooled` | 123 | 42.1 % | 54 | 1,783.6 | — |
+| `balanced` | **28** | **27.5 %** | **66** | 342.2 | 18.6 % |
 
-The 20-topic coherence sample is written by every fit to `docs/WEB-TOPIC-COHERENCE.md` and inspected for
-the format-cluster failure of §4.2.2 (greetings, thanks, footers, "read also" teasers). The verdict is
-George's; the file states `G3 status: PENDING` until a `decisions.md` entry records it, and FR-19 keeps
-topic figures out of reports until then.
+Per-outlet outlier rate, which is what §4.3 step 5 asks to compare:
 
-## 7. What may not be claimed while this document is empty
+| outlet | pooled | balanced |
+|---|---:|---:|
+| imedi | 39.2 % | 26.3 % |
+| rustavi2 | 40.3 % | 30.8 % |
+| tvpirveli | 52.4 % | 33.2 % |
+| gpb | 36.5 % | 25.3 % |
+| postv | 49.6 % | 22.0 % |
+| formula | 37.7 % | 27.9 % |
+| netgazeti | 38.7 % | 22.6 % |
+| publika | 0.0 % | 0.0 % |
 
-- That `title_lead` is the right input, or that `pooled` is the right fit sample. Both are provisional.
-- Any stability figure, any truncation share, any per-outlet reachability share. None was measured.
-- Any G3 judgement. The sample file exists as a writer; the check is a human gate nobody has performed.
+No outlet gets worse, the two largest outlets improve with the rest, and the smallest (Publika, one publication)
+is unchanged. Stability is 18.6 % — the two fits partition the corpus differently — which is precisely why the
+comparison is made on **per-outlet outlier rate** and not on agreement.
 
-What may be claimed: the strategies are implemented behind one switch each (`EMBED_STRATEGY`,
-`FIT_SAMPLE` in `application/methods.py`), the switches are recorded on every run, the control strategy
-cannot write an agenda, and the measurement is reproducible with the commands below.
+**Decision (D-055): `FIT_SAMPLE = "balanced"`**, with the cap derived at run time from each run's own counts, never
+pinned to this window's 692. `publika`'s published total of one row is why the per-outlet table is read as a set of
+rates with their denominators, not as a ranking (§4.3 step 5's warning about a small outlet's lift).
+
+
+## 6. The first real fit — the pilot window (§4.3 step 4 applied, §10 G3 handover)
+
+Filled by the pilot fit (2026-11-01 … 2026-11-30, native rows only, D-053) that follows this measurement.
+
+## 7. What may not be claimed
+
+- Any topic figure as a **finding**. G3 has not been performed (SPEC-022 §10, FR-19); the numbers in Section 6 are
+  internally available and carry `G3 pending` wherever they appear.
+- That `chunk_mean` + `balanced` was measured **before** it was chosen. `balanced` was measured on `title_lead`
+  (Section 5) and the pair is measured by the pilot fit itself — the fallback rule in Section 4 is the pre-registered
+  response if it disappoints.
+- Any pooled cross-outlet share (SPEC-022 FR-13), whatever the outlier rate turns out to be.
+
+What may be claimed: the measurement in Sections 3–5 is recorded with its window and population, the two switches
+are one line each in `application/methods.py` (`EMBED_STRATEGY`, `FIT_SAMPLE`), the values a run used are on its
+`runs` row and its `method_version`, the control strategy cannot write an agenda, and every number here is
+reproducible with the commands below.
+
 
 ## 8. Reproduction, in order
 

@@ -225,9 +225,9 @@ and no rationale below depends on a snapshot number.
 | `MIN_PUBLICATIONS` | **200** | SPEC-007's refusal floor (its FR-6), applied to the publications the run actually finds with body text. Below this order of magnitude, clustering produces a confident-looking model of nothing. Provisional: re-checked after the backfill, when the window count is measured. |
 | `MIN_BODY_COVERAGE` | **0.75** | Below three quarters the agenda would describe a minority of stored publications; the run still writes assignments but marks shares non-reportable. |
 | `MAX_OUTLIER_RATE` | **0.50** | ANALYTICAL-POLICY G-2, applied at the run level: above half unclassified, the output is coverage, not shares. |
-| `EMBED_STRATEGY` | `title_lead` (provisional — §4.3 decides) | The switch is settled by measurement, and the measurement is a gate on the first fit. |
+| `EMBED_STRATEGY` | `chunk_mean` (settled by the §4.3 measurement — D-055) | The switch is settled by measurement: `chunk_mean` 33.6 % outliers against `title_lead`'s 42.1 %, and 97.2 % of bodies exceed the model's window. |
 | `TITLE_LEAD_CHARS` | **1,200** | A title plus roughly the first three paragraphs: enough to carry the article's subject, short enough to sit inside the model window for most articles. Checked against the measured length distribution (§4.3 step 1). |
-| `FIT_SAMPLE` | `pooled` (provisional — §4.3 decides) | `pooled` fits every publication with a body; `balanced` fits an equal per-outlet sample and then assigns all publications. Settled by the comparison in §4.3 step 5, never by preference. |
+| `FIT_SAMPLE` | `balanced` (settled by the §4.3 measurement — D-055) | `pooled` fits every publication with a body; `balanced` fits an equal per-outlet sample and then assigns all publications. Measured: 27.5 % outliers / 28 topics against pooled's 42.1 % / 123, and every outlet's rate falls. |
 | `FIT_BALANCED_CAP` | **the largest outlet's window count divided by the number of outlets, floored** (provisional — §4.3 decides) | The cap that makes `balanced` balanced: it is derived from the per-outlet counts measured at run time (§1), not from a fixed number, and it is recorded on the run so the fit is reproducible. |
 | UMAP / HDBSCAN | 15 / 5 components, `min_dist=0.0`, cosine, `eom`, seed 42 | SPEC-007 §3, unchanged. |
 | Outliers | stored as a count on the run; **not** written to `publication_topics` | §3 Never. |
@@ -651,7 +651,7 @@ corpus.
 
 ## Implementation Status
 
-STATUS: **IMPLEMENTED, with two gates left to the human** (2026-12-04). `SPEC-022.status` reads
+STATUS: **IMPLEMENTED, with one gate left to the human (G3)**, and the §4.3 measurement settled 2026-12-10 (D-055). `SPEC-022.status` reads
 `approved`; that approval was given by George (commit `docs(spec): approve SPEC-022 web agenda (George)`),
 and every answer in §16 stands as recorded there.
 
@@ -661,22 +661,27 @@ and every answer in §16 stands as recorded there.
 | 2. Backfill command + reachability report | command done (`gtaf ingest-web --bodies`, 2 s per source); **report not measured** — see `docs/WEB-TOPIC-EVAL.md` §2 |
 | 3. `domain/agenda.py` pure functions, E1–E9, E17–E23, E30–E36 | done — no database, no model |
 | 4. Migration `018_web_topics.sql` + store methods + round-trip | done — `web_topics`, `web_topic_metrics`, `web_topic_outlet_metrics`, FK and CHECK covered by tests |
-| 5. Web topic adapter, `EMBED_STRATEGY`, `spikes/web_topic_eval.py` | adapter and switch done; **§4.3 measurement not run** (needs the backfilled corpus) |
+| 5. Web topic adapter, `EMBED_STRATEGY`, `spikes/web_topic_eval.py` | adapter and switch done; **§4.3 measurement run 2026-12-10** over 19,797 bodies — D-055 settled both switches on it (`chunk_mean`, `balanced`) |
 | 6. `application/agenda.py` + `gtaf agenda` (fit, write, print, refuse) | done — E1–E3, E7–E9 refusal paths tested |
 | 7. Labels (ka + en) + cross-vendor validation, `agenda.label` / `agenda.validated` | done — §10 two-line reply, NULL on an unparsable reply, E26/E27 sample floor |
 | 8. `gtaf agenda-shares --week` (read-only, own denominators, no pooling) | done — E20–E23, E36 |
 | 9. Coherence-sample writer → `docs/WEB-TOPIC-COHERENCE.md` → G3 handover | done — `presentation/agenda_md.py` + `--coherence-out`; the file states `G3 status: PENDING` |
 | 10. Gates and docs | `ruff`, `mypy`, `pytest` green; `docs/WEB-TOPIC-EVAL.md` written; this table and `STATUS.md` updated |
 
-**Two gates are George's, and neither is recorded here:**
+**One gate is George's, and it is not recorded here:**
 
-1. **The §4.3 measurement.** `EMBED_STRATEGY = "title_lead"` and `FIT_SAMPLE = "pooled"` are provisional
-   values, not results: the measurement that settles them needs the backfilled body corpus and the live
-   sites. No figure may be published as if the choice were measured until `docs/WEB-TOPIC-EVAL.md` §4–§5
-   are filled in and a `decisions.md` entry records the winner (§4.3 step 6).
-2. **G3.** The coherence sample is written by every fit; the verdict, per topic and for the whole run, is
+1. **G3.** The coherence sample is written by every fit; the verdict, per topic and for the whole run, is
    George's and is recorded as a `decisions.md` entry. Until then FR-19 holds: the web report presents no
    topic figure as a finding.
+
+**The §4.3 measurement is settled (2026-12-10, D-055).** It ran once over the widest window the corpus holds
+(2026-10-01 … 2026-11-30, 19,797 publications with a body) and its numbers are in `docs/WEB-TOPIC-EVAL.md` §3–§5:
+`chunk_mean` 139 topics / 33.6 % outliers against `title_lead`'s 123 / 42.1 % (stability 19.7 %), and `balanced` 28
+topics / 27.5 % against `pooled`'s 42.1 % on `title_lead`. D-055 fixes `EMBED_STRATEGY = "chunk_mean"` and
+`FIT_SAMPLE = "balanced"` in `application/methods.py`, with a pre-registered fallback at **27.5 %** for the first
+pilot-window fit, which is the pair's own measurement. The `title_lead` / `pooled` values §5 still names are the
+placeholders the measurement replaced; the switch is the authority, and every run records which value it used.
+
 
 
 ## 19. Amendment A1 (2026-12-07, George's decision) — "news not found" pages are not publications

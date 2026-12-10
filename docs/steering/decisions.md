@@ -2277,4 +2277,63 @@ the outlet published, not an equally-sampled corpus. Revisit if: route A's live 
 list (the decay is then faster than the walk, and route B's probe becomes the next measurement), or if it recovers
 enough to justify offering George a re-based 2026-10-01 baseline — a new decision, not a reinterpretation of D-053.
 
+## D-055: The web agenda embeds whole articles and is fitted balanced — `chunk_mean` + `balanced`
+
+Status: Accepted (2026-12-09). Decided by George in session, on the §4.3 measurement that finished 2026-12-10 00:37
+(`docs/WEB-TOPIC-EVAL.md` §3–§5, `logs/web-topic-eval.md`). Settles the last two provisional values of SPEC-022 §5
+(`EMBED_STRATEGY`, `FIT_SAMPLE`), which §4.3 step 6 requires a `decisions.md` entry to fix.
+
+Context: the measurement ran once, on the widest window the corpus holds (2026-10-01 … 2026-11-30, **19,797**
+publications with a cached body, model `sentence-transformers/paraphrase-multilingual-mpnet-base-v2`). Its
+decisive input fact: the embedding window is **128 tokens** and **97.2 %** of bodies exceed it (median body 1,706
+characters), so `title_lead` truncates nearly every article to its opening few hundred characters. The strategies,
+same publications, same seed:
+
+| strategy | topics | outlier rate | median topic size | wall s |
+|---|---:|---:|---:|---:|
+| S1 `title_lead` | 123 | 42.1 % | 54 | 1,783.6 |
+| S2 `chunk_mean` | 139 | 33.6 % | 58 | 8,842.4 |
+| S3 `title_only` (control, never stored — D-042) | 110 | 42.3 % | 64 | 687.3 |
+
+`title_lead` vs `chunk_mean` assignment stability: **19.7 %**. The fit sample, measured on `title_lead` with a
+balanced cap of **692** (4,184 of 19,797 publications): pooled **123 topics / 42.1 % / median 54**, balanced **28
+topics / 27.5 % / median 66**; pooled-vs-balanced stability **18.6 %**. Per-outlet outlier rates under the two
+samples (pooled → balanced): formula 37.7 → 27.9, gpb 36.5 → 25.3, imedi 39.2 → 26.3, netgazeti 38.7 → 22.6, postv
+49.6 → 22.0, publika 0.0 → 0.0, rustavi2 40.3 → 30.8, tvpirveli 52.4 → 33.2 — a lift for every outlet, including
+the largest.
+
+Decision:
+
+- **`EMBED_STRATEGY = "chunk_mean"`.** The whole article is what the agenda clusters on; a strategy that embeds
+  only the first 128 tokens of 97 % of its inputs is measuring openings.
+- **`FIT_SAMPLE = "balanced"`.** Every outlet's per-outlet outlier rate falls and the largest outlets fall with
+  them; the cap stays derived at run time (`FIT_BALANCED_CAP = largest outlet count ÷ outlets`, SPEC-022 §5) rather
+  than being pinned to this window's 692.
+- **The combination was not measured directly.** `balanced` was measured on `title_lead`, not on `chunk_mean`; the
+  first real fit on the pilot window **is** its measurement, and it is reported as such.
+- **Pre-registered fallback.** If the first fit's overall outlier rate exceeds **27.5 %** (the `title_lead` +
+  `balanced` row), the fit is repeated as **`title_lead` + `balanced`** and both numbers are reported before
+  anything else is built on the agenda. The threshold is fixed here, before the run, so it cannot be chosen after
+  seeing the result.
+- **Both switches stay one line each** in `application/methods.py`, beside `ACTIVE_SEG_METHOD`, and the values used
+  are recorded on every run (`runs.params_json`, `method_version = webtopic-<model>-<strategy>-1`).
+
+Rejected:
+
+- **`title_lead`** — 42.1 % outliers and the best stability figure is *against* the full-text strategy (19.7 %
+  identical), so the agreement it needs to claim is not there; on 97.2 % of inputs it reads the lede.
+- **`title_only`** — the control, refused as an agenda since D-042.
+- **Waiting for a `chunk_mean` + `balanced` measurement before choosing** — the balanced comparison already took
+  the machine for its own fit, and George's rule is that the first real fit is the measurement of the pair.
+- **Choosing `pooled` because it was measured on both strategies** — pooled is 42.1 % outliers and is largely the
+  vocabulary of the largest outlet (§4.3 step 5); being *measured* is not the same as being *better*.
+
+Consequences: the first real fit (pilot window 2026-11-01 … 2026-11-30, native rows only, D-053) runs with
+`chunk_mean` + `balanced` and takes hours rather than minutes on this CPU (the measurement's `chunk_mean` fit was
+8,842 s for 19,797 publications), which is the price of embedding whole articles once per fit. Its outlier rate is
+checked against the 27.5 % fallback above; its numbers and the 20-topic G3 sample go to
+`docs/WEB-TOPIC-EVAL.md` and `docs/WEB-TOPIC-COHERENCE.md`, and **no topic figure is published while G3 is
+pending** (SPEC-022 FR-19). Revisit if: the fallback triggers, or if G3 finds the clusters are templates rather
+than subjects, in which case the text strategy is the first lever and the model second.
+
 
