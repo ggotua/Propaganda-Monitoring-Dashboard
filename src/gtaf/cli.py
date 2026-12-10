@@ -41,6 +41,7 @@ from gtaf.application.agenda import (
 from gtaf.application.backfill import (
     DEFAULT_COVERAGE_START,
     DEFAULT_GRACE_STOP,
+    IMEDI_ARCHIVE_LIST_PATH,
     BackfillProgress,
     backfill_source,
     cursor_file,
@@ -483,6 +484,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "explicit walk for --backfill when an outlet has more than one (SPEC-023 FR-16, e.g. "
             "imedi-sitemap-route); default is the outlet's own"
+        ),
+    )
+    ingest.add_argument(
+        "--archive-list",
+        type=Path,
+        default=IMEDI_ARCHIVE_LIST_PATH,
+        help=(
+            "saved Internet-Archive CDX list for --mechanism imedi-archive-list (SPEC-023 FR-17, D-054); "
+            "a file on disk, never a live index query"
         ),
     )
     ingest.add_argument(
@@ -2125,6 +2135,7 @@ def _run_backfill(
     mechanism: str | None = None,
     body_cache: WebBodyCache | None = None,
     logger: logging.Logger | None = None,
+    archive_list: Path = IMEDI_ARCHIVE_LIST_PATH,
 ) -> int:
     """Walk one outlet's discovery mechanism back to the coverage window (SPEC-020 FR-8, SPEC-023 FR-1).
 
@@ -2139,6 +2150,7 @@ def _run_backfill(
         mechanism: Explicit walk when an outlet has more than one (SPEC-023 FR-16).
         body_cache: Cache that keeps each walked article's prose (SPEC-023 FR-8).
         logger: Structured logger for the ``ingest.*`` events (SPEC-023 FR-11).
+        archive_list: Route A's saved CDX list (SPEC-023 FR-17); unused by the other walks.
 
     Returns:
         Process exit code — ``EXIT_CONFIG`` when the request is incoherent, else ``EXIT_OK``.
@@ -2169,6 +2181,7 @@ def _run_backfill(
         logger=logger,
         on_progress=_print_backfill_progress,
         mechanism=mechanism,
+        list_path=archive_list,
     )
 
     if result.refused_reason is not None:
@@ -2201,15 +2214,29 @@ def _run_backfill(
     earliest = result.earliest.isoformat() if result.earliest else "-"
     yield_text = f"{result.yield_pct:.0f}%" if result.yield_pct is not None else "-"
     print(f"backfill {source.source_id} via {result.mechanism}")
+    if result.archive_probe:
+        # FR-17.4: the pre-walk probe's outcome, printed before the walk's own counts so a reader sees what the
+        # band answered before reading how far the list got.
+        print(f"  probe (FR-17.4), {len(result.archive_probe)} mid-band id(s):")
+        for line in result.archive_probe:
+            print(f"    {line}")
     print(
         f"  requests {result.requests} | fetched {result.fetched} | stored {result.stored} | "
         f"text {result.with_text} | duplicates {result.duplicates} | undated {result.undated} | "
-        f"gaps {result.gaps} | failed {result.failed} | robots-blocked {result.robots_blocked}"
+        f"gaps {result.gaps} | absent pages {result.absent_pages} | failed {result.failed} | "
+        f"robots-blocked {result.robots_blocked}"
     )
+
     print(
         f"  earliest {earliest} | yield {yield_text} (text ÷ fetched) | "
         f"next position {result.next_position} | {status}"
     )
+    if result.mechanism == "imedi-archive-list":
+        # FR-17.3: the recovered rows are reported beside the pilot's, never inside them. The two counts are
+        # printed together precisely so a reader cannot mistake one corpus for the other.
+        provenance = store.discovery_source_counts(source_id=source.source_id)
+        parts = " | ".join(f"{kind} {count}" for _source, kind, count in provenance) or "-"
+        print(f"  stored corpus by provenance ({source.source_id}): {parts}")
     print(
         "\nPublications are a separate corpus: counts here are never added to broadcast segments (D-034)."
     )
@@ -2235,6 +2262,7 @@ def _cmd_ingest_web(
     mechanism: str | None = None,
     refetch: bool = False,
     log_dir: Path = Path("logs"),
+    archive_list: Path = IMEDI_ARCHIVE_LIST_PATH,
 ) -> int:
     """Ingest web publications (SPEC-018).
 
@@ -2257,6 +2285,7 @@ def _cmd_ingest_web(
         mechanism: Explicit walk when an outlet has more than one (SPEC-023 FR-16).
         refetch: Replace cached bodies whose extractor version is not current (SPEC-023 FR-13).
         log_dir: Directory for the JSON log the walks write their ``ingest.*`` events to.
+        archive_list: Saved Internet-Archive CDX list route A replays (SPEC-023 FR-17).
 
     Returns:
         Process exit code.
@@ -2282,6 +2311,7 @@ def _cmd_ingest_web(
                 mechanism=mechanism,
                 body_cache=WebBodyCache(BODY_CACHE_ROOT),
                 logger=setup_logging(log_dir),
+                archive_list=archive_list,
             )
         if redate:
             fetcher = BrowserFetcher(delay_s=delay)
@@ -3148,6 +3178,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 mechanism=args.mechanism,
                 refetch=args.refetch_bodies,
                 log_dir=args.log_dir,
+                archive_list=args.archive_list,
             )
         if args.command == "probe":
             return _cmd_probe(

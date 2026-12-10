@@ -14,6 +14,7 @@ from datetime import UTC, date, datetime
 from typing import Protocol
 
 from gtaf.domain.web import (
+    DISCOVERY_SOURCE_NATIVE,
     EXTRACTOR_VERSION,
     FEASIBILITY_INGESTIBLE,
     ROBOTS_ABSENT_HASH,
@@ -398,6 +399,7 @@ def store_article(
     moment: datetime,
     store: PublicationStore,
     programme: str | None = None,
+    discovery_source: str = DISCOVERY_SOURCE_NATIVE,
 ) -> StoredArticle:
     """Extract and persist one fetched article page.
 
@@ -410,6 +412,8 @@ def store_article(
         moment: Fetch timestamp written on the row.
         store: Publication persistence.
         programme: Programme label when the site exposes one.
+        discovery_source: How the URL was found — the outlet's own mechanism (``native``) or the saved
+            Internet-Archive list (``archive``, SPEC-023 FR-17). It is recorded, never inferred.
 
     Returns:
         The outcome, including the date the page supplied when the listing had none.
@@ -418,7 +422,11 @@ def store_article(
         One function because three callers now fetch an article — the nightly listing ingest, the redate repair
         and the FR-8 backfill walks — and three copies of the extract/dedupe/upsert sequence is how the excerpt
         rules end up drifting between them.
+
+        Provenance travels with the row rather than with the catalogue, because the pilot's denominators are
+        native-only (D-053) and the recovered rows are reported beside them, never inside them (D-054).
     """
+
     canonical = canonical_url(url)
     if imedi_article_absent(page):
         # FR-A1.1: a 200 "news not found" template is not a publication. Store nothing; the walk counts
@@ -463,6 +471,7 @@ def store_article(
             digest,
             chars,
             moment,
+            discovery_source,
         )
     )
     return StoredArticle(created, with_text, False, published_at)

@@ -20,8 +20,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from pathlib import Path
 
@@ -38,6 +38,7 @@ from gtaf.application.ingest_web import (
 from gtaf.application.politeness import RATE_LIMIT_COOLDOWN
 from gtaf.domain.web import (
     ABSENT_PAGE_HTTP,
+    DISCOVERY_SOURCE_ARCHIVE,
     FORMULA_BACKFILL_START_ROW,
     FORMULA_ROW_STEP,
     GPB_FEED_PAGE_SIZE,
@@ -59,6 +60,7 @@ from gtaf.domain.web import (
     looks_like_article,
     numbered_article_urls,
     parse_article_date,
+    parse_cdx_article_urls,
     parse_formula_cards,
     parse_gpb_feed,
     parse_imedi_cards,
@@ -115,11 +117,34 @@ MECHANISMS = {
 # has a route over its own `sitemap.xml` that reads each article page for the date and the body. It is never the
 # default: an explicit request selects it, so the nightly chain keeps walking the archive and no existing cursor
 # changes meaning.
-EXTRA_MECHANISMS = {"imedi-sitemap-route": "imedi"}
+#
+# `imedi-archive-list` is route A (SPEC-023 FR-17, D-054): a *saved* Internet-Archive URL list, replayed against the
+# live outlet. Also never a default — it is a finite one-off recovery of the ids no native mechanism can reach, and
+# running it needs the list file to exist.
+EXTRA_MECHANISMS = {"imedi-sitemap-route": "imedi", "imedi-archive-list": "imedi"}
 
 # Where an Imedi sitemap snapshot is kept (SPEC-023 FR-16). Under `data/raw/`, which `.gitignore` excludes: the file
 # is 1.6 MB of someone else's XML and the sidecar is the evidence that matters.
 IMEDI_SITEMAP_SNAPSHOT_DIR = Path("data/raw/imedi-sitemap")
+
+# Where route A's saved CDX list is kept (SPEC-023 FR-17). Also under `data/raw/`: it is a 730 KB response from
+# someone else's index, saved once so the walk never queries that index again, with a sha256 sidecar beside it.
+# The name is the fetch's own timestamp (2026-12-09 22:50 local); a walk that wants another saved list says so with
+# `--archive-list`, and a machine that lacks this file stops before its first request rather than querying an index.
+IMEDI_ARCHIVE_LIST_PATH = Path("data/raw/imedi-cdx/imedi-cdx-2026-12-09T2250Z.txt")
+
+# The id band route A covers, measured 2026-12-09 (SPEC-023 §10.2.3): from the estimated 2026-10-01 ids up to the
+# sitemap route's floor. Below it lie articles older than the coverage window; above it the corpus already has rows
+# from its own mechanisms. It is a constant here rather than a flag because the walk's job is the hole, and a caller
+# widening it by hand is how a recovery walk starts rewriting the corpus.
+IMEDI_ARCHIVE_LIST_BAND = (475_600, 480_815)
+
+# FR-17.4: before the first walk, five mid-band ids are replayed and their outcome recorded. The two October articles
+# measured in §10.2.1 were both 2026-10-05 ids — the one October day the corpus already covers — so the middle of the
+# band is the part that was untested.
+ARCHIVE_PROBE_BAND = (477_000, 480_999)
+ARCHIVE_PROBE_URLS = 5
+
 
 # First position of each walk when no cursor exists yet. ``0`` is "not started" for the two id walks: neither
 # has a known start id until it has read the site (the sitemap head, or the listing head).
@@ -129,6 +154,7 @@ START_POSITIONS = {
     "gpb-feed": 0,
     "imedi-archive-pages": 1,
     "imedi-sitemap-route": 0,
+    "imedi-archive-list": 0,
     "tvpirveli-id-walk": 0,
     "rustavi2-id-walk": 0,
 }
@@ -293,8 +319,14 @@ class _Counters:
     gaps: int = 0
     failed: int = 0
     robots_blocked: int = 0
+    # Route A only (FR-17.1): a listed URL whose page is now the absent template. Counted apart from `gaps`, because
+    # an archived URL that has since died and a 404 on a synthesized id are different facts about the id space.
+    absent_pages: int = 0
+    # Route A only (FR-17.4): what the five pre-walk probe ids answered, one line each, recorded as evidence.
+    archive_probe: list[str] = field(default_factory=list)
     earliest: date | None = None
     stopped: bool = False
+
     stopped_reason: str | None = None
     stalled_reason: str | None = None
     rate_limited: bool = False
@@ -421,6 +453,9 @@ class BackfillResult:
         duplicates: Articles skipped because their body already existed under another URL.
         undated: Articles stored with no reliable date (FR-9).
         gaps: Ids that answered 404/410 вЂ” a hole in the id space, not a stop.
+        absent_pages: Listed URLs whose live page is now the outlet's absent-article template (route A, FR-17.1):
+            a hole in the recovered set, counted apart from an unreached URL and never stored as an undated row.
+        archive_probe: What the five pre-registered probe ids answered before route A's first walk (FR-17.4).
         failed: Pages that failed for another HTTP reason.
         robots_blocked: URLs the robots policy forbade (never requested).
         earliest: Earliest publication date reached this run.
@@ -452,7 +487,10 @@ class BackfillResult:
     gaps: int = 0
     failed: int = 0
     robots_blocked: int = 0
+    absent_pages: int = 0
+    archive_probe: tuple[str, ...] = ()
     earliest: date | None = None
+
     next_position: int = 0
     complete: bool = False
     stopped: bool = False
@@ -504,6 +542,8 @@ def backfill_source(
     on_progress: Callable[[BackfillProgress], None] | None = None,
     mechanism: str | None = None,
     snapshot_dir: Path = IMEDI_SITEMAP_SNAPSHOT_DIR,
+    list_path: Path | None = None,
+    list_band: tuple[int, int] = IMEDI_ARCHIVE_LIST_BAND,
 ) -> BackfillResult:
     """Walk one source back to ``start`` with a hard cap on requests (FR-8, FR-10; SPEC-023 FR-1, FR-16).
 
@@ -522,6 +562,9 @@ def backfill_source(
         mechanism: An explicit walk to run instead of the outlet's default (SPEC-023 FR-16). Only a walk that is
             registered for this outlet is accepted, so a typo cannot crawl the wrong site.
         snapshot_dir: Where the Imedi sitemap route keeps its snapshots (FR-16); unused by the other walks.
+        list_path: Route A's saved CDX list (FR-17). Required by ``imedi-archive-list``; absent stops the walk
+            before its first request, because the whole point of the route is that the list is a saved file.
+        list_band: Inclusive ``(lowest_id, highest_id)`` the list is filtered to (FR-17's id band).
 
     Returns:
         Counts and status for the run.
@@ -656,7 +699,26 @@ def backfill_source(
                 )
             )
 
-    if mechanism == "imedi-sitemap-route":
+    if mechanism == "imedi-archive-list":
+        # Route A (FR-17): a saved URL list, replayed against the live outlet. It needs no progress guard -- the
+        # list is finite and every entry is a distinct article -- but it does need the list itself.
+        next_position, complete = _walk_imedi_archive_list(
+            source,
+            fetcher,
+            store,
+            start=start,
+            max_requests=max_requests,
+            position=cursor.next_position,
+            moment=moment,
+            counters=counters,
+            body_cache=body_cache,
+            grace_stop=grace_stop,
+            checkpoint=checkpoint,
+            list_path=list_path,
+            list_band=list_band,
+            probe_first=cursor.requests_total == 0 and cursor.next_position == 0,
+        )
+    elif mechanism == "imedi-sitemap-route":
         # FR-16: the sitemap route reads an article page per id, so it also needs the snapshot directory.
         guard = _ProgressGuard(oldest=cursor.oldest_date)
         next_position, complete = _walk_imedi_sitemap(
@@ -828,6 +890,8 @@ def backfill_source(
         gaps=counters.gaps,
         failed=counters.failed,
         robots_blocked=counters.robots_blocked,
+        absent_pages=counters.absent_pages,
+        archive_probe=tuple(counters.archive_probe),
         earliest=counters.earliest,
         next_position=next_position,
         complete=complete,
@@ -1947,3 +2011,294 @@ def _walk_rustavi2(
         # Ids are exhausted: there is nothing older to ask for.
         complete = True
     return current, complete
+
+
+def save_archive_list(
+    directory: Path,
+    text: str,
+    *,
+    saved_at: datetime,
+    details: dict[str, object] | None = None,
+) -> tuple[Path, bool]:
+    """Write route A's saved CDX list once, keyed by its sha256 (SPEC-023 FR-17).
+
+    Args:
+        directory: Directory for the list and its sidecar; created when missing.
+        text: The CDX response body exactly as it was received.
+        saved_at: When it was saved, recorded in the sidecar.
+        details: Counts and ranges derived from the body, written beside it.
+
+    Returns:
+        ``(path, written)``, where ``written`` is False when identical bytes were already stored.
+
+    Notes:
+        FR-17 makes the list a **saved file**: the walk reads it, and never queries the archive's index again. That
+        is both a politeness rule and a reproducibility one вЂ” an index answer is a moving target, and a walk whose
+        input changes under it cannot be resumed or audited. The sidecar is the part a reader uses: when it was
+        saved, its digest, its byte count and the id range it covers.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    for sidecar in sorted(directory.glob("*.json")):
+        try:
+            payload = json.loads(sidecar.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if payload.get("sha256") == digest and sidecar.with_suffix(".txt").exists():
+            return sidecar.with_suffix(".txt"), False
+    stem = f"imedi-cdx-{saved_at.strftime('%Y-%m-%dT%H%MZ')}"
+    path = directory / f"{stem}.txt"
+    # `newline=""` keeps the file byte-identical to what was received: the default translation turns every `\n`
+    # into `\r\n` on Windows, which would make "the bytes we saved" a statement about this machine.
+    path.write_text(text, encoding="utf-8", newline="")
+    payload = {
+        "saved_at_utc": saved_at.isoformat(),
+        "sha256": digest,
+        "bytes": len(text.encode("utf-8")),
+        "lines": text.count("\n"),
+        **(details or {}),
+    }
+    (directory / f"{stem}.json").write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return path, True
+
+
+def _probe_archive_ids(
+    pairs: Sequence[tuple[int, str]],
+    *,
+    band: tuple[int, int] = ARCHIVE_PROBE_BAND,
+    count: int = ARCHIVE_PROBE_URLS,
+) -> tuple[tuple[int, str], ...]:
+    """Return the ids FR-17.4's pre-walk probe replays, spread across the band.
+
+    Args:
+        pairs: The saved list's ``(id, url)`` pairs, newest first.
+        band: Inclusive id band the probe draws from.
+        count: How many ids to replay.
+
+    Returns:
+        Up to ``count`` pairs, evenly spaced through the band's ids, oldest last.
+
+    Notes:
+        Evenly spaced rather than the first five: the two October articles already measured are 2026-10-05 ids, so
+        "the first five in the list" would test the one part of the hole whose behaviour is known. The spacing is
+        computed from the list, so the same list always probes the same ids.
+    """
+    inside = [pair for pair in pairs if band[0] <= pair[0] <= band[1]]
+    if not inside or count <= 0:
+        return ()
+    if count == 1:
+        return (inside[len(inside) // 2],)
+    last = len(inside) - 1
+    picks = sorted({round(index * last / (count - 1)) for index in range(count)})
+    return tuple(inside[index] for index in picks)
+
+
+def _walk_imedi_archive_list(
+    source: WebSource,
+    fetcher: Fetcher,
+    store: PublicationStore,
+    *,
+    start: date,
+    max_requests: int,
+    position: int,
+    moment: datetime,
+    counters: _Counters,
+    body_cache: BodyCache | None = None,
+    grace_stop: int = DEFAULT_GRACE_STOP,
+    checkpoint: Callable[[int], None] | None = None,
+    list_path: Path | None = IMEDI_ARCHIVE_LIST_PATH,
+    list_band: tuple[int, int] = IMEDI_ARCHIVE_LIST_BAND,
+    probe_first: bool = False,
+) -> tuple[int, bool]:
+    """Replay a saved Internet-Archive URL list against the live outlet (SPEC-023 FR-17, D-054).
+
+    Args:
+        source: Configured Imedi source.
+        fetcher: Page fetcher (robots and the request delay are its job).
+        store: Publication persistence.
+        start: Earliest day the walk must reach.
+        max_requests: Requests this run may spend.
+        position: Index in the filtered list of the next URL to read (``0`` = not started).
+        moment: Fetch timestamp written on stored rows.
+        counters: Per-run counters, updated in place.
+        body_cache: Cache that keeps each article's prose.
+        grace_stop: Consecutive dated articles older than ``start`` that end the walk.
+        checkpoint: Called with the next index at every list boundary.
+        list_path: The saved list; absent means the walk cannot start.
+        list_band: Inclusive id band the list is filtered to.
+        probe_first: True on the first run of this cursor вЂ” replay FR-17.4's five probe ids before walking.
+
+    Returns:
+        ``(next_index, complete)``.
+
+    Notes:
+        The archive supplies the **list**, never the text: every request goes to the live outlet, through the same
+        article-page read the sitemap route uses, so the date is the page's own stamp (FR-17.2) and the absent
+        template is a hole rather than an undated row (FR-17.1). `web.archive.org` is never requested.
+
+        A row stored here carries ``discovery_source = 'archive'``, which is what keeps it out of the pilot's
+        denominators (FR-17.3, D-053). It is recorded, never inferred: a native walk that later re-fetches the same
+        URL does not relabel it.
+
+        The probe is a measurement, not a store: it reads five pages, records what each answered, and stores
+        nothing, so a probe that finds dead pages cannot leave rows behind as the price of finding out.
+    """
+    if list_path is None or not list_path.exists():
+        counters.stopped = True
+        counters.stopped_reason = (
+            f"no saved CDX list at {list_path} (FR-17 needs a file, not a query)"
+        )
+        return position, False
+    text = list_path.read_text(encoding="utf-8")
+    pairs = parse_cdx_article_urls(text, lowest_id=list_band[0], highest_id=list_band[1])
+    if not pairs:
+        counters.stopped = True
+        counters.stopped_reason = (
+            f"the saved list lists no article ids in {list_band[0]}..{list_band[1]}"
+        )
+        return position, False
+
+    if probe_first:
+        counters.archive_probe.extend(_replay_archive_probe(fetcher, counters, pairs))
+        if counters.stopped:
+            return position, False
+
+    consecutive_old = 0
+    complete = False
+    paused = False
+    index = max(0, position)
+
+    while index < len(pairs):
+        if counters.requests >= max_requests:
+            paused = True
+            break
+        _identifier, url = pairs[index]
+        # The index about to be read is what a kill would resume from; everything before it is already stored.
+        _report_progress(checkpoint, index)
+        if not _permitted(fetcher, url):
+            counters.robots_blocked += 1
+            index += 1
+            continue
+        try:
+            page = fetcher.get(url)
+        except (HttpBlockedError, RequestTimeoutError, SiteDownError) as exc:
+            counters.record_stop(exc)
+            return index, False
+        except WebFetchError as exc:
+            counters.requests += 1
+            if exc.status in ABSENT_PAGE_HTTP:
+                counters.gaps += 1
+                index += 1
+                continue
+            counters.failed += 1
+            counters.record_stop(exc)
+            return index, False
+        counters.requests += 1
+        counters.fetched += 1
+        index += 1
+
+        published = parse_imedi_stamp(page)
+        if published is None and imedi_article_absent(page):
+            # FR-17.1: the listed page is now the absent template. A hole in the recovered set, never a row.
+            counters.absent_pages += 1
+            continue
+
+        outcome = store_article(
+            source,
+            url=url,
+            title="",
+            page=page,
+            published_at=published,
+            moment=moment,
+            store=store,
+            discovery_source=DISCOVERY_SOURCE_ARCHIVE,
+        )
+        if outcome.duplicate:
+            counters.duplicates += 1
+            counters.with_text += (
+                1  # its prose is already stored under the URL that carried it first
+            )
+            continue
+        counters.stored += outcome.stored
+        if outcome.with_text:
+            counters.with_text += 1
+        _cache_body(body_cache, publication_id(source.source_id, canonical_url(url)), page)
+
+        if outcome.published_at is None:
+            counters.undated += 1
+            continue
+        day = outcome.published_at.date()
+        if counters.earliest is None or day < counters.earliest:
+            counters.earliest = day
+        if day < start:
+            consecutive_old += 1
+            if consecutive_old >= grace_stop:
+                complete = True
+                break
+        else:
+            consecutive_old = 0
+
+    if not complete and not paused:
+        # Every listed URL has been read: the saved list is walked out, and that is completeness for this route.
+        complete = True
+    return index, complete
+
+
+def _replay_archive_probe(
+    fetcher: Fetcher,
+    counters: _Counters,
+    pairs: Sequence[tuple[int, str]],
+) -> tuple[str, ...]:
+    """Read FR-17.4's probe ids and describe what each answered (never stores anything).
+
+    Args:
+        fetcher: Page fetcher.
+        counters: Per-run counters, updated in place.
+        pairs: The saved list's pairs.
+
+    Returns:
+        One line per probed id, e.g. ``"480123: dated 2026-10-12"``.
+
+    Notes:
+        A probe answer that is a *block* (403/429) stops the run exactly as it would mid-walk: the outlet asked us
+        to stop, and spending the other four requests against a host that just said no is the behaviour D-052 exists
+        to prevent. A timeout or an unreachable host is recorded and the next id is tried, because the probe's job is
+        to learn whether the band is still served, and one dead request does not answer that.
+    """
+    lines: list[str] = []
+    for identifier, url in _probe_archive_ids(pairs):
+        if not _permitted(fetcher, url):
+            counters.robots_blocked += 1
+            lines.append(f"{identifier}: robots-blocked")
+            continue
+        try:
+            page = fetcher.get(url)
+        except HttpBlockedError as exc:
+            # RateLimitError is a subclass, so a 429/503 lands here too and `record_stop` arms the cooldown.
+            counters.requests += 1
+            counters.record_stop(exc)
+            lines.append(f"{identifier}: HTTP {exc.status}")
+            return tuple(lines)
+        except (RequestTimeoutError, SiteDownError) as exc:
+            counters.requests += 1
+            counters.failed += 1
+            state = "timeout" if isinstance(exc, RequestTimeoutError) else "unreachable"
+            lines.append(f"{identifier}: {state}")
+            continue
+        except WebFetchError as exc:
+            counters.requests += 1
+            counters.failed += 1
+            lines.append(f"{identifier}: HTTP {exc.status}")
+            continue
+        counters.requests += 1
+        counters.fetched += 1
+        published = parse_imedi_stamp(page)
+        if published is not None:
+            lines.append(f"{identifier}: dated {published.date().isoformat()}")
+        elif imedi_article_absent(page):
+            lines.append(f"{identifier}: absent template (hole)")
+        else:
+            lines.append(f"{identifier}: served, no stamp (not the absent template)")
+    return tuple(lines)

@@ -26,7 +26,7 @@ from gtaf.domain.framing import ClusterRecord, EntmanFunctions, FrameRow, TopicP
 from gtaf.domain.models import Channel, Programme, Video
 from gtaf.domain.segment import SegmentDraft
 from gtaf.domain.topics import TopicAssignment, TopicSummary
-from gtaf.domain.web import PUBLICATION_ACTIVE_STATUS, WebSource
+from gtaf.domain.web import PILOT_SHARE_SOURCES, PUBLICATION_ACTIVE_STATUS, WebSource
 
 
 def _utc_now() -> datetime:
@@ -980,7 +980,7 @@ class DuckDBRepository:
 
         Args:
             row: ``(publication_id, source_id, url, title, published_at, programme, excerpt, body_hash,
-                body_chars, fetched_at)``.
+                body_chars, fetched_at, discovery_source)``.
 
         Returns:
             Number of rows written.
@@ -988,6 +988,11 @@ class DuckDBRepository:
         Notes:
             The update path exists so a re-fetch refreshes the title or excerpt without creating a second row;
             a publication's identity is its URL within its source.
+
+            ``discovery_source`` is written on insert and **never rewritten** by an update: a row recovered from
+            the saved archive list stays archive-discovered even when a later native walk re-fetches the same
+            URL, because the fact that matters (how this row first entered the corpus, SPEC-023 FR-17.3) is
+            history, not current state.
         """
         self._conn.execute("BEGIN TRANSACTION")
         try:
@@ -1014,8 +1019,8 @@ class DuckDBRepository:
             else:
                 self._conn.execute(
                     "INSERT INTO publications (publication_id, source_id, url, title, published_at, "
-                    "programme, excerpt, body_hash, body_chars, fetched_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "programme, excerpt, body_hash, body_chars, fetched_at, discovery_source) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     list(row),
                 )
             # Labels computed on the previous text are stale: measured 2026-11-28, a `critical` label for
@@ -1538,12 +1543,20 @@ class DuckDBRepository:
         )
         return len(rows)
 
-    def list_window_publications(self, *, start: date, end: date) -> tuple[WebPublication, ...]:
-        """Return every stored publication dated inside the window, oldest first (SPEC-022 FR-1).
+    def list_window_publications(
+        self,
+        *,
+        start: date,
+        end: date,
+        sources: Sequence[str] | None = PILOT_SHARE_SOURCES,
+    ) -> tuple[WebPublication, ...]:
+        """Return the window's stored publications that belong in a pilot figure, oldest first (SPEC-022 FR-1).
 
         Args:
             start: First day of the window.
             end: Last day, inclusive.
+            sources: Provenance values to include (``discovery_source``). Defaults to the pilot's native rows;
+                pass ``None`` to read every provenance, which only a coverage count should do (FR-17.3).
 
         Returns:
             One record per publication. Publications without a stored date are excluded: a publication
@@ -1553,19 +1566,27 @@ class DuckDBRepository:
         Notes:
             ``body_chars`` is the excerpt length the database knows; the agenda reads the full body from
             the cache and never trusts this column as body text (FR-5).
+
+            The provenance filter is **on by default**, and that is the point: SPEC-023 §10.2.6 asks that no
+            query include archive-discovered rows in a pilot share by accident. A caller that wants the
+            recovered rows as well says so, and reads them as a separate count beside the pilot's (D-053).
         """
-        rows = self._conn.execute(
-            """
-            SELECT publication_id, source_id, CAST(published_at AS DATE), title,
-                   body_chars, body_hash
-              FROM publications
-             WHERE published_at IS NOT NULL
-               AND CAST(published_at AS DATE) BETWEEN ? AND ?
-               AND status = ?
-             ORDER BY published_at, publication_id
-            """,
-            [start, end, PUBLICATION_ACTIVE_STATUS],
-        ).fetchall()
+        query = (
+            "SELECT publication_id, source_id, CAST(published_at AS DATE), title, "
+            "body_chars, body_hash "
+            "FROM publications "
+            "WHERE published_at IS NOT NULL "
+            "AND CAST(published_at AS DATE) BETWEEN ? AND ? "
+            "AND status = ?"
+        )
+        parameters: list[object] = [start, end, PUBLICATION_ACTIVE_STATUS]
+        if sources is not None:
+            placeholders = ", ".join("?" for _ in sources)
+            query += f" AND discovery_source IN ({placeholders})"
+            parameters.extend(sources)
+        query += " ORDER BY published_at, publication_id"
+        rows = self._conn.execute(query, parameters).fetchall()
+
         return tuple(
             WebPublication(
                 publication_id=str(row[0]),
@@ -1576,6 +1597,48 @@ class DuckDBRepository:
                 body_hash=None if row[5] is None else str(row[5]),
             )
             for row in rows
+        )
+
+    def discovery_source_counts(
+        self,
+        *,
+        source_id: str | None = None,
+        start: date | None = None,
+        end: date | None = None,
+    ) -> tuple[tuple[str, str, int], ...]:
+        """Return ``(source_id, discovery_source, count)`` over active dated rows (SPEC-023 FR-17.3).
+
+        Args:
+            source_id: Restrict to one outlet, or None for every outlet.
+            start: First publication day to include, or None for no lower bound.
+            end: Last publication day to include, or None for no upper bound.
+
+        Returns:
+            One row per outlet and provenance, ordered by outlet then provenance.
+
+        Notes:
+            FR-17.3 asks for the recovered rows to be *counted and reported separately* from the pilot's. This is
+            the count that does it: the pilot's denominators are the native rows, and the archive rows sit beside
+            them, never inside them (D-053).
+        """
+        query = (
+            "SELECT source_id, discovery_source, count(*) FROM publications "
+            "WHERE status = ? AND published_at IS NOT NULL"
+        )
+        parameters: list[object] = [PUBLICATION_ACTIVE_STATUS]
+        if source_id is not None:
+            query += " AND source_id = ?"
+            parameters.append(source_id)
+        if start is not None:
+            query += " AND CAST(published_at AS DATE) >= ?"
+            parameters.append(start)
+        if end is not None:
+            query += " AND CAST(published_at AS DATE) <= ?"
+            parameters.append(end)
+        query += " GROUP BY source_id, discovery_source ORDER BY source_id, discovery_source"
+        return tuple(
+            (str(row[0]), str(row[1]), _as_int(row[2]))
+            for row in self._conn.execute(query, parameters).fetchall()
         )
 
     def list_publication_urls(

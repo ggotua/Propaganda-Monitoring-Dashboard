@@ -640,6 +640,34 @@ EXTRACTOR_VERSION = 2
 # denominator filters on this value (FR-A1.3), so a retired row is never counted.
 PUBLICATION_ACTIVE_STATUS = "active"
 
+# Where a publication was discovered (SPEC-023 FR-17, D-054). 'native' is the outlet's own listing,
+# sitemap or feed; 'archive' is a URL recovered from the saved Internet-Archive CDX list and fetched at
+# the live outlet. One shared pair of constants, because the filter that keeps archive-discovered rows
+# out of the pilot's denominators (FR-17.3, D-053) must never be spelled per query.
+DISCOVERY_SOURCE_NATIVE = "native"
+DISCOVERY_SOURCE_ARCHIVE = "archive"
+
+# The provenance values a pilot share may count. Deliberately a tuple rather than a boolean negation:
+# a third value added later is then a visible edit here, not a row that silently joins the denominator.
+PILOT_SHARE_SOURCES = (DISCOVERY_SOURCE_NATIVE,)
+
+
+def is_pilot_share_row(discovery_source: str) -> bool:
+    """Return True when a stored publication belongs in a pilot share's denominator (FR-17.3).
+
+    Args:
+        discovery_source: The row's ``discovery_source``.
+
+    Returns:
+        True for a native row, False for an archive-discovered one.
+
+    Notes:
+        The recovered October rows are evidence about what Imedi published; they are not an equally
+        sampled corpus, so mixing them into the pilot's counts would change a denominator by an amount
+        nobody measured (D-053, D-054).
+    """
+    return discovery_source in PILOT_SHARE_SOURCES
+
 
 # Typographic quote marks normalised out of the dedupe key. Written as escapes so the linter does not read them
 # as ambiguous punctuation: U+201E, U+201C, U+201D, U+0022, U+0027, U+2018, U+2019, U+00AB, U+00BB.
@@ -1385,6 +1413,73 @@ def imedi_article_absent(page: str) -> bool:
         instead (FR-16.2), exactly as it counts a 404 on the other two id walks.
     """
     return _IMEDI_PAYLOAD_STAMP.search(page) is None and IMEDI_ABSENT_MARKER in page
+
+
+# SPEC-023 FR-17 (D-054): route A's discovery source is a **saved** CDX list, never a live index query. The
+# response was requested with `fl=original,timestamp,statuscode`, so a line is `<url> <14-digit timestamp>
+# <status>`, and the status `-` means the archive listed the URL without a status code for that capture. The
+# timestamp is a *capture* stamp and is never a publication date (FR-17.2); the walk reads the page for that.
+CDX_LINE_FIELDS = 3
+_IMEDI_CDX_ID = re.compile(r"/(\d{6})(?=[-/])")
+
+
+def parse_cdx_article_urls(
+    text: str, *, lowest_id: int, highest_id: int
+) -> tuple[tuple[int, str], ...]:
+    """Return one live URL per Imedi article id inside a band, newest id first (SPEC-023 FR-17).
+
+    Args:
+        text: The saved CDX response body, one `<url> <timestamp> <status>` record per line.
+        lowest_id: Smallest article id to keep (inclusive).
+        highest_id: Largest article id to keep (inclusive).
+
+    Returns:
+        ``(id, url)`` pairs, one per id, ordered by id descending.
+
+    Notes:
+        One URL per id is deliberate. The archive lists an article under several forms (a truncated slug, the
+        exact slug, the `www.` host and the bare host), and fetching two forms of one article would spend a
+        request to rediscover a row the walk already stored.
+
+        Among one id's forms the **exact slug wins over a truncated one**, because SPEC-023 §10.2.1 measured
+        that only the exact slug serves an article: every other shape answers 200 with a Next.js shell that
+        carries no `<h1>`, no stamp and no prose. The archive's own status code is the next criterion (a 200
+        capture is evidence the page existed), then the bare host, because two hosts are two origins with two
+        robots files and two request clocks, and one of them is enough.
+
+        The band is an argument, not a constant: route A covers the ids the sitemap route cannot reach, and
+        which ids those are is a measurement of the id space, not of this parser.
+    """
+    candidates: dict[int, list[tuple[str, str]]] = {}
+    for raw in text.splitlines():
+        fields = raw.split()
+        if len(fields) != CDX_LINE_FIELDS:
+            continue
+        url, _stamp, status = fields
+        match = _IMEDI_CDX_ID.search(url)
+        if match is None:
+            continue
+        identifier = int(match.group(1))
+        if not lowest_id <= identifier <= highest_id:
+            continue
+        candidates.setdefault(identifier, []).append((status, url))
+
+    pairs: list[tuple[int, str]] = []
+    for identifier in sorted(candidates, reverse=True):
+        forms = candidates[identifier]
+        # `min` with a key, not a hand-rolled loop: the ordering is the documented rule and nothing else.
+        _status, url = min(
+            forms,
+            key=lambda form: (
+                form[1].rstrip("/").endswith("-"),  # False (an exact slug) sorts first
+                form[0] != "200",  # a real capture sorts before one without a status
+                "//www." in form[1],  # one origin, not two
+                -len(form[1]),  # the fuller slug
+                form[1],  # and a total order, so two runs cannot disagree
+            ),
+        )
+        pairs.append((identifier, url))
+    return tuple(pairs)
 
 
 # TV Pirveli's listing does not paginate, but its CMS sitemap lists every article URL with an id in the path.
