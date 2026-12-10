@@ -8,10 +8,11 @@ Rigor tier:   Structured
 Priority:     P1 — without it the corpus only grows when a human runs `gtaf ingest-web` by hand, so every gap
               in the record is a gap nobody chose
 Status:       See `SPEC-024.status`. This line is for human reference only.
-Revised:      2026-12-09 at George's direction, four revisions, all still `planning`: **FR-4**'s budget is derived
+Revised:      2026-12-09 at George's direction, four revisions: **FR-4**'s budget is derived
               from the measured daily volume instead of a round number, **FR-6** registers the task with
               `StartWhenAvailable`, **FR-9** caches Imedi's bodies at discovery, and **FR-10** alerts on consecutive
-              failures.
+              failures. **Approved the same day with FR-10.1** (George): the alert is delivered to `ALERTS.md` and to
+              a banner line at the top of `docs/STATUS.md`, not only recorded.
 Dependencies: SPEC-018 (web corpus), SPEC-020 (FR-5 robots/delay, FR-6 yield, FR-8 walk + cursor), SPEC-022
               (§4.4 body cache), SPEC-023 (FR-1 mechanisms, FR-13 extractor version, FR-14 measurement), D-051
               (the two Windows tasks are disabled)
@@ -152,6 +153,14 @@ never fetched; write a body a fit has used (SPEC-023 FR-13.3); count a locked or
   *silent* streak long enough to trip the second threshold is reported with the outcome that caused it (`locked`,
   `blocked` or `error`), so the human reads which of the three actually happened instead of a generic warning.
 
+- **FR-10.1** *(George, 2026-12-09)* THE SYSTEM SHALL **deliver** the alert, not only record it: in addition to the
+  marker file and the non-zero exit, it SHALL **append a block to `ALERTS.md` at the repository root** — the file is
+  committed, so the history is diffable and survives the machine — and SHALL put **one banner line at the top of
+  `docs/STATUS.md`** naming the reason, the counter and `last_success_at`, so a human opening the repository sees the
+  alert before anything else. The banner SHALL be removed, and a `cleared:` block appended to `ALERTS.md`, by the
+  next clean run. A standing alert SHALL NOT be appended again on every run: the marker's presence is the state, one
+  block records the moment it started, and the file must not fill with the same line for a week.
+
 ## 4. Examples (EP + BVA)
 
 | Case | Input | Expected | Test |
@@ -173,6 +182,7 @@ never fetched; write a body a fit has used (SPEC-023 FR-13.3); count a locked or
 | E15 (FR-10) | a clean run after an alert | `collect.alert_cleared`, marker removed, counter reset | `test_fr10_clean_run_clears_the_alert` |
 | E16 (FR-10) | a run locked by another writer after an alert | the alert stands — only a clean run clears it | `test_fr10_alert_persists_through_a_locked_run` |
 | E17 (FR-6) | the registration block | `StartWhenAvailable` set, `MultipleInstances = IgnoreNew` | `test_fr6_registration_sets_start_when_available` |
+| E18 (FR-10.1) | three failures, then a clean run | one `ALERTS.md` block, one banner line at the top of `docs/STATUS.md`, banner removed and `cleared:` block added by the clean run | `test_fr10_clean_run_clears_the_alert` |
 
 Each `Test` is a named pytest test in `tests/`, offline: the fetcher, the clock and the store are fakes, and
 the lock is a repository stub raising the typed `DatabaseLockedError`.
@@ -191,6 +201,7 @@ the lock is a repository stub raising the typed `DatabaseLockedError`.
 | FR-8 run summary | the console summary, and `sources.coverage_from` in the database |
 | FR-9 Imedi bodies at discovery | the card→article follow on the `--daily` path, through `WebBodyCache` and `EXTRACTOR_VERSION` |
 | FR-10 consecutive-failure alert | `data/collection-health.json` written per run, `collect.alert` + `data/COLLECTION-ALERT.txt` when the threshold is crossed, cleared by a clean run |
+| FR-10.1 alert delivery | `ALERTS.md` block appended once per alert and once per clearing; one banner line at the top of `docs/STATUS.md`, removed by the clean run that clears it |
 
 ## 6. Logging
 
@@ -255,7 +266,42 @@ six outlets; POSTV is the weakest at 81.50 %, above `MIN_BODY_COVERAGE = 0.75`. 
 
 ## Implementation Status
 
-STATUS: **`planning`** (see `SPEC-024.status`). Drafted 2026-12-05 and revised 2026-12-09 at George's direction:
-docs only. **Nothing has been scheduled, no code has been written for this spec, and no Windows task was created or
-modified.** The next act is George's: review, then set `SPEC-024.status` to `approved`.
+STATUS: **`approved` and implemented** (branch `spec-024-impl`, cut from `report1-prep`, 2026-12-10). Drafted
+2026-12-05, revised 2026-12-09, approved by George 2026-12-09 with **FR-10.1** added.
+
+Files:
+
+- `src/gtaf/application/daily_web.py` — `run_daily`, the shared `RequestBudget`, `BudgetedFetcher`, the catch-up walk,
+  `SourceRun`/`DailyRun`, `daily_exit_code`.
+- `src/gtaf/application/collection_health.py` — the health record (`data/collection-health.json`), `conclude_run`,
+  `record_locked_run`, and FR-10.1's delivery (`ALERTS.md` block, `docs/STATUS.md` banner, marker file).
+- `src/gtaf/presentation/daily_summary.py` — the FR-8 summary.
+- `src/gtaf/cli.py` — `ingest-web --daily`, `_cmd_daily_web`, the four document paths, `--max-requests` reused as the
+  daily budget (default 800).
+- `src/gtaf/application/ingest_web.py` — `IngestResult.holes` and `StoredArticle.absent`, so an Imedi card whose page
+  is the absent template is counted and never stored (FR-9).
+- `src/gtaf/infrastructure/repository.py` — `latest_publication_date` (active rows only), FR-3's anchor.
+- `scripts/run_daily_web_collection.ps1`, `scripts/register_daily_web_task.ps1` — ASCII-only, PowerShell 5.1-safe, no
+  `2>&1` under `$ErrorActionPreference = 'Stop'`; the registration script is never invoked by this repository.
+- `ALERTS.md`, `.gitignore` (health record and marker ignored beside `data/backfill/`).
+
+Tests: `tests/test_spec024.py`, 27 offline tests covering E1–E18 plus the budget boundary, the ASCII/registration
+checks, the health record's field set, the zero-stored escalation and the CLI lock path.
+
+Deviations, recorded rather than hidden:
+
+1. **Catch-up cursors.** FR-3 says the outlet's own walk runs "when the listing window cannot reach back that far", but
+   the SPEC-023 walks wrote `complete` cursors when they reached 2026-10-01; re-running them would return immediately
+   and catch nothing up. The daily job therefore runs them under its own `data/backfill/daily/` cursors and deletes a
+   cursor the moment a walk reports `complete` or `stalled_reason`, so the next gap starts from the outlet's head. No
+   SPEC-023 cursor is read, written or reset.
+2. **Walk start day.** The catch-up walk starts at yesterday (`wanted_from`), not at the newest stored publication: a
+   walk covers a contiguous stretch ending at the head, so starting at yesterday covers every missing day in one pass.
+3. **Formula robots halt counts as `error`.** FR-10 names three kinds of real error; a `halt` verdict (ask George) is a
+   fourth state the spec does not classify. It is treated as an error so three days of it raise the alert instead of
+   leaving the outlet silently uncollected.
+
+Nothing has been scheduled: no Windows task was created, modified, enabled or triggered, and `gtaf ingest-web --daily`
+has not been run against the live database.
+
 

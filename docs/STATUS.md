@@ -1,6 +1,19 @@
 # STATUS — GTAF
 
-Last updated: **2026-12-09 (D-053 the pilot window, D-054 route A, SPEC-024 revised)**. George fixed the reporting
+Last updated: **2026-12-10 (SPEC-024 implemented on branch `spec-024-impl`)**. George approved SPEC-024 on 2026-12-09
+with one addition — **FR-10.1**: an alert is *delivered*, by appending a block to [`ALERTS.md`](../ALERTS.md) at the
+repository root and by putting one banner line at the top of this file. Implemented on branch `spec-024-impl`, cut from
+`report1-prep`: `gtaf ingest-web --daily` (FR-1 bodies cached at discovery, including Imedi's cards; FR-2 a lock is exit
+0 with `collect.skipped_locked`; FR-3 catch-up by the listing and then the outlet's own walk, with a shortfall recorded
+rather than guessed; FR-4 one shared 800-request budget; FR-5 `collect.*` events; FR-8 the per-outlet summary; FR-9
+card→article bodies with an absent card counted as a hole; FR-10/FR-10.1 the health record and the delivered alert),
+`scripts/run_daily_web_collection.ps1`, and a **separate** `scripts/register_daily_web_task.ps1` (`-StartWhenAvailable`,
+`IgnoreNew`, 90-minute limit, no wake). **Nothing is scheduled and no Windows task was created or modified** —
+registering it is George's act, not the code's. 27 offline tests, all fixtures synthetic; gates green (ruff, mypy,
+pytest 665). Deviation recorded in the spec's Implementation Status: the catch-up walk runs under its own
+`data/backfill/daily/` cursors because SPEC-023's cursors are `complete` after the backfill to 2026-10-01.
+
+Previous (2026-12-09 — the pilot window, D-053, D-054, SPEC-024 revised). George fixed the reporting
 windows: the first deliverable is a **one-month pilot for 2026-11-01 … 2026-11-30**, and it is the **baseline
 period** every later "change versus previous period" figure compares against; two-month reports resume at
 **2026-12-01 … 2027-01-31** and then every two months (D-053, superseding D-003's first-window wording only). The

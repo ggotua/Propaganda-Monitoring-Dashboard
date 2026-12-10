@@ -227,6 +227,7 @@ class IngestResult:
         yield_pct: ``with_text / discovered``, or None when nothing was discovered (FR-6).
         low_yield: True when the yield is below ``min_yield_pct``.
         bodies_cached: Bodies written to the cache this run (SPEC-022 §4.4).
+        holes: Discovered cards whose page was the outlet's "not found" template (SPEC-024 FR-9).
     """
 
     source_id: str
@@ -249,6 +250,7 @@ class IngestResult:
     yield_pct: float | None = None
     low_yield: bool = False
     bodies_cached: int = 0
+    holes: int = 0
 
 
 def backfill_dates(source: WebSource, fetcher: Fetcher, store: PublicationStore) -> int:
@@ -380,12 +382,14 @@ class StoredArticle:
         with_text: True when body text was extracted.
         duplicate: True when the article's body already exists under another URL.
         published_at: The article date — from the listing, else from the page — or None when neither gave one.
+        absent: True when the page was the outlet's "not found" template, so nothing was stored.
     """
 
     stored: int
     with_text: bool
     duplicate: bool
     published_at: datetime | None
+    absent: bool = False
 
 
 def store_article(
@@ -423,7 +427,9 @@ def store_article(
     if imedi_article_absent(page):
         # FR-A1.1: a 200 "news not found" template is not a publication. Store nothing; the walk counts
         # it as a hole in the id space (FR-16.2), exactly as it counts a 404 on the other id walks.
-        return StoredArticle(stored=0, with_text=False, duplicate=False, published_at=published_at)
+        return StoredArticle(
+            stored=0, with_text=False, duplicate=False, published_at=published_at, absent=True
+        )
     excerpt = extract_excerpt(page)
     digest: str | None = None
     chars = 0
@@ -603,6 +609,7 @@ def ingest_source(
     bodies_cached = 0
     duplicates = 0
     undated = 0
+    holes = 0
     pages = 1  # the discovery request already happened
     earliest: date | None = None
     stopped = False
@@ -678,6 +685,11 @@ def ingest_source(
             duplicates += 1
             with_text += 1
             continue
+        if outcome.absent:
+            # The card pointed at the outlet's "not found" template: a hole in the id space, not a
+            # publication and not a body (SPEC-024 FR-9, E12).
+            holes += 1
+            continue
         if page is not None:
             bodies_cached += _cache_body(
                 body_cache, publication_id(source.source_id, canonical), page
@@ -713,6 +725,7 @@ def ingest_source(
         yield_pct=yield_pct,
         low_yield=is_low_yield(yield_pct),
         bodies_cached=bodies_cached,
+        holes=holes,
     )
 
 

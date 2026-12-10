@@ -1618,6 +1618,30 @@ class DuckDBRepository:
         ).fetchall()
         return tuple((str(row[0]), str(row[1]), row[2]) for row in rows)
 
+    def latest_publication_date(self, *, source_id: str) -> datetime | None:
+        """Return the newest stored publication instant for a source (SPEC-024 FR-3).
+
+        Args:
+            source_id: Source whose newest publication is asked about.
+
+        Returns:
+            The newest ``published_at`` among the source's active publications, or None when it holds
+            none.
+
+        Notes:
+            Retired (``status = 'gone'``) rows are excluded for the same reason
+            :meth:`list_publication_urls` excludes them: a dead link is not coverage, and counting it
+            would tell the daily run it had reached a day it never read (SPEC-024 FR-3).
+        """
+        row = self._conn.execute(
+            "SELECT max(published_at) FROM publications WHERE source_id = ? AND status = ?",
+            [source_id, PUBLICATION_ACTIVE_STATUS],
+        ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        value = row[0]
+        return value if isinstance(value, datetime) else None
+
     def replace_publication_topics(
         self,
         assignments: Sequence[WebTopicAssignment],
