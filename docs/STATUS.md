@@ -32,6 +32,12 @@ route A is implemented, tested and committed** (`f2baf2b`, migration `020` `disc
 tests) and **finished on 2026-12-11 23:30** — a detached walk of Imedi's 2,199 archived ids at `--delay 2`, 2,204 requests,
 cursor **`complete`** at 2,199 of 2,199, no stall and no rate limit. **SPEC-024 (daily web collection, FR-10.1 alerts)
 is merged into `report1-prep`** on the strength of that end; scheduling it is George's act, not the code's.
+**Its first manual run (2026-12-11 23:39–23:46) spent 196 of the 800-request budget** and stored **180 publications
+with 180 bodies cached** across nine sources — GPB 69, Rustavi 2 52, TV Pirveli 26, Imedi 20, POSTV 13 — while
+**Formula was refused** ("robots changed"); civil, netgazeti and publika stored nothing and each reports a shortfall
+against 2026-12-10 (netgazeti holds from 2026-11-28, publika from 2026-11-27, and publika also logs `ingest.refused:
+no backfill mechanism`). The run exits 1 and the health record says `consecutive_failures = 1`: **no alert is
+delivered until three consecutive failing runs** (FR-10), and no Windows task is registered.
 
 Previous (2026-12-10, SPEC-024 implemented). George approved SPEC-024 on 2026-12-09
 with one addition — **FR-10.1**: an alert is *delivered*, by appending a block to [`ALERTS.md`](../ALERTS.md) at the
