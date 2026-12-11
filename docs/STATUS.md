@@ -1,26 +1,33 @@
 # STATUS — GTAF
 
-Last updated: **2026-12-11 (pilot fit ran; SPEC-022 A2 fixed the topic sizes; route A implemented; G3 pending)**. The
+Last updated: **2026-12-11 (G3 FAIL recorded as D-056; SPEC-022 A4 approved and being implemented; route A walking)**. The
 pilot-window fit completed cleanly on the third attempt — run `9997e97f…`, status **`ok`**, 1 h 54 min, `chunk_mean` +
 `balanced` under D-055 — over 2026-11-01 … 11-30: **13,105 stored, 12,829 with a body, all 12,829 modelled, 2,496
 outliers, 19.46 % overall**, so D-055's **> 27.5 % fallback is not triggered** and `chunk_mean` stands (worst outlet GPB
 25.9 %, best POSTV 14.8 %; truncation share 0.0, duplicate rate 0.63 %, `reportable = true`). It found **16 topics, short
 of the 20-topic G3 sample**, and labelled them with DeepSeek for **USD 0.0024** after George raised this one run's cap
-to USD 50 (the FR-15 pre-flight priced 12,829 *calls*, USD 43.12, while a fit makes one call per topic). **G3 is
-PENDING**: the sample is [`WEB-TOPIC-COHERENCE.md`](WEB-TOPIC-COHERENCE.md) and FR-19 still forbids presenting any
-topic figure as a finding; the run's full evidence, the two failed attempts and the proposals are in
-[`AGENDA-PILOT-2026-11.md`](AGENDA-PILOT-2026-11.md). **SPEC-022 Amendment A2 is approved by George (2026-12-11),
-implemented tests-first and applied (schema **21**)**: a topic's size is its **assignments in the window**
-(`web_topics.n_publications`, 10,333 in total, median 221.5, largest 4,263 = 41 %), with the fit-sample size beside it in
-the new `n_fit_sample` column; the largest topic prints **ten** headlines; `gtaf agenda-coherence` rebuilds the sample
-from a stored run read-only, so the pilot's numbers were **repaired and the sample regenerated with no refit and no
-label call** (repair verified against E10/E35: 10,333 = 12,829 − 2,496). Still open: **FR-17 is unmeasured**
-(`label_agreement` NULL — Gemini's free tier is exhausted and a 429 must not be retried, SPEC-005 FR-5), and both failed
-attempts lost a full fit at the label call (2026-12-10 `QuotaExceededError`, 96 min; 2026-12-11 console
-`KeyboardInterrupt`, 46 min) because the run writes nothing until labels return — the proposed fix is a disk cache of
-`chunk_mean` embeddings plus staged writes, **not yet implemented**. **SPEC-023 route A is implemented, tested and
-committed** (`f2baf2b`, migration `020` `discovery_source`, live DB migrated; 16 new tests) with its archive list saved
-(2,199 ids) but **not yet run**.
+to USD 50 (the FR-15 pre-flight priced 12,829 *calls*, USD 43.12, while a fit makes one call per topic). **George's G3
+verdict on that run is FAIL, recorded as D-056 (2026-12-11)**: eight topics judged coherent subjects (ids 2, 4, 9, 8, 7,
+11, 15, 13 — about 22 % of the assignments) and fourteen template, mixed or incoherent (0 the giant mixed cluster, 1 a
+catch-all, 3, 6, 5, 12, 14 a condolence template, 10 carrying the `1tvმეცნიერება` channel tag). FR-19 therefore still
+forbids presenting any topic figure as a finding — from *that* run; the sample, the two failed attempts and the full
+evidence are in [`WEB-TOPIC-COHERENCE.md`](WEB-TOPIC-COHERENCE.md) and [`AGENDA-PILOT-2026-11.md`](AGENDA-PILOT-2026-11.md).
+The diagnosed causes (a fit sample of 2,318 for 10,333 assignments, outlet boilerplate inside the embedded text, a
+newest-first G3 sampler, exact within-outlet duplicates) are answered by **SPEC-022 Amendment A4, approved by George
+2026-12-11**: clean the text before embedding and c-TF-IDF (title suffixes, hashtags/channel tags, HTML entities; bumps
+`chunker_version` so the vector cache misses), collapse exact within-outlet duplicates for the fit, raise the balanced
+cap to **2,000 per outlet** with `min_topic_size` **15**, and sample **2 representative + 5 random** headlines per topic
+with the outlet mix — **implementation in progress** on branch `spec-022-a4-cleaning`. **SPEC-022 Amendment A3 (the
+embedding cache and staged writes) is implemented, tested (677 tests green) and committed on branch
+`spec-022-embedding-cache`, deliberately unmerged**: route A is the single live-DB writer right now. **SPEC-022 Amendment
+A2 is applied (schema 21)**: a topic's size is its **assignments in the window** (`web_topics.n_publications`, 10,333 in
+total, median 221.5, largest 4,263 = 41 %), with the fit-sample size beside it in `n_fit_sample`; `gtaf agenda-coherence`
+rebuilds the sample from a stored run read-only, so the pilot's figures were **repaired with no refit and no label call**
+(verified against E10/E35: 10,333 = 12,829 − 2,496). Still open: **FR-17 is unmeasured** (`label_agreement` NULL —
+Gemini's free tier is exhausted and a 429 must not be retried, SPEC-005 FR-5); deferred to the next quota reset. **SPEC-023
+route A is implemented, tested and committed** (`f2baf2b`, migration `020` `discovery_source`, live DB migrated; 16 new
+tests) and **is running now** — a detached walk of Imedi's 2,199 archived ids at `--delay 2`, last seen at 1,250 requests
+with the cursor at position 1,245 of 2,199 and no stall or rate limit.
 
 Previous (2026-12-09, D-053 the pilot window, D-054 route A, SPEC-024 revised). George fixed the reporting
 windows: the first deliverable is a **one-month pilot for 2026-11-01 … 2026-11-30**, and it is the **baseline

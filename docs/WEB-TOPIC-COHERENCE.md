@@ -12,12 +12,16 @@ Sizes: the first count is what the topic holds across the window; the second is 
 publications the clustering itself saw. A topic can be far larger than the part that was clustered,
 so a figure that counts only the sample understates the topic it names.
 
-## G3 status: PENDING
+## G3 status: FAIL — recorded by George as D-056 (2026-12-11)
 
-George's verdict has not been recorded in `docs/steering/decisions.md`, so to a reader of this
-file the sample below is a proposal, not a result. Until the verdict is recorded, FR-19 forbids
-presenting any topic figure as a finding in a report; the figures stay internally available and
-carry the statement that G3 is pending.
+This file describes run `9997e97f…` and no other. George judged eight of its sixteen topics coherent
+subjects (ids 2, 4, 9, 8, 7, 11, 15, 13 — together about 22 % of the assignments) and the rest
+template, mixed or incoherent (0 the giant topic, 1 a catch-all, 3, 6, 5, 12, 14 a condolence
+template, 10 carrying the `1tvმეცნიერება` channel tag). The whole-run verdict is **G3 FAIL**: FR-19
+forbids presenting any topic figure from this run as a finding in a report. The verdict, its
+diagnosed causes and the next iteration (SPEC-022 Amendment A4) are recorded in
+`docs/steering/decisions.md`. A later fit produces a new sample and a verdict of its own; nothing
+above applies to it.
 
 Per topic, the verdict is one of *coherent subject*, *template/mixed*, *incoherent*. For the whole
 run it is **G3 pass** (the subject-looking majority carries the figures), **G3 conditional** (named
