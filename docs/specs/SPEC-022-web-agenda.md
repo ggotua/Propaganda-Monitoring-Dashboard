@@ -663,7 +663,7 @@ and every answer in §16 stands as recorded there.
 | 4. Migration `018_web_topics.sql` + store methods + round-trip | done — `web_topics`, `web_topic_metrics`, `web_topic_outlet_metrics`, FK and CHECK covered by tests |
 | 5. Web topic adapter, `EMBED_STRATEGY`, `spikes/web_topic_eval.py` | adapter and switch done; **§4.3 measurement run 2026-12-10** over 19,797 bodies — D-055 settled both switches on it (`chunk_mean`, `balanced`) |
 | 6. `application/agenda.py` + `gtaf agenda` (fit, write, print, refuse) | done — E1–E3, E7–E9 refusal paths tested |
-| 7. Labels (ka + en) + cross-vendor validation, `agenda.label` / `agenda.validated` | done — §10 two-line reply, NULL on an unparsable reply, E26/E27 sample floor |
+| 7. Labels (ka + en) + cross-vendor validation, `agenda.label` / `agenda.validated` | done — §10 two-line reply, NULL on an unparsable reply, E26/E27 sample floor. **The pilot fit's FR-17 sample could not run**: the second vendor (Gemini) is quota-exhausted and a 429 is never retried (SPEC-005 FR-5), so the run carries `label_agreement = NULL` and is recorded as *not measured*, not as passing |
 | 8. `gtaf agenda-shares --week` (read-only, own denominators, no pooling) | done — E20–E23, E36 |
 | 9. Coherence-sample writer → `docs/WEB-TOPIC-COHERENCE.md` → G3 handover | done — `presentation/agenda_md.py` + `--coherence-out`; the file states `G3 status: PENDING` |
 | 10. Gates and docs | `ruff`, `mypy`, `pytest` green; `docs/WEB-TOPIC-EVAL.md` written; this table and `STATUS.md` updated |
@@ -681,6 +681,18 @@ topics / 27.5 % against `pooled`'s 42.1 % on `title_lead`. D-055 fixes `EMBED_ST
 `FIT_SAMPLE = "balanced"` in `application/methods.py`, with a pre-registered fallback at **27.5 %** for the first
 pilot-window fit, which is the pair's own measurement. The `title_lead` / `pooled` values §5 still names are the
 placeholders the measurement replaced; the switch is the authority, and every run records which value it used.
+
+**The pilot-window fit ran 2026-12-11 (run `9997e97fc4354177b63af627dfec6cca`, `status = ok`, 1 h 54 min) and G3 still
+owes a verdict.** Over 2026-11-01 … 11-30 it modelled **12,829** publications with 2,496 outliers — **19.46 %**, below
+D-055's pre-registered **27.5 %**, so the fallback to `title_lead` + `balanced` is **not triggered** and the settled
+pair stands (worst outlet GPB 25.9 %). It found **16 topics, fewer than `COHERENCE_SAMPLE_TOPICS = 20`**, which the
+coherence file states rather than pads; labels came from DeepSeek for USD 0.0024. FR-19 binds: the sample in
+`docs/WEB-TOPIC-COHERENCE.md` is a proposal until G3 is recorded. Two defects the run exposed are recorded, not fixed:
+`web_topics.n_publications` counts a topic's members in the **balanced fit sample** (2,318 in total) instead of its
+corpus assignments (**10,333**, median 221.5, largest 41 % of all assignments), so the coherence file understates sizes
+for the reader who judges it; and every failed attempt before this one lost a complete fit at the label call because
+the run writes nothing until labels return. Full evidence, the failure records and the proposed embedding cache:
+[`../AGENDA-PILOT-2026-11.md`](../AGENDA-PILOT-2026-11.md).
 
 
 

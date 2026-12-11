@@ -1,0 +1,125 @@
+# AGENDA PILOT — the November 2026 fit
+
+**Internal evidence, not a finding.** SPEC-022 FR-19 holds until George records G3: no topic figure in this file
+may be presented in a report as a result. The numbers are here so the run can be judged; the sample he judges is
+[`WEB-TOPIC-COHERENCE.md`](WEB-TOPIC-COHERENCE.md).
+
+- **Run:** `9997e97fc4354177b63af627dfec6cca`, stage `web_topics`, **status `ok`**, 2026-12-11 10:28:39 → 12:23:07 UTC
+  (14:28 → 16:23 local, **1 h 54 min** wall clock).
+- **Method:** `webtopic-bertopic-paraphrase-multilingual-mpnet-base-v2-1+chunk_mean-chunk_mean-1` — `chunk_mean`
+  embeddings (D-055), `balanced` fit sample, `min_topic_size = 25`, embedding window 128 tokens.
+- **Window:** 2026-11-01 … 2026-11-30, the pilot baseline period (D-053).
+- **Labels:** DeepSeek `deepseek-chat`, 16 calls, **USD 0.0024**. George raised this run's cap to USD 50 because the
+  FR-15 pre-flight prices the whole window as 12,829 *calls* (USD 43.12) while a fit makes one call per topic.
+
+## 1. Outlier rate against D-055's fallback rule
+
+D-055: refit with `title_lead` + `balanced` **only if** the pilot window's overall outlier rate exceeds **27.5 %**.
+
+| | value |
+|---|---|
+| modelled | 12,829 |
+| outliers | 2,496 |
+| **overall outlier rate** | **19.46 %** |
+| threshold (D-055) | 27.5 % |
+| verdict | **no fallback** — `chunk_mean` stands |
+
+### Per outlet
+
+| outlet | stored | with body | modelled | outliers | rate |
+|---|---:|---:|---:|---:|---:|
+| Imedi | 3,661 | 3,640 | 3,640 | 642 | 17.6 % |
+| Rustavi 2 | 3,323 | 3,289 | 3,289 | 623 | 18.9 % |
+| GPB | 2,707 | 2,695 | 2,695 | 699 | **25.9 %** |
+| TV Pirveli | 1,841 | 1,841 | 1,841 | 321 | 17.4 % |
+| POSTV | 1,108 | 903 | 903 | 134 | 14.8 % |
+| Formula | 432 | 429 | 429 | 71 | 16.6 % |
+| Netgazeti | 32 | 31 | 31 | 6 | 19.4 % |
+| Publika | 1 | 1 | 1 | 0 | 0.0 % |
+
+No outlet crosses 27.5 %. GPB is closest at 25.9 % and is the only outlet where a pooled rate could hide a real
+failure, so it is the one to watch if the rule is ever revisited.
+
+### The other gates the run reports
+
+| metric | value | reading |
+|---|---|---|
+| body coverage | 0.9789 (12,829 / 13,105) | above `MIN_BODY_COVERAGE = 0.75` |
+| duplicate rate | 0.00626 | 82 rows |
+| truncation share | **0.0** | `chunk_mean` truncates nothing by construction — the reason it won §4.3 |
+| reportable | **true** | the SPEC-022 gate passed |
+
+## 2. What the fit found
+
+16 topics, **short of the 20-topic G3 sample** — the run found fewer topics than `COHERENCE_SAMPLE_TOPICS`, and the
+coherence file says so in its own words rather than padding the sample.
+
+| | sample-based (`web_topics.n_publications`) | corpus (`publication_topics`) |
+|---|---:|---:|
+| assignments | 2,318 | **10,333** |
+| topics | 16 | 16 |
+| smallest topic | 27 | 94 |
+| median topic | 64.5 | **221.5** |
+| largest topic | 909 | **4,263** |
+
+The largest topic is **41 % of every assignment in the window** — a concentration George should weigh in G3, because
+one undifferentiated cluster can carry a figure without representing an agenda.
+
+### Defect found while verifying (not fixed)
+
+`web_topics.n_publications` records a topic's size **inside the balanced fit sample** (2,318 documents), not its size
+in the corpus (10,333 assignments). The coherence file therefore prints `Publications: 909` for the topic that
+actually holds 4,263 publications — a 4.7× understatement placed in front of the G3 reader, and the reason the two
+columns above disagree. Fix: the writer should count `publication_topics` for the run's method version and keep the
+sample size as a separate field (or, at minimum, relabel the line *"publications in the fit sample"*). It is an
+`application`/`presentation` change with a regression test and needs no new decision: SPEC-022 §6 already says one
+row per discovered topic, and a topic's size is a claim about the corpus.
+
+## 3. Labels and the second vendor
+
+- Primary labels: **16** topics, DeepSeek `deepseek-chat`, 6,714 input + 517 output tokens, **USD 0.0024**.
+- **Cross-vendor validation: 0 labels.** `label_agreement` and `label_validator_model` are NULL. The second vendor is
+  Gemini, whose free tier is exhausted, and SPEC-005 FR-5 forbids retrying a 429 or advancing the chain — so the run
+  was launched without `--validator-provider` rather than let a validation call kill another two hours. FR-17 is
+  **recorded as not measured**: the 16 labels are unvalidated. The `llm_calls` history shows Gemini at 19 calls /
+  USD 0.00 against DeepSeek's 1,258 calls / USD 0.8901 (the latter accumulated since 2026-11-14, not by this fit).
+- Budget reality check: this fit cost two thousandths of a dollar against a USD 20 monthly cap. Money is not the
+  constraint on this pipeline; quota policy is.
+
+## 4. Why the two earlier attempts died
+
+| attempt | started | ended | outcome |
+|---|---|---|---|
+| `d2b663530cf54951bbf416c77794a521` | 2026-12-10 18:47 UTC | 20:23 UTC (96 min) | **`failed` — `QuotaExceededError` HTTP 429** on the first label call, "You exceeded your current quota" (Gemini free tier). 12,829 publications embedded, every topic computed, all lost: the fit writes nothing until the labels return. |
+| `c7d3d3646e1a4329a4e6313068cf5380` | 2026-12-11 04:58 UTC | killed 05:44 UTC (46 min) | **`failed` — `KeyboardInterrupt`**: the run shared the console with a shell command that was cancelled, and the cancel took the process with it. Not a code defect; a launch-hygiene defect. |
+| `9997e97fc4354177b63af627dfec6cca` | 2026-12-11 10:28 UTC | 12:23 UTC (114 min) | **`ok`**, launched detached with its own console. |
+
+The cost of a label failure is total, because the fit holds everything in memory and writes only at the end. That is
+the deeper defect the two failures expose, and it outranks the quota: **any** transient provider error at label time
+destroys up to two hours of deterministic work.
+
+## 5. Proposals (not implemented — they need George's decision)
+
+1. **Cache `chunk_mean` embeddings on disk.** Embedding is essentially all of the wall clock (114 min total, ~108 of
+   them before the first label call) and is deterministic for a given (text, strategy, model, chunker). Proposal: a
+   `publication_embeddings` store keyed by `(publication_id, model_id, strategy, chunker_version)` holding the 768-d
+   vector as `FLOAT[768]`, written in batches of ~500 as the fit embeds; a re-fit loads what exists and embeds only the
+   missing rows. A re-fit then costs seconds, a label failure stops being catastrophic, and §4.3-style comparisons
+   become affordable to repeat. Storage ≈ 12,829 × 768 × 4 B ≈ 39 MB per window. BERTopic's own `save`/`load` is not a
+   substitute: it caches the *fit*, so it cannot serve a different `balanced` sample or `min_topic_size`.
+2. **Write the run in stages.** Today `web_topic_metrics` and `web_topics` appear only at the end. Persist topics and
+   assignments before labelling, mark the run `labelling`, then patch the labels in — a provider failure then costs
+   the labels only, and a reader sees an unlabelled fit instead of nothing.
+3. **Batch the label calls.** 16 topics = 16 sequential calls ≈ 12 s, so batching is not needed now; at 150 topics it
+   will be, and one call per N topics (bounded by the label prompt) is the cheap version of the same fix.
+4. **Launch hygiene, now standing practice.** Long jobs run detached with their own console, a PID and one check
+   command — written down in `.clinerules` (commit `f3891be`), and the reason attempt 3 survived while attempt 2 did not.
+
+## 6. What is still outstanding
+
+- **G3** — George reads [`WEB-TOPIC-COHERENCE.md`](WEB-TOPIC-COHERENCE.md) (16 topics × top terms × 3 headlines, ka +
+  en) and records a verdict in `docs/steering/decisions.md`. Only then may a topic figure appear as a finding.
+- **FR-17's second-vendor agreement** — unmeasured; it needs a working second vendor (a reset Gemini quota or a paid
+  one).
+- The `n_publications` count defect in §2.
+
