@@ -7,6 +7,11 @@ verdict line is fixed text because the verdict is George's to record, not the pi
 Since SPEC-022 A1 a topic is sized by its **assignments in the window**, with the fit-sample count
 printed beside it: a `balanced` fit clusters a sample of the window, so the cluster size the engine
 reports is a fraction of the topic and must never be read as the topic's size.
+
+Since A4 each topic shows **two representative documents** — the members closest to the topic's centre in
+embedding space — and **five random headlines** drawn across the window and the outlets, plus the topic's
+outlet mix: newest-first headlines hid a recurring template as a subject (D-056). A sample rebuilt from a
+stored run has no vectors, so its headlines are marked *newest* and the file says why.
 """
 
 from __future__ import annotations
@@ -14,13 +19,36 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import date
 
-from gtaf.domain.agenda import COHERENCE_SAMPLE_TOPICS, CoherenceEntry
+from gtaf.domain.agenda import (
+    COHERENCE_SAMPLE_TOPICS,
+    RANDOM_HEADLINES_PER_TOPIC,
+    REPRESENTATIVE_PER_TOPIC,
+    CoherenceEntry,
+)
 
 NO_LABEL = "(no label — the labeller returned none; the keywords stand)"
 """What the sample prints instead of a name when labelling failed (FR-16, never a keyword guess)."""
 
 NO_SAMPLE_SIZE = "(fit sample not recorded)"
 """What a topic prints when the run stored no sampled size; zero would be a claim (never guess)."""
+
+NO_OUTLET_MIX = "(not counted: a rebuilt sample has no per-outlet counts)"
+"""What a topic prints when the caller could not count its outlets (an A1 rebuild)."""
+
+KIND_LABELS = {"representative": "representative", "random": "random", "newest": "newest"}
+"""How each headline's ``kind`` is printed (FR-A4.6, FR-A4.7)."""
+
+
+def _outlet_mix_line(entry: CoherenceEntry) -> str:
+    """Return the topic's outlet-mix line, or the explicit gap when it was not counted (FR-A4.6)."""
+    if not entry.outlet_mix:
+        return f"- Outlet mix: {NO_OUTLET_MIX}"
+    total = sum(count for _, count in entry.outlet_mix)
+    shares = ", ".join(
+        f"{source_id} {count:,} ({count / total:.0%})" if total else f"{source_id} {count:,}"
+        for source_id, count in entry.outlet_mix
+    )
+    return f"- Outlet mix ({total:,} assigned): {shares}"
 
 
 def render_coherence_markdown(
@@ -32,6 +60,7 @@ def render_coherence_markdown(
     window_end: date,
     n_topics: int,
     generated_on: date,
+    verdict: str | None = None,
 ) -> str:
     """Render the coherence sample as the markdown file FR-18 requires.
 
@@ -43,6 +72,9 @@ def render_coherence_markdown(
         window_end: Last day, inclusive.
         n_topics: Topics the run discovered, so a short sample is visible as a shortfall.
         generated_on: Date the file is written.
+        verdict: The G3 verdict George recorded for this run, quoted from
+            :func:`gtaf.domain.agenda.recorded_g3_verdict`; None while none is recorded, which the file states as
+            pending rather than implying a pass (FR-19).
 
     Returns:
         The document text, newline-terminated.
@@ -73,13 +105,35 @@ def render_coherence_markdown(
         "publications the clustering itself saw. A topic can be far larger than the part that was clustered,",
         "so a figure that counts only the sample understates the topic it names.",
         "",
-        "## G3 status: PENDING",
+        (
+            f"Per topic: {REPRESENTATIVE_PER_TOPIC} **representative** documents (closest to the topic's centre), "
+            f"{RANDOM_HEADLINES_PER_TOPIC} **random** headlines drawn across the window and the outlets, and the"
+        ),
+        "topic's outlet mix. A rebuilt sample has no vectors, so its headlines are marked **newest** — the",
+        "pipeline never presents a newest-first list as representative.",
         "",
-        "George's verdict has not been recorded in `docs/steering/decisions.md`, so to a reader of this",
-        "file the sample below is a proposal, not a result. Until the verdict is recorded, FR-19 forbids",
-        "presenting any topic figure as a finding in a report; the figures stay internally available and",
-        "carry the statement that G3 is pending.",
-        "",
+    ]
+    if verdict is None:
+        lines += [
+            "## G3 status: PENDING",
+            "",
+            "George's verdict has not been recorded in `docs/steering/decisions.md`, so to a reader of this",
+            "file the sample below is a proposal, not a result. Until the verdict is recorded, FR-19 forbids",
+            "presenting any topic figure as a finding in a report; the figures stay internally available and",
+            "carry the statement that G3 is pending.",
+            "",
+        ]
+    else:
+        lines += [
+            "## G3 status: RECORDED",
+            "",
+            f"- Verdict: **{verdict}**",
+            "",
+            "The verdict is George's, quoted from `docs/steering/decisions.md`; the agent writes the sample and",
+            "the numbers, never the verdict. It applies to this run and to no other.",
+            "",
+        ]
+    lines += [
         "Per topic, the verdict is one of *coherent subject*, *template/mixed*, *incoherent*. For the whole",
         "run it is **G3 pass** (the subject-looking majority carries the figures), **G3 conditional** (named",
         "topics excluded, the rest usable) or **G3 fail** (no figure published).",
@@ -105,14 +159,19 @@ def render_coherence_markdown(
             "",
             f"- Topic id: {entry.topic_id}",
             f"- Publications: {entry.n_assignments:,} assigned in the window · {sample_size}",
+            _outlet_mix_line(entry),
             f"- Top terms: {', '.join(entry.keywords) if entry.keywords else '(none)'}",
             "",
-            f"Example headlines (up to {entry.headline_cap}, newest first):",
+            (
+                f"Example headlines (up to {entry.headline_cap}: {REPRESENTATIVE_PER_TOPIC} representative, "
+                f"{RANDOM_HEADLINES_PER_TOPIC} random):"
+            ),
             "",
         ]
         if entry.headlines:
             lines += [
-                f"- {headline.published_on.isoformat()} · {headline.source_id} · {headline.title}"
+                f"- [{KIND_LABELS.get(headline.kind, headline.kind)}] "
+                f"{headline.published_on.isoformat()} · {headline.source_id} · {headline.title}"
                 for headline in entry.headlines
             ]
         else:

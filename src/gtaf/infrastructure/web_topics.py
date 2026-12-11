@@ -19,22 +19,27 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from gtaf.application.agenda import EmbeddingCache
-from gtaf.domain.agenda import EmbeddingKey, StoredEmbedding, WebTopicAssignment, WebTopicSummary
+from gtaf.domain.agenda import (
+    MIN_TOPIC_SIZE_WEB,
+    EmbeddingKey,
+    StoredEmbedding,
+    WebTopicAssignment,
+    WebTopicSummary,
+)
 from gtaf.domain.topics import OUTLIER_TOPIC_ID
 from gtaf.infrastructure.topics_bertopic import DEFAULT_MODEL, BertopicEngine
 
 DEFAULT_EMBEDDING_WINDOW = 512
 """Fallback window in tokens when the encoder reports none. Written to every run, never assumed."""
 
-CHUNKER_VERSION = 1
-"""Version of the windowing rule in :meth:`WebTopicsEngine._mean_embeddings`.
+CHUNKER_VERSION = 2
+"""Version of the text-preparation and windowing rule in :meth:`WebTopicsEngine._mean_embeddings`.
 
-Bump it whenever the split or the averaging changes: the cached vectors then stop being valid for the
-new rule, and a stale cache must not be mistaken for a fit of the current method (SPEC-022 A3).
+Bump it whenever the split, the averaging **or the text the split runs on** changes: the cached vectors then stop
+being valid for the new rule, and a stale cache must not be mistaken for a fit of the current method (SPEC-022 A3).
+Version 2 is A4's cleaning — a vector computed from a title still carrying `| Rustavi2` is a vector of a document
+this method no longer reads.
 """
-
-MIN_TOPIC_SIZE_WEB = 25
-"""Smallest cluster worth calling a topic (§4.2); a smaller one is noise at this corpus size."""
 
 
 class CachedChunkEmbedder:
@@ -154,6 +159,7 @@ class WebTopicsEngine:
         )
         self._encoder: Any | None = None
         self._window: int | None = None
+        self._vectors: dict[str, Any] = {}
 
     @property
     def method_version(self) -> str:
@@ -211,7 +217,60 @@ class WebTopicsEngine:
             model_id=self._engine.model_name,
             strategy=self.strategy,
         )
-        return cached.vectors(publication_ids, texts)
+        vectors = cached.vectors(publication_ids, texts)
+        # Kept for :meth:`representatives`: the G3 sample asks which documents are closest to their cluster's
+        # centre, and no later consumer can answer that without the vectors (SPEC-022 A4, FR-A4.6).
+        for publication_id, vector in zip(publication_ids, vectors, strict=True):
+            self._vectors.setdefault(publication_id, vector)
+        return vectors
+
+    def representatives(
+        self, assignments: Sequence[WebTopicAssignment], *, per_topic: int = 2
+    ) -> dict[int, tuple[str, ...]]:
+        """Return each topic's most typical documents, most typical first (SPEC-022 A4, FR-A4.6).
+
+        Args:
+            assignments: The fit's assignments over the window; outliers are skipped.
+            per_topic: How many documents to return per topic.
+
+        Returns:
+            ``topic_id -> publication ids``, ordered by descending cosine similarity to the topic's centroid.
+
+        Notes:
+            The centroid is the mean of the topic's unit vectors and the similarity is measured against it, so the
+            answer is the documents that sit where the cluster actually is rather than the ones published most
+            recently. Ties break on the publication id, so two runs of one corpus agree (FR-11).
+
+            A document whose vector this engine never computed — the plain ``title_lead`` path embeds elsewhere —
+            cannot be judged and is left out; the caller then samples randomly and says so (FR-A4.7).
+        """
+        import numpy as np
+
+        members: dict[int, list[str]] = {}
+        for assignment in assignments:
+            if assignment.topic_id == OUTLIER_TOPIC_ID:
+                continue
+            if assignment.publication_id not in self._vectors:
+                continue
+            members.setdefault(assignment.topic_id, []).append(assignment.publication_id)
+
+        chosen: dict[int, tuple[str, ...]] = {}
+        for topic_id, publication_ids in members.items():
+            matrix = np.vstack(
+                [np.asarray(self._vectors[pid], dtype="float64") for pid in publication_ids]
+            )
+            norms = np.linalg.norm(matrix, axis=1)
+            norms[norms == 0] = 1.0
+            unit = matrix / norms[:, None]
+            centroid = unit.mean(axis=0)
+            centroid_norm = float(np.linalg.norm(centroid)) or 1.0
+            similarity = unit @ (centroid / centroid_norm)
+            order = sorted(
+                range(len(publication_ids)),
+                key=lambda index: (-float(similarity[index]), publication_ids[index]),
+            )
+            chosen[topic_id] = tuple(publication_ids[index] for index in order[:per_topic])
+        return chosen
 
     def _embed_texts(self, texts: Sequence[str]) -> Any:
         """Embed texts in token windows and average the window vectors (the uncached path)."""

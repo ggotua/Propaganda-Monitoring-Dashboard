@@ -30,14 +30,19 @@ from datetime import date, timedelta
 from typing import Protocol
 
 from gtaf.domain.agenda import (
+    CLEANING_REPORT_CHARS,
+    CLEANING_REPORT_EXAMPLES,
+    COHERENCE_HEADLINES_PER_TOPIC,
     COHERENCE_SAMPLE_TOPICS,
     HEADLINES_PER_TOPIC,
-    LARGEST_TOPIC_HEADLINES,
     MAX_LABEL_TERMS,
     MIN_LABEL_VALIDATION_SAMPLE,
     MIN_PUBLICATIONS,
     MIN_TOPIC_SIZE_WEB,
+    REPRESENTATIVE_PER_TOPIC,
+    TEXT_CLEANING_VERSION,
     AgendaRunInfo,
+    CleaningExample,
     CoherenceEntry,
     CoherenceHeadline,
     EmbeddingKey,
@@ -54,10 +59,13 @@ from gtaf.domain.agenda import (
     WebTopicSummary,
     apply_size_floor,
     assignment_counts,
+    balanced_cap,
     body_coverage,
     build_topic_text,
+    clean_web_text,
     coherence_entries,
     coherence_entries_from_rows,
+    collapse_within_outlet_duplicates,
     duplicate_rate,
     fit_sample,
     is_reportable,
@@ -143,6 +151,12 @@ class WebTopicEngine(Protocol):
         self, document_ids: Sequence[str], texts: Sequence[str]
     ) -> tuple[WebTopicAssignment, ...]:
         """Assign documents against the model fitted by the last :meth:`fit`."""
+        ...
+
+    def representatives(
+        self, assignments: Sequence[WebTopicAssignment], *, per_topic: int = 2
+    ) -> dict[int, tuple[str, ...]]:
+        """Return each topic's most typical documents, most typical first (FR-A4.6)."""
         ...
 
 
@@ -268,6 +282,8 @@ class AgendaResult:
         n_topics: Topics that survived the size floor.
         n_missing_bodies: Publications with no cached body, left without a topic (FR-5).
         n_truncated: Publications the strategy cut at the character cap (§4.3, E19).
+        n_duplicates_collapsed: Publications that shared another publication's outlet and text and were fitted as
+            one document (FR-A4.3). They still carry their own topic: the count is a fitting saving, not a loss.
         body_coverage: ``n_with_body / n_stored``.
         outlier_rate: ``n_outliers / n_modelled``.
         duplicate_rate: Cross-outlet duplication rate (FR-10).
@@ -292,6 +308,7 @@ class AgendaResult:
     n_topics: int
     n_missing_bodies: int
     n_truncated: int
+    n_duplicates_collapsed: int
     body_coverage: float
     outlier_rate: float
     duplicate_rate: float
@@ -369,6 +386,47 @@ def _headlines_by_topic(
     return headlines
 
 
+def _expand_assignments(
+    assignments: Sequence[WebTopicAssignment],
+    canonical: Mapping[str, str],
+    documents: Sequence[TopicDocument],
+) -> tuple[WebTopicAssignment, ...]:
+    """Return one assignment per publication, duplicates inheriting their canonical document's topic (FR-A4.3).
+
+    Args:
+        assignments: What the engine produced for the documents it was given (one per canonical document).
+        canonical: ``publication_id -> canonical_id`` for every publication in the window.
+        documents: Every publication with a body, in the reader's order.
+
+    Returns:
+        One assignment per publication, so nothing leaves the model unclassified merely because it repeated
+        another publication's text.
+
+    Raises:
+        RuntimeError: When the model returned nothing for a document's canonical row. That is a broken seam, not
+            data: guessing a topic here would put a publication in a cluster it was never compared with.
+    """
+    by_id = {assignment.publication_id: assignment for assignment in assignments}
+    expanded: list[WebTopicAssignment] = []
+    for document in documents:
+        source = by_id.get(canonical.get(document.publication_id, document.publication_id))
+        if source is None:
+            raise RuntimeError(
+                f"the fit returned no assignment for {document.publication_id} "
+                f"(canonical {canonical.get(document.publication_id, document.publication_id)!r})"
+            )
+        expanded.append(
+            WebTopicAssignment(
+                publication_id=document.publication_id,
+                topic_id=source.topic_id,
+                probability=source.probability
+                if document.publication_id == source.publication_id
+                else None,
+            )
+        )
+    return tuple(expanded)
+
+
 def label_ceiling_estimate(
     n_documents: int,
     *,
@@ -410,6 +468,54 @@ def _labels_for(
         )
         labels[summary.topic_id] = parse_topic_label(labeller.label(prompt))
     return labels
+
+
+def cleaning_examples(
+    publications: Sequence[WebPublication],
+    bodies: BodyReader,
+    *,
+    limit: int = CLEANING_REPORT_EXAMPLES,
+) -> tuple[CleaningExample, ...]:
+    """Return up to ``limit`` publications whose text the A4 cleaner changed (FR-A4.1).
+
+    Args:
+        publications: Stored publications, in the reader's order.
+        bodies: Body cache; a publication without a body is skipped, not guessed at (FR-5).
+        limit: How many examples to return.
+
+    Returns:
+        The examples, each with the stored title and body, the cleaned pair and what was removed.
+
+    Notes:
+        Only a publication that actually changed is shown: a report of twenty pairs where nineteen are identical
+        would say the cleaner does nothing, and it would hide the one case that matters. Titles and bodies are
+        capped at :data:`CLEANING_REPORT_CHARS` so one article cannot fill the file.
+    """
+    examples: list[CleaningExample] = []
+    for publication in publications:
+        if len(examples) >= limit:
+            break
+        body = bodies.read(publication.publication_id)
+        if not body:
+            continue
+        title_clean = clean_web_text(publication.title)
+        body_clean = clean_web_text(body)
+        cleaned_title = title_clean.text or " ".join(publication.title.split())
+        if cleaned_title == publication.title and body_clean.text == body:
+            continue
+        examples.append(
+            CleaningExample(
+                publication_id=publication.publication_id,
+                source_id=publication.source_id,
+                published_on=publication.published_on,
+                before_title=publication.title,
+                after_title=cleaned_title,
+                before_body=body[:CLEANING_REPORT_CHARS],
+                after_body=body_clean.text[:CLEANING_REPORT_CHARS],
+                removed=title_clean.removed + body_clean.removed,
+            )
+        )
+    return tuple(examples)
 
 
 def run_agenda(
@@ -484,15 +590,28 @@ def run_agenda(
             )
 
     version = method_version(engine.method_version, strategy)
+    # One document per distinct text per outlet (A4, FR-A4.3): the fit sees the corpus, not its repetitions, while
+    # every publication still receives a topic through `canonical`.
+    unique, canonical = collapse_within_outlet_duplicates(documents)
+    n_duplicates_collapsed = len(documents) - len(unique)
+    unique_by_outlet: dict[str, int] = {}
+    for document in unique:
+        unique_by_outlet[document.source_id] = unique_by_outlet.get(document.source_id, 0) + 1
+    balanced = balanced_cap(unique_by_outlet) if fit_sample_kind == "balanced" else None
+
     params = json.dumps(
         {
             "window_start": start.isoformat(),
             "window_end": end.isoformat(),
             "strategy": strategy,
             "fit_sample": fit_sample_kind,
+            "balanced_cap": balanced,
             "method_version": version,
+            "text_cleaning": TEXT_CLEANING_VERSION,
             "n_stored": n_stored,
             "n_with_body": len(documents),
+            "n_unique_documents": len(unique),
+            "n_within_outlet_duplicates": n_duplicates_collapsed,
             "min_publications": min_publications,
             "min_topic_size": min_topic_size,
         },
@@ -502,18 +621,19 @@ def run_agenda(
 
     try:
         texts, n_truncated = _texts(documents, strategy=strategy)
-        sample = fit_sample(documents, fit_sample_kind=fit_sample_kind)
+        sample = fit_sample(unique, fit_sample_kind=fit_sample_kind, cap=balanced)
         fitted, summaries = engine.fit(
             [document.publication_id for document in sample],
             [texts[document.publication_id] for document in sample],
         )
         if fit_sample_kind == "pooled":
-            assignments = fitted
+            modelled = fitted
         else:
-            assignments = engine.assign(
-                [document.publication_id for document in documents],
-                [texts[document.publication_id] for document in documents],
+            modelled = engine.assign(
+                [document.publication_id for document in unique],
+                [texts[document.publication_id] for document in unique],
             )
+        assignments = _expand_assignments(modelled, canonical, documents)
         topics, assignments = apply_size_floor(summaries, assignments, minimum=min_topic_size)
         counts = assignment_counts(assignments)
 
@@ -534,7 +654,7 @@ def run_agenda(
                     label_ka=None,
                     label_en=None,
                     keywords=summary.keywords,
-                    n_publications=counts[summary.topic_id],
+                    n_publications=counts.get(summary.topic_id, 0),
                     n_fit_sample=summary.n_fit_sample,
                     method_version=version,
                 )
@@ -610,6 +730,7 @@ def run_agenda(
             documents,
             primary_labels,
             limit=COHERENCE_SAMPLE_TOPICS,
+            representatives=engine.representatives(assignments, per_topic=REPRESENTATIVE_PER_TOPIC),
         )
     except Exception as exc:
         repo.finish_run(
@@ -634,6 +755,7 @@ def run_agenda(
         n_topics=len(topics),
         n_missing_bodies=n_missing,
         n_truncated=n_truncated,
+        n_duplicates_collapsed=n_duplicates_collapsed,
         body_coverage=coverage,
         outlier_rate=outlier_share,
         duplicate_rate=metrics.duplicate_rate,
@@ -811,7 +933,7 @@ def coherence_from_store(
         )
     topics = store.stored_web_topics(info.run_id)
     headlines = store.stored_topic_headlines(
-        info.run_id, limit_per_topic=max(LARGEST_TOPIC_HEADLINES, HEADLINES_PER_TOPIC)
+        info.run_id, limit_per_topic=COHERENCE_HEADLINES_PER_TOPIC
     )
     return StoredCoherence(
         run_id=info.run_id,

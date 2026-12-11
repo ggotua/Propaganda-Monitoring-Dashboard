@@ -17,9 +17,9 @@ newest-first G3 sampler, exact within-outlet duplicates) are answered by **SPEC-
 2026-12-11**: clean the text before embedding and c-TF-IDF (title suffixes, hashtags/channel tags, HTML entities; bumps
 `chunker_version` so the vector cache misses), collapse exact within-outlet duplicates for the fit, raise the balanced
 cap to **2,000 per outlet** with `min_topic_size` **15**, and sample **2 representative + 5 random** headlines per topic
-with the outlet mix. A4 is **implemented, tested (718 tests green) and committed** (`0fabd27`, completed 2026-12-12 on
-branch `spec-022-a4-cleaning`), and **not applied**: the refit, its 20-pair `WEB-TEXT-CLEANING.md` report and the second
-G3 sample wait for that branch to merge. **SPEC-022 Amendment A3 (the
+with the outlet mix. A4 is **implemented, tested and merged** (2026-12-12, `0fabd27`), and its effect on the pilot
+window is the refit now running: cleaning bumps `CHUNKER_VERSION` to 2 so no A3 vector is reused, and the run records
+`text_cleaning = "a4-v1"`. **SPEC-022 Amendment A3 (the
 embedding cache and staged writes) is implemented, tested and **merged** (2026-12-12, `publication_embeddings`,
 migration `022`, schema **22**; a re-run embeds only what it has not seen and the topics, assignments, metrics and
 outlet rows are staged before the first label call). **SPEC-022 Amendment

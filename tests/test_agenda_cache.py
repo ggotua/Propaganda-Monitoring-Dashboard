@@ -14,7 +14,7 @@ from typing import Any
 import numpy as np
 
 from gtaf.domain.agenda import EmbeddingKey, StoredEmbedding
-from gtaf.infrastructure.web_topics import CachedChunkEmbedder
+from gtaf.infrastructure.web_topics import CHUNKER_VERSION, CachedChunkEmbedder
 
 
 class FakeCache:
@@ -63,7 +63,51 @@ def embedder(cache: FakeCache | None, embed: FakeEmbedder) -> CachedChunkEmbedde
         cache=cache,
         model_id="fake-model",
         strategy="chunk_mean",
-        chunker_version=1,
+        chunker_version=CHUNKER_VERSION,
+    )
+
+
+def test_the_default_key_names_the_a4_chunker_version() -> None:
+    """FR-A4.2: A4 changed the text, so the cache key must not claim compatibility with version 1."""
+    cache = FakeCache()
+    wrapper = embedder(cache, FakeEmbedder())
+    wrapper.vectors(["p1"], ["text"])
+    (keys,) = cache.loaded
+    assert keys[0].chunker_version == CHUNKER_VERSION == 2
+
+
+def test_a_vector_cached_under_the_old_chunker_version_is_not_returned() -> None:
+    """FR-A4.2: text that still carried `| Rustavi2` describes a document this method no longer reads."""
+
+    class VersionAwareCache(FakeCache):
+        """Cache that, like the real table, only answers for the key it was asked about."""
+
+        def __init__(self, stored: dict[str, tuple[float, ...]], version: int) -> None:
+            """Store the vectors and the version they were written under."""
+            super().__init__(stored)
+            self._version = version
+
+        def load_embeddings(self, keys: Sequence[EmbeddingKey]) -> dict[str, tuple[float, ...]]:
+            """Return a vector only when its key's chunker version matches."""
+            self.loaded.append(tuple(keys))
+            return {
+                key.publication_id: self._stored[key.publication_id]
+                for key in keys
+                if key.publication_id in self._stored and key.chunker_version == self._version
+            }
+
+    stale = VersionAwareCache({"p1": (1.0, 0.0)}, version=1)
+    wrapper = CachedChunkEmbedder(
+        FakeEmbedder(),
+        cache=stale,
+        model_id="m",
+        strategy="chunk_mean",
+        chunker_version=CHUNKER_VERSION,
+    )
+    vector = wrapper.vectors(["p1"], ["text"])
+    assert np.allclose(vector, np.array([[4.0, 1.0]])), "the stale vector is not reused"
+    assert [row.key.chunker_version for row in stale.saved] == [2], (
+        "the new vector is stored under 2"
     )
 
 
@@ -78,7 +122,7 @@ def test_a_first_fit_embeds_everything_and_stores_what_it_embedded() -> None:
     assert [row.key.publication_id for row in cache.saved] == ["p1", "p2"]
     assert cache.saved[0].key.model_id == "fake-model"
     assert cache.saved[0].key.strategy == "chunk_mean"
-    assert cache.saved[0].key.chunker_version == 1
+    assert cache.saved[0].key.chunker_version == CHUNKER_VERSION == 2
     assert cache.saved[0].vector == (3.0, 1.0), "the length-coded vector, as the embedder built it"
 
 

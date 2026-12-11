@@ -21,6 +21,7 @@ from gtaf.application.agenda import (
     run_agenda,
 )
 from gtaf.domain.agenda import (
+    COHERENCE_HEADLINES_PER_TOPIC,
     COHERENCE_SAMPLE_TOPICS,
     HEADLINES_PER_TOPIC,
     LARGEST_TOPIC_HEADLINES,
@@ -131,11 +132,23 @@ class FakeEngine:
     method_version = "fake-model"
     embedding_window = 512
 
-    def __init__(self, *, outlier_ids: tuple[str, ...] = ()) -> None:
-        """Configure which publications come back unclassified."""
+    def __init__(
+        self,
+        *,
+        outlier_ids: tuple[str, ...] = (),
+        representative_ids: dict[int, tuple[str, ...]] | None = None,
+    ) -> None:
+        """Configure which publications come back unclassified and which are 'typical'."""
         self._outlier_ids = set(outlier_ids)
+        self._representative_ids = representative_ids or {}
         self.fit_calls: list[list[str]] = []
         self.assign_calls: list[list[str]] = []
+
+    def representatives(
+        self, assignments: Any, *, per_topic: int = 2
+    ) -> dict[int, tuple[str, ...]]:
+        """Return the configured representative ids, as a fitted engine with vectors would."""
+        return dict(self._representative_ids)
 
     def _assign(self, document_ids: list[str]) -> tuple[WebTopicAssignment, ...]:
         """Return one assignment per document: topic 1, or ``-1`` for a configured outlier."""
@@ -297,8 +310,15 @@ class FakeLabeller:
 
 
 def many_publications(count: int, *, source_id: str = "imedi") -> list[WebPublication]:
-    """Return ``count`` stored publications on one day."""
-    return [publication(f"{source_id}-{i:03d}", source_id=source_id) for i in range(count)]
+    """Return ``count`` distinct stored publications on one day.
+
+    Each carries its own headline: a corpus of identical rows is one document under A4's duplicate collapsing
+    (FR-A4.3), and a fixture that hides that would test the collapse instead of what the test is about.
+    """
+    return [
+        publication(f"{source_id}-{i:03d}", source_id=source_id, title=f"{source_id} story {i:03d}")
+        for i in range(count)
+    ]
 
 
 def bodies_for(publications: list[WebPublication], *, chars: int = 50) -> FakeBodies:
@@ -376,10 +396,10 @@ def test_method_version_distinguishes_strategies() -> None:
 
 
 def test_size_floor_demotes_rather_than_deletes() -> None:
-    """A 3-item cluster's members become outliers, so the outlier rate pays for them (E14-E16)."""
+    """A 14-item cluster's members become outliers, so the outlier rate pays for them (E14-E16, A4)."""
     summaries = (
-        WebTopicSummary(topic_id=1, keywords=("a",), n_fit_sample=25),
-        WebTopicSummary(topic_id=2, keywords=("b",), n_fit_sample=24),
+        WebTopicSummary(topic_id=1, keywords=("a",), n_fit_sample=15),
+        WebTopicSummary(topic_id=2, keywords=("b",), n_fit_sample=14),
     )
     assignments = (
         WebTopicAssignment(publication_id="a", topic_id=1),
@@ -392,16 +412,31 @@ def test_size_floor_demotes_rather_than_deletes() -> None:
 
 
 def test_is_topic_uses_the_floor_inclusively() -> None:
-    """A cluster of exactly the floor is a topic (§5)."""
-    assert is_topic(25)
-    assert not is_topic(24)
+    """A cluster of exactly the floor is a topic (§5, A4 raised the floor's job, not its arithmetic)."""
+    assert is_topic(15)
+    assert not is_topic(14)
 
 
-def test_balanced_cap_is_derived_from_the_counts_it_is_given() -> None:
-    """The cap is the largest outlet's count over the outlet count, floored, and never zero (§5)."""
-    assert balanced_cap({"a": 100, "b": 10, "c": 7}) == 33
+def test_balanced_cap_is_capped_at_two_thousand_per_outlet() -> None:
+    """A4: the cap is min(2,000, largest outlet), so a small outlet still contributes everything (FR-A4.4)."""
+    assert balanced_cap({"a": 100, "b": 10, "c": 7}) == 100
+    assert balanced_cap({"a": 9_999, "b": 3_000}) == 2_000
+    assert balanced_cap({"a": 5_000}) == 2_000
     assert balanced_cap({"a": 1, "b": 1}) == 1
     assert balanced_cap({}) == 0
+
+
+def test_a_small_outlet_contributes_all_its_documents_to_a_balanced_fit() -> None:
+    """A4: no outlet is thinned when it is below the ceiling, and none exceeds it (§22.2, FR-A4.4)."""
+    documents = [
+        *[document(f"big-{i}", source_id="big") for i in range(2_500)],
+        *[document(f"small-{i}", source_id="small") for i in range(7)],
+    ]
+    sample = fit_sample(documents, fit_sample_kind="balanced")
+    per_outlet: dict[str, int] = {}
+    for document_i in sample:
+        per_outlet[document_i.source_id] = per_outlet.get(document_i.source_id, 0) + 1
+    assert per_outlet == {"big": 2_000, "small": 7}
 
 
 def test_balanced_sample_takes_each_outlets_most_recent() -> None:
@@ -593,11 +628,11 @@ def test_agreement_is_none_when_a_sampled_topic_lacks_a_validator_label() -> Non
     assert label_agreement(primary, validator, sampled=sampled) is None
 
 
-def test_coherence_sample_covers_the_largest_topics_with_three_headlines() -> None:
-    """E28-E29: largest topic first, three headlines each (ten for the largest), newest first (FR-18)."""
+def test_coherence_sample_shows_two_representative_and_five_random_headlines() -> None:
+    """A4: two typical documents and five random headlines per topic, plus the outlet mix (FR-A4.6)."""
     documents = [
         document(f"p{topic}-{i}", published_on=date(2026, 10, 1 + i))
-        for topic, count in ((1, 4), (2, 5))
+        for topic, count in ((1, 4), (2, 9))
         for i in range(count)
     ]
     summaries = (
@@ -608,20 +643,36 @@ def test_coherence_sample_covers_the_largest_topics_with_three_headlines() -> No
         WebTopicAssignment(publication_id=d.publication_id, topic_id=int(d.publication_id[1]))
         for d in documents
     )
-    entries = coherence_entries(summaries, assignments, documents, {1: "one", 2: None})
+    entries = coherence_entries(
+        summaries,
+        assignments,
+        documents,
+        {1: "one", 2: None},
+        representatives={2: ("p2-8", "p2-7")},
+    )
     assert [entry.topic_id for entry in entries] == [2, 1], "largest topic first"
-    assert entries[0].n_assignments == 5, "the window's assignments, counted from the corpus"
+    assert entries[0].n_assignments == 9, "the window's assignments, counted from the corpus"
     assert entries[0].n_fit_sample == 5, "and the sampled size the engine reported, beside it"
     assert entries[1].label == "one"
     assert entries[0].label is None
-    assert entries[0].headline_cap == LARGEST_TOPIC_HEADLINES, "the largest topic shows more"
-    assert len(entries[0].headlines) == 5, "all five of its headlines, under the cap"
-    assert entries[1].headline_cap == HEADLINES_PER_TOPIC
-    assert len(entries[1].headlines) == HEADLINES_PER_TOPIC, "four assignments, three shown"
-    newest = entries[0].headlines[0]
-    assert newest.title == "title p2-4", "newest headline first"
-    assert newest.source_id == "imedi", "the sample must name the outlet (§10)"
-    assert newest.published_on == date(2026, 10, 5), "the sample must date the headline (§10)"
+    assert entries[0].headline_cap == COHERENCE_HEADLINES_PER_TOPIC == 7
+    assert [headline.title for headline in entries[0].headlines[:2]] == [
+        "title p2-8",
+        "title p2-7",
+    ], "the engine's representative documents come first"
+    assert [headline.kind for headline in entries[0].headlines[:2]] == [
+        "representative",
+        "representative",
+    ]
+    assert len(entries[0].headlines) == 7, "two representative + five random, not nine"
+    assert [headline.kind for headline in entries[0].headlines[2:]] == ["random"] * 5
+    assert entries[0].outlet_mix == (("imedi", 9),), "the topic's whole membership, by outlet"
+    assert len(entries[1].headlines) == 4, "a topic of four shows four"
+    assert all(headline.kind == "random" for headline in entries[1].headlines)
+    assert entries[1].headline_cap == COHERENCE_HEADLINES_PER_TOPIC
+    sampled = entries[0].headlines[2]
+    assert sampled.source_id == "imedi", "the sample must name the outlet (§10)"
+    assert sampled.published_on.year == 2026, "and date the headline"
     assert len(coherence_entries(summaries, assignments, documents, {}, limit=1)) == 1
     assert COHERENCE_SAMPLE_TOPICS == 20
 
@@ -651,8 +702,8 @@ def test_coherence_sample_ranks_and_sizes_by_the_corpus_not_by_the_fit_sample() 
     assert (entries[1].n_assignments, entries[1].n_fit_sample) == (3, 3)
 
 
-def test_coherence_sample_gives_the_largest_topic_ten_headlines() -> None:
-    """A1: the largest topic gets ten headlines, so a mixed catch-all can be seen as one (G3)."""
+def test_every_topic_is_capped_at_seven_headlines_after_a4() -> None:
+    """A4 replaced A1's ten-headline rule for the largest topic: 2 + 5 for every topic (FR-A4.6)."""
     documents = [document(f"p{i}") for i in range(12)] + [document(f"q{i}") for i in range(5)]
     summaries = (
         WebTopicSummary(topic_id=1, keywords=("a",), n_fit_sample=12),
@@ -664,12 +715,18 @@ def test_coherence_sample_gives_the_largest_topic_ten_headlines() -> None:
         )
         for d in documents
     )
-    entries = coherence_entries(summaries, assignments, documents, {})
-    assert LARGEST_TOPIC_HEADLINES == 10
-    assert entries[0].headline_cap == LARGEST_TOPIC_HEADLINES
-    assert len(entries[0].headlines) == LARGEST_TOPIC_HEADLINES, "ten, not twelve"
-    assert entries[1].headline_cap == HEADLINES_PER_TOPIC
-    assert len(entries[1].headlines) == HEADLINES_PER_TOPIC
+    entries = coherence_entries(
+        summaries, assignments, documents, {}, representatives={1: ("p0", "p1")}
+    )
+    assert LARGEST_TOPIC_HEADLINES == 10, "A1's constant survives for a run rebuilt under A1's rule"
+    assert entries[0].headline_cap == COHERENCE_HEADLINES_PER_TOPIC == 7
+    assert len(entries[0].headlines) == COHERENCE_HEADLINES_PER_TOPIC, "seven, not twelve"
+    assert [headline.kind for headline in entries[0].headlines[:2]] == ["representative"] * 2
+    assert entries[1].headline_cap == COHERENCE_HEADLINES_PER_TOPIC
+    assert len(entries[1].headlines) == 5, (
+        "no representatives passed: five random, never an invented pair"
+    )
+    assert all(headline.kind == "random" for headline in entries[1].headlines)
 
 
 def test_assignment_counts_exclude_outliers() -> None:
@@ -782,8 +839,8 @@ def test_balanced_fit_runs_on_the_sample_and_assigns_the_whole_corpus() -> None:
         min_topic_size=6,
     )
     assert result.fit_sample == "balanced"
-    assert result.n_fit_sample == 4, "cap 2 per outlet across two outlets"
-    assert len(engine.fit_calls[0]) == 4
+    assert result.n_fit_sample == 6, "A4's cap is above these outlets, so every document is fitted"
+    assert len(engine.fit_calls[0]) == 6
     assert len(engine.assign_calls[0]) == 6
 
 
@@ -806,11 +863,9 @@ def test_balanced_fit_stores_the_window_size_with_the_sample_size_beside_it() ->
         min_publications=3,
         min_topic_size=1,
     )
-    assert result.n_fit_sample == 7, (
-        "cap 4 for imedi across two outlets, plus all three of tvpirveli"
-    )
+    assert result.n_fit_sample == 12, "A4's cap is above both outlets, so every document is fitted"
     assert [row.n_publications for row in repo.topics] == [12], "every assignment in the window"
-    assert [row.n_fit_sample for row in repo.topics] == [7], "and the sample the fit saw"
+    assert [row.n_fit_sample for row in repo.topics] == [12], "and the sample the fit saw"
     assert sum(row.n_publications for row in repo.topics) == result.n_modelled - result.n_outliers
 
 

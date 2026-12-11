@@ -37,6 +37,7 @@ from gtaf.application.agenda import (
     InsufficientPublicationsError,
     NotReportableError,
     agenda_shares,
+    cleaning_examples,
     coherence_from_store,
     run_agenda,
 )
@@ -117,7 +118,14 @@ from gtaf.application.topic_labels import label_topics
 from gtaf.application.topics import InsufficientDataError, run_topics
 from gtaf.application.validation import cumulative_agreement, validate_stance
 from gtaf.domain.actors import MATCHER_VERSION, Actor
-from gtaf.domain.agenda import EMBED_STRATEGIES, FIT_SAMPLES, MIN_TOPIC_SIZE_WEB, CoherenceEntry
+from gtaf.domain.agenda import (
+    CLEANING_REPORT_EXAMPLES,
+    EMBED_STRATEGIES,
+    FIT_SAMPLES,
+    MIN_TOPIC_SIZE_WEB,
+    CoherenceEntry,
+    recorded_g3_verdict,
+)
 from gtaf.domain.agenda import MIN_BODY_COVERAGE as MIN_AGENDA_BODY_COVERAGE
 from gtaf.domain.agenda import MIN_PUBLICATIONS as MIN_AGENDA_PUBLICATIONS
 from gtaf.domain.framing import MIN_FRAME_SIZE, MIN_VALIDATION_SAMPLE
@@ -159,6 +167,7 @@ from gtaf.infrastructure.web_labeller import GatewayTopicLabeller
 from gtaf.infrastructure.web_topics import WebTopicsEngine
 from gtaf.infrastructure.youtube import YtDlpSource, list_uploads_rss
 from gtaf.presentation.agenda_md import render_coherence_markdown
+from gtaf.presentation.cleaning_md import render_cleaning_markdown
 from gtaf.presentation.daily_summary import render_daily_summary
 from gtaf.presentation.report_html import render_html
 from gtaf.presentation.report_public import render_public_report
@@ -664,6 +673,28 @@ def _build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path("docs/WEB-TOPIC-COHERENCE.md"),
         help="where to write the sample (FR-18)",
+    )
+
+    agenda_cleaning = sub.add_parser(
+        "agenda-cleaning",
+        help="show before/after text-cleaning pairs from the stored window (SPEC-022 A4, read-only)",
+    )
+    agenda_cleaning.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
+    agenda_cleaning.add_argument(
+        "--start", required=True, help="first day of the window (ISO date)"
+    )
+    agenda_cleaning.add_argument("--end", required=True, help="last day, inclusive (ISO date)")
+    agenda_cleaning.add_argument(
+        "--limit",
+        type=int,
+        default=CLEANING_REPORT_EXAMPLES,
+        help="how many changed publications to show (A4 asks for 20)",
+    )
+    agenda_cleaning.add_argument(
+        "--out",
+        type=Path,
+        default=Path("docs/WEB-TEXT-CLEANING.md"),
+        help="where to write the before/after report",
     )
 
     return parser
@@ -3093,13 +3124,20 @@ def _write_coherence_sample(
             window_end=window_end,
             n_topics=n_topics,
             generated_on=date.today(),
+            verdict=recorded_g3_verdict(run_id),
         ),
         encoding="utf-8",
     )
-    print(
-        f"coherence sample: {len(entries)} topic(s) written to {path} for G3 (pending until George "
-        f"records a verdict; FR-19 keeps topic figures out of reports until then)"
-    )
+    if recorded_g3_verdict(run_id):
+        print(
+            f"coherence sample: {len(entries)} topic(s) written to {path}; the recorded G3 verdict for this run "
+            f"is printed at the top (docs/steering/decisions.md)"
+        )
+    else:
+        print(
+            f"coherence sample: {len(entries)} topic(s) written to {path} for G3 (pending until George "
+            f"records a verdict; FR-19 keeps topic figures out of reports until then)"
+        )
 
 
 def _print_agenda_result(result: AgendaResult) -> int:
@@ -3133,6 +3171,11 @@ def _print_agenda_result(result: AgendaResult) -> int:
         )
     if result.n_truncated:
         print(f"{result.n_truncated} text(s) were truncated to the embedding window (§4.3).")
+    if result.n_duplicates_collapsed:
+        print(
+            f"{result.n_duplicates_collapsed} publication(s) repeated another publication's text inside their "
+            f"outlet and were fitted once (A4); each still carries its topic."
+        )
     if result.label_agreement is not None:
         print(
             f"label agreement between vendors: {result.label_agreement:.0%} over "
@@ -3245,6 +3288,69 @@ def _cmd_agenda_coherence(*, db_path: Path, run_id: str | None, out: Path) -> in
     return EXIT_OK
 
 
+def _cmd_agenda_cleaning(*, db_path: Path, start: str, end: str, limit: int, out: Path) -> int:
+    """Show before/after text-cleaning pairs from the stored window (SPEC-022 A4, read-only).
+
+    Args:
+        db_path: Database file, opened read-only: the report describes the corpus, it never writes it.
+        start: First day of the window (ISO date).
+        end: Last day, inclusive (ISO date).
+        limit: How many changed publications to show; A4 asks for twenty.
+        out: Destination file for the report.
+
+    Returns:
+        Process exit code: ``2`` for a bad date or an empty window, ``0`` otherwise.
+
+    Notes:
+        Nothing is embedded and no provider is called, so the report is free and can be regenerated at will.
+        It exists because a cleaning rule nobody can see is a rule nobody can check, and because George asked
+        for twenty before/after examples when he approved A4.
+    """
+    try:
+        window_start = date.fromisoformat(start)
+        window_end = date.fromisoformat(end)
+    except ValueError as exc:
+        print(f"invalid date: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    if window_start > window_end:
+        print("--start is after --end", file=sys.stderr)
+        return EXIT_CONFIG
+    if limit <= 0:
+        print("--limit must be positive", file=sys.stderr)
+        return EXIT_CONFIG
+
+    conn = open_database(db_path, read_only=True)
+    try:
+        repo = DuckDBRepository(conn)
+        publications = repo.list_window_publications(start=window_start, end=window_end)
+        examples = cleaning_examples(publications, WebBodyCache(BODY_CACHE_ROOT), limit=limit)
+    finally:
+        conn.close()
+
+    if not publications:
+        print(
+            f"no publications are stored between {window_start} and {window_end}; nothing to clean",
+            file=sys.stderr,
+        )
+        return EXIT_CONFIG
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(
+        render_cleaning_markdown(
+            examples,
+            window_start=window_start,
+            window_end=window_end,
+            generated_on=date.today(),
+            requested=limit,
+        ),
+        encoding="utf-8",
+    )
+    print(
+        f"cleaning report: {len(examples)} changed publication(s) of {len(publications)} stored written to {out}"
+    )
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI.
 
@@ -3334,6 +3440,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_agenda_shares(db_path=args.db, week=args.week)
         if args.command == "agenda-coherence":
             return _cmd_agenda_coherence(db_path=args.db, run_id=args.run, out=args.out)
+        if args.command == "agenda-cleaning":
+            return _cmd_agenda_cleaning(
+                db_path=args.db,
+                start=args.start,
+                end=args.end,
+                limit=args.limit,
+                out=args.out,
+            )
         if args.command == "review-web":
             return _cmd_review_web(
                 db_path=args.db,
