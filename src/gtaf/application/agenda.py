@@ -30,7 +30,6 @@ from datetime import date, timedelta
 from typing import Protocol
 
 from gtaf.domain.agenda import (
-    CLEANING_REPORT_CHARS,
     CLEANING_REPORT_EXAMPLES,
     COHERENCE_HEADLINES_PER_TOPIC,
     COHERENCE_SAMPLE_TOPICS,
@@ -488,8 +487,9 @@ def cleaning_examples(
 
     Notes:
         Only a publication that actually changed is shown: a report of twenty pairs where nineteen are identical
-        would say the cleaner does nothing, and it would hide the one case that matters. Titles and bodies are
-        capped at :data:`CLEANING_REPORT_CHARS` so one article cannot fill the file.
+        would say the cleaner does nothing, and it would hide the one case that matters. The comparison is made on
+        the whole document, so a change past the part the file quotes still counts; the quoting itself is the
+        renderer's job (:data:`CLEANING_REPORT_CHARS`).
     """
     examples: list[CleaningExample] = []
     for publication in publications:
@@ -510,8 +510,8 @@ def cleaning_examples(
                 published_on=publication.published_on,
                 before_title=publication.title,
                 after_title=cleaned_title,
-                before_body=body[:CLEANING_REPORT_CHARS],
-                after_body=body_clean.text[:CLEANING_REPORT_CHARS],
+                before_body=body,
+                after_body=body_clean.text,
                 removed=title_clean.removed + body_clean.removed,
             )
         )

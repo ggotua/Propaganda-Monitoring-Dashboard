@@ -167,6 +167,33 @@ def test_the_report_honours_its_limit() -> None:
     assert len(cleaning_examples(publications, bodies, limit=20)) == 20
 
 
+def test_a_change_beyond_the_display_window_still_reads_as_changed() -> None:
+    """FR-A4.1: the flags describe the document; only the quoted body is capped for the report.
+
+    The first delivered report selected a pair and then printed "Body changed: no" for it, because the flags
+    compared the 400 characters the file quotes rather than the text the fit reads: an entity past that window
+    is a real change the auditor was told was none.
+    """
+    filler = "უცვლელი ტექსტი " * 40
+    assert len(filler) > CLEANING_REPORT_CHARS
+    publications = [_publication("late", title="ამბავი")]
+    bodies = FakeBodies({"late": filler + "&nbsp;დასასრული"})
+    examples = cleaning_examples(publications, bodies, limit=20)
+    assert len(examples) == 1, "the body changed, so the pair belongs in the report"
+    assert examples[0].body_changed
+    text = render_cleaning_markdown(
+        examples,
+        window_start=MONDAY,
+        window_end=MONDAY,
+        generated_on=MONDAY,
+        requested=20,
+    )
+    assert "Body changed: yes" in text
+    assert text.count(filler[:CLEANING_REPORT_CHARS]) == 2, (
+        "the quote is still capped, both sides of it"
+    )
+
+
 def test_the_report_names_what_was_removed_and_says_when_it_is_short() -> None:
     """FR-A4.1: a removal is auditable, and a short file is stated rather than passed off as twenty."""
     example = CleaningExample(

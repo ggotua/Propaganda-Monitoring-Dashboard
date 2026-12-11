@@ -1228,8 +1228,9 @@ class CleaningExample:
         published_on: Its local publication date.
         before_title: The stored headline.
         after_title: The headline the model reads.
-        before_body: The stored body, capped for the report.
-        after_body: The body the model reads, capped for the report.
+        before_body: The stored body, whole: the change flags must describe the document, not the part of it the
+            report happens to quote.
+        after_body: The body the model reads, whole, for the same reason. The renderer caps what it prints.
         removed: The substrings the cleaner dropped, in order.
     """
 

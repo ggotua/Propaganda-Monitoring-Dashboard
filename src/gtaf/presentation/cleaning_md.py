@@ -13,6 +13,22 @@ from datetime import date
 from gtaf.domain.agenda import CLEANING_REPORT_CHARS, TEXT_CLEANING_VERSION, CleaningExample
 
 
+def _quote(text: str) -> str:
+    """Return ``text`` capped to the length the report quotes.
+
+    The cap lives here, not in the record: the record's change flags must describe the whole document, and a body
+    shortened before the flags were computed is exactly the defect that once printed "Body changed: no" for a body
+    that had changed.
+
+    Args:
+        text: The body to quote.
+
+    Returns:
+        At most :data:`CLEANING_REPORT_CHARS` characters.
+    """
+    return text[:CLEANING_REPORT_CHARS]
+
+
 def render_cleaning_markdown(
     examples: Sequence[CleaningExample],
     *,
@@ -34,8 +50,11 @@ def render_cleaning_markdown(
         The document text, newline-terminated.
 
     Notes:
-        Bodies are quoted to :data:`CLEANING_REPORT_CHARS` characters. A pair is printed only where something
-        changed, and the changed parts are named, so the file can be audited line by line rather than trusted.
+        Bodies are quoted to :data:`CLEANING_REPORT_CHARS` characters. The "changed" flags beside them describe the
+        whole document, so a change past the quote reads "yes" with an identical-looking pair — the alternative was
+        a file that selects a pair and then denies the change it was selected for. A pair is printed only where
+        something changed, and the changed parts are named, so the file can be audited line by line rather than
+        trusted.
     """
     lines = [
         "# WEB-TEXT-CLEANING — before/after (SPEC-022 A4, FR-A4.1)",
@@ -80,11 +99,11 @@ def render_cleaning_markdown(
             "",
             f"**Body, before** (first {CLEANING_REPORT_CHARS} characters)",
             "",
-            f"> {example.before_body}",
+            f"> {_quote(example.before_body)}",
             "",
             f"**Body, after** (first {CLEANING_REPORT_CHARS} characters)",
             "",
-            f"> {example.after_body}",
+            f"> {_quote(example.after_body)}",
             "",
         ]
     return "\n".join(lines)
