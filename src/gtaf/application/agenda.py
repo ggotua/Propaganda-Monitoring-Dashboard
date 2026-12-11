@@ -40,10 +40,12 @@ from gtaf.domain.agenda import (
     AgendaRunInfo,
     CoherenceEntry,
     CoherenceHeadline,
+    EmbeddingKey,
     OutletCounts,
     RunMetrics,
     ShareRow,
     StoredAgendaRun,
+    StoredEmbedding,
     StoredWebTopic,
     TopicDocument,
     WebPublication,
@@ -144,6 +146,18 @@ class WebTopicEngine(Protocol):
         ...
 
 
+class EmbeddingCache(Protocol):
+    """Store of publication vectors, so a re-run does not re-embed the corpus (SPEC-022 A3)."""
+
+    def load_embeddings(self, keys: Sequence[EmbeddingKey]) -> dict[str, tuple[float, ...]]:
+        """Return ``publication_id -> vector`` for the keys already stored."""
+        ...
+
+    def store_embeddings(self, rows: Sequence[StoredEmbedding]) -> int:
+        """Write newly embedded vectors, returning how many rows were written."""
+        ...
+
+
 class TopicLabeller(Protocol):
     """The LLM gateway slice that labels topics (§10)."""
 
@@ -205,6 +219,24 @@ class AgendaRepository(Protocol):
 
     def store_web_topic_outlet_metrics(self, rows: Sequence[OutletCounts], *, run_id: str) -> int:
         """Write one row per outlet."""
+        ...
+
+    def update_web_topic_labels(
+        self, run_id: str, labels: Mapping[int, tuple[str | None, str | None]]
+    ) -> int:
+        """Complete the staged topic rows with their labels (SPEC-022 A3)."""
+        ...
+
+    def update_publication_topic_labels(
+        self, method_version: str, labels: Mapping[int, str | None]
+    ) -> int:
+        """Relabel the stored assignments once the labels exist (SPEC-022 A3)."""
+        ...
+
+    def update_web_topic_label_validation(
+        self, run_id: str, *, agreement: float | None, validator_model: str | None
+    ) -> None:
+        """Record the cross-vendor agreement on the staged run row (SPEC-022 A3, FR-17)."""
         ...
 
     def latest_agenda_run(self) -> AgendaRunInfo | None:
@@ -485,9 +517,63 @@ def run_agenda(
         topics, assignments = apply_size_floor(summaries, assignments, minimum=min_topic_size)
         counts = assignment_counts(assignments)
 
+        n_modelled = len(assignments)
+        n_outliers = sum(1 for a in assignments if a.topic_id < 0)
+        coverage = body_coverage(n_stored, len(documents))
+        outlier_share = n_outliers / n_modelled if n_modelled else 0.0
+        reportable = is_reportable(body_coverage_share=coverage, outlier_share=outlier_share)
+        reason = reportable_reason(body_coverage_share=coverage, outlier_share=outlier_share)
+        outlet_rows = outlet_counts(publications, documents, assignments)
+
+        # Staged write (A3): everything the clustering produced is durable *before* the first provider
+        # call. Two pilot fits were lost at the label call; a failed label must cost the labels only.
+        repo.store_web_topics(
+            [
+                WebTopicRow(
+                    topic_id=summary.topic_id,
+                    label_ka=None,
+                    label_en=None,
+                    keywords=summary.keywords,
+                    n_publications=counts[summary.topic_id],
+                    n_fit_sample=summary.n_fit_sample,
+                    method_version=version,
+                )
+                for summary in topics
+            ],
+            run_id=run_id,
+        )
+        repo.replace_publication_topics(assignments, method_version=version, labels={})
+        # The sample's size is decided by the topics, not by the labels, so it is known before the
+        # provider is asked: nothing in this row changes when the labels arrive (A3).
+        sample_size = min(len(topics), COHERENCE_SAMPLE_TOPICS)
+        metrics = RunMetrics(
+            window_start=start,
+            window_end=end,
+            n_stored=n_stored,
+            n_with_body=len(documents),
+            n_modelled=n_modelled,
+            n_outliers=n_outliers,
+            outlier_rate=outlier_share,
+            body_coverage=coverage,
+            duplicate_rate=duplicate_rate(publications),
+            embedding_window=engine.embedding_window,
+            truncation_share=(n_truncated / n_modelled) if n_modelled else None,
+            reportable=reportable,
+            coherence_sample=sample_size,
+            label_agreement=None,
+            label_validator_model=None,
+        )
+        repo.store_web_topic_metrics(metrics, run_id=run_id)
+        repo.store_web_topic_outlet_metrics(outlet_rows, run_id=run_id)
+
+        # Labels last: they are the only part that can fail for a reason outside this machine.
         headlines = _headlines_by_topic(assignments, documents)
         labels = _labels_for(topics, headlines, labeller)
         primary_labels = {topic_id: labels[topic_id][0] for topic_id in labels}
+        if labels:
+            repo.update_web_topic_labels(run_id, labels)
+            repo.update_publication_topic_labels(version, primary_labels)
+
         validator_labels: dict[int, str | None] = {}
         validator_model: str | None = None
         sampled_topics: tuple[int, ...] = ()
@@ -509,13 +595,15 @@ def run_agenda(
                 validator_labels[topic_id] = parse_topic_label(reply)[0]
             validator_model = validator.model_name
 
-        n_modelled = len(assignments)
-        n_outliers = sum(1 for a in assignments if a.topic_id < 0)
-        coverage = body_coverage(n_stored, len(documents))
-        outlier_share = n_outliers / n_modelled if n_modelled else 0.0
-        reportable = is_reportable(body_coverage_share=coverage, outlier_share=outlier_share)
-        reason = reportable_reason(body_coverage_share=coverage, outlier_share=outlier_share)
-        outlet_rows = outlet_counts(publications, documents, assignments)
+        agreement = (
+            label_agreement(primary_labels, validator_labels, sampled=sampled_topics)
+            if sampled_topics
+            else None
+        )
+        if sampled_topics:
+            repo.update_web_topic_label_validation(
+                run_id, agreement=agreement, validator_model=validator_model
+            )
         entries = coherence_entries(
             topics,
             assignments,
@@ -523,47 +611,6 @@ def run_agenda(
             primary_labels,
             limit=COHERENCE_SAMPLE_TOPICS,
         )
-        agreement = (
-            label_agreement(primary_labels, validator_labels, sampled=sampled_topics)
-            if sampled_topics
-            else None
-        )
-        metrics = RunMetrics(
-            window_start=start,
-            window_end=end,
-            n_stored=n_stored,
-            n_with_body=len(documents),
-            n_modelled=n_modelled,
-            n_outliers=n_outliers,
-            outlier_rate=outlier_share,
-            body_coverage=coverage,
-            duplicate_rate=duplicate_rate(publications),
-            embedding_window=engine.embedding_window,
-            truncation_share=(n_truncated / n_modelled) if n_modelled else None,
-            reportable=reportable,
-            coherence_sample=len(entries),
-            label_agreement=agreement,
-            label_validator_model=validator_model,
-        )
-
-        repo.store_web_topics(
-            [
-                WebTopicRow(
-                    topic_id=summary.topic_id,
-                    label_ka=labels[summary.topic_id][0],
-                    label_en=labels[summary.topic_id][1],
-                    keywords=summary.keywords,
-                    n_publications=counts[summary.topic_id],
-                    n_fit_sample=summary.n_fit_sample,
-                    method_version=version,
-                )
-                for summary in topics
-            ],
-            run_id=run_id,
-        )
-        repo.replace_publication_topics(assignments, method_version=version, labels=primary_labels)
-        repo.store_web_topic_metrics(metrics, run_id=run_id)
-        repo.store_web_topic_outlet_metrics(outlet_rows, run_id=run_id)
     except Exception as exc:
         repo.finish_run(
             run_id,

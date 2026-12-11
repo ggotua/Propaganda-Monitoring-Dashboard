@@ -20,8 +20,9 @@ cap to **2,000 per outlet** with `min_topic_size` **15**, and sample **2 represe
 with the outlet mix. A4 is **implemented, tested (718 tests green) and committed** (`0fabd27`, completed 2026-12-12 on
 branch `spec-022-a4-cleaning`), and **not applied**: the refit, its 20-pair `WEB-TEXT-CLEANING.md` report and the second
 G3 sample wait for that branch to merge. **SPEC-022 Amendment A3 (the
-embedding cache and staged writes) is implemented, tested (677 tests green) and committed on branch
-`spec-022-embedding-cache`, deliberately unmerged**: route A is the single live-DB writer right now. **SPEC-022 Amendment
+embedding cache and staged writes) is implemented, tested and **merged** (2026-12-12, `publication_embeddings`,
+migration `022`, schema **22**; a re-run embeds only what it has not seen and the topics, assignments, metrics and
+outlet rows are staged before the first label call). **SPEC-022 Amendment
 A2 is applied (schema 21)**: a topic's size is its **assignments in the window** (`web_topics.n_publications`, 10,333 in
 total, median 221.5, largest 4,263 = 41 %), with the fit-sample size beside it in `n_fit_sample`; `gtaf agenda-coherence`
 rebuilds the sample from a stored run read-only, so the pilot's figures were **repaired with no refit and no label call**
@@ -44,7 +45,6 @@ card→article bodies with an absent card counted as a hole; FR-10/FR-10.1 the h
 registering it is George's act, not the code's. 27 offline tests, all fixtures synthetic; gates green (ruff, mypy,
 pytest 665). Deviation recorded in the spec's Implementation Status: the catch-up walk runs under its own
 `data/backfill/daily/` cursors because SPEC-023's cursors are `complete` after the backfill to 2026-10-01.
-
 Previous (2026-12-09, D-053 the pilot window, D-054 route A, SPEC-024 revised). George fixed the reporting
 windows: the first deliverable is a **one-month pilot for 2026-11-01 … 2026-11-30**, and it is the **baseline
 period** every later "change versus previous period" figure compares against; two-month reports resume at

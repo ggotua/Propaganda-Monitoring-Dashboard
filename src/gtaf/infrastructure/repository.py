@@ -16,9 +16,11 @@ import duckdb
 from gtaf.domain.agenda import (
     AgendaRunInfo,
     CoherenceHeadline,
+    EmbeddingKey,
     OutletCounts,
     RunMetrics,
     StoredAgendaRun,
+    StoredEmbedding,
     StoredWebTopic,
     WebPublication,
     WebTopicAssignment,
@@ -1866,6 +1868,175 @@ class DuckDBRepository:
             ],
         )
         return len(rows)
+
+    def load_embeddings(self, keys: Sequence[EmbeddingKey]) -> dict[str, tuple[float, ...]]:
+        """Return the vectors already stored for these keys (SPEC-022 A3).
+
+        Args:
+            keys: Cache keys to look for.
+
+        Returns:
+            ``publication_id -> vector``, containing only the keys that are stored.
+
+        Notes:
+            Rows keyed by another model, strategy or chunker version are never returned: a vector is
+            only valid for the text and rule that produced it. A missing row is not an error — it is
+            work the caller still has to do.
+        """
+        if not keys:
+            return {}
+        found: dict[str, tuple[float, ...]] = {}
+        triples = {(key.model_id, key.strategy, key.chunker_version) for key in keys}
+        for model_id, strategy, chunker_version in sorted(triples):
+            wanted = [
+                key.publication_id
+                for key in keys
+                if (key.model_id, key.strategy, key.chunker_version)
+                == (model_id, strategy, chunker_version)
+            ]
+            placeholders = ", ".join("?" for _ in wanted)
+            rows = self._conn.execute(
+                "SELECT publication_id, vector FROM publication_embeddings"
+                " WHERE model_id = ? AND strategy = ? AND chunker_version = ?"
+                f" AND publication_id IN ({placeholders})",
+                [model_id, strategy, chunker_version, *wanted],
+            ).fetchall()
+            for row in rows:
+                found.setdefault(str(row[0]), tuple(float(value) for value in (row[1] or ())))
+        return found
+
+    def store_embeddings(
+        self, rows: Sequence[StoredEmbedding], *, created_at: datetime | None = None
+    ) -> int:
+        """Write embedded vectors, replacing a row with the same key (SPEC-022 A3).
+
+        Args:
+            rows: One key and vector per publication.
+            created_at: When the vectors were produced; defaults to now.
+
+        Returns:
+            Number of rows written.
+
+        Notes:
+            Delete-then-insert inside one transaction: DuckDB refuses an upsert that touches a
+            referenced table, and ``publications`` is referenced by every child here (the same reason
+            :meth:`replace_publication_topics` is written in two steps).
+        """
+        if not rows:
+            return 0
+        moment = created_at or _utc_now()
+        self._conn.execute("BEGIN TRANSACTION")
+        try:
+            self._conn.executemany(
+                "DELETE FROM publication_embeddings"
+                " WHERE publication_id = ? AND model_id = ? AND strategy = ?"
+                " AND chunker_version = ?",
+                [
+                    (
+                        row.key.publication_id,
+                        row.key.model_id,
+                        row.key.strategy,
+                        row.key.chunker_version,
+                    )
+                    for row in rows
+                ],
+            )
+            self._conn.executemany(
+                "INSERT INTO publication_embeddings"
+                " (publication_id, model_id, strategy, chunker_version, dims, vector, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        row.key.publication_id,
+                        row.key.model_id,
+                        row.key.strategy,
+                        row.key.chunker_version,
+                        len(row.vector),
+                        list(row.vector),
+                        moment,
+                    )
+                    for row in rows
+                ],
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+        return len(rows)
+
+    def update_web_topic_labels(
+        self, run_id: str, labels: Mapping[int, tuple[str | None, str | None]]
+    ) -> int:
+        """Complete a staged run's topic rows with their labels (SPEC-022 A3).
+
+        Args:
+            run_id: Run whose topics were staged unlabelled.
+            labels: ``topic_id -> (label_ka, label_en)``.
+
+        Returns:
+            Number of rows updated.
+        """
+        if not labels:
+            return 0
+        self._conn.execute("BEGIN TRANSACTION")
+        try:
+            self._conn.executemany(
+                "UPDATE web_topics SET label_ka = ?, label_en = ? WHERE run_id = ? AND topic_id = ?",
+                [
+                    (label_ka, label_en, run_id, topic_id)
+                    for topic_id, (label_ka, label_en) in labels.items()
+                ],
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+        return len(labels)
+
+    def update_publication_topic_labels(
+        self, method_version: str, labels: Mapping[int, str | None]
+    ) -> int:
+        """Replace the placeholder labels the staged assignment wrote (SPEC-022 A3).
+
+        Args:
+            method_version: The generation that was staged.
+            labels: ``topic_id -> label_ka``; a ``None`` label becomes ``topic <id>`` (FR-16).
+
+        Returns:
+            Number of topic labels applied (the rows they cover are not counted; DuckDB does not
+            report a reliable row count for an ``UPDATE``).
+        """
+        if not labels:
+            return 0
+        self._conn.execute("BEGIN TRANSACTION")
+        try:
+            for topic_id, label_ka in labels.items():
+                self._conn.execute(
+                    "UPDATE publication_topics SET topic_label = ?"
+                    " WHERE method_version = ? AND topic_id = ?",
+                    [label_ka or f"topic {topic_id}", method_version, topic_id],
+                )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+        return len(labels)
+
+    def update_web_topic_label_validation(
+        self, run_id: str, *, agreement: float | None, validator_model: str | None
+    ) -> None:
+        """Record the cross-vendor agreement on a staged run's metrics row (SPEC-022 A3, FR-17).
+
+        Args:
+            run_id: The staged run.
+            agreement: Share of topics whose labels the two vendors agreed on, or None (E27).
+            validator_model: The second vendor's model id, or None.
+        """
+        self._conn.execute(
+            "UPDATE web_topic_metrics SET label_agreement = ?, label_validator_model = ?"
+            " WHERE run_id = ?",
+            [agreement, validator_model, run_id],
+        )
 
     def latest_agenda_run(self) -> AgendaRunInfo | None:
         """Return the newest stored agenda figures, or None when the stage never ran."""

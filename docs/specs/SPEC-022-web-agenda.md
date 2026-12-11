@@ -816,4 +816,68 @@ verdict has to weigh. The second topic was understated 7.6× (282 vs 2,155). E10
 - It does not resolve the pilot's second recorded defect (a fit writes nothing until the labels return). The
   embedding cache and staged writes are a separate amendment.
 
+## 21. Amendment A3 (2026-12-11, George's decision) — a fit survives a failed label call
+
+**Status: approved by George, 2026-12-11.** Implemented tests-first against migration `022`.
+
+It amends §6 (a new table), §7's write protocol and §14's logging expectations. It changes **no** threshold in
+§5 and **no** fitting parameter: the clustering is the same, it is simply not thrown away when a provider fails.
+
+### A3.1 The finding
+
+Two pilot fits were lost at the label call — 2026-12-10 `QuotaExceededError` after 96 minutes, 2026-12-11 a
+console `KeyboardInterrupt` after 46 minutes — and in both cases the run had written **nothing**: UMAP and
+HDBSCAN had finished, the assignment existed in memory, and the process died while waiting for an LLM. The
+same is true of `balanced` sampling: the pilot embedded 2,318 publications and assigned 12,829, all of it
+recomputed from zero on the next attempt.
+
+The two halves of a fit have very different costs and very different failure modes. Embedding and clustering
+are local, expensive and deterministic (fixed seed); labelling is remote, cheap and the only part that can be
+refused by someone else. Losing the first because the second failed is a design mistake, not bad luck.
+
+### A3.2 The rule
+
+- **FR-A3.1 (vectors outlive the fit).** `publication_embeddings` (migration `022`, schema **21 → 22**) SHALL
+  keep one vector per ``(publication_id, model_id, strategy, chunker_version)``. A fit SHALL read what is stored
+  and embed only the publications it does not have. A vector is valid only for the text, model and rule that
+  produced it, so the key includes all three, and the chunking rule carries `CHUNKER_VERSION` which is bumped
+  by whoever changes the split.
+- **FR-A3.2 (cache is not a shortcut).** A cache hit must produce the same vector as embedding would: the
+  wrapper passes through unchanged when no cache is wired, and the uncached path is the same code the pilot
+  ran. `CachedChunkEmbedder` returns rows in input order and embeds a repeated id once.
+- **FR-A3.3 (the fit is durable before the first provider call).** `run_agenda` SHALL write the topics
+  (unlabelled), the assignments, the run's metrics row and the per-outlet rows **before** asking for the first
+  label. A label failure then leaves a complete clustering behind, and the run is marked `failed` as before.
+- **FR-A3.4 (labels complete the row).** Labels SHALL be written by update after the staging write:
+  `web_topics.label_ka/label_en`, the assignment table's denormalised `topic_label`, and
+  `web_topic_metrics.label_agreement/label_validator_model`. A run that never reaches this step shows `NULL`
+  labels — never a guess (FR-16) — and `gtaf agenda-coherence` can still print its sample.
+- **FR-A3.5 (the cache is not a result).** Cached vectors are an implementation detail of the fit: they are not
+  a run, they set no watermark, they are not read by any report, and a vector deleted from the table costs
+  time, never correctness.
+
+### A3.3 Acceptance tests (written before implementation)
+
+- `tests/test_agenda_cache.py` — a cold cache embeds everything and stores it; a warm cache embeds nothing; a
+  partly warm cache embeds only the misses, in input order; a repeated id is embedded once; with no cache the
+  wrapper is a pass-through.
+- `tests/test_agenda_embeddings.py` — vectors round-trip and are invisible under another model, strategy or
+  chunker version; a re-embed replaces the row instead of duplicating it; an unlabelled staged topic can be
+  completed and its assignment rows relabelled; a run that failed at the labels still rebuilds its sample.
+- `test_a_failed_label_call_leaves_the_fit_stored_and_the_run_failed` — the topic row, the assignments, the
+  metrics and the outlet rows all exist after a failing labeller, and the run is `failed`.
+- `test_the_fit_is_staged_before_the_first_label_call` — the write order is topics → assignments → metrics →
+  outlets → labels → assignment labels → validation.
+- `tests/test_migrations.py` — the chain reaches 22 and a second run applies nothing.
+
+### A3.4 What this amendment does NOT do
+
+- It does not add a command that re-labels a staged run without refitting. The rows are there for it, and the
+  deliberate gap is that such a command changes the run's shape (a run that is `failed` would gain labels);
+  that is George's call, not an implementation detail.
+- It does not cache texts, only vectors, and it does not invalidate anything automatically: a changed corpus
+  row (a corrected body) keeps its old vector until the embedding window changes or the row is deleted.
+- It does not change what a fit measures, any §5 threshold, or the G3 procedure.
+
+
 
