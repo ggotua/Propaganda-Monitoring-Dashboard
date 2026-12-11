@@ -7,6 +7,7 @@ mistake or a broken seam rather than a model's mood.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
 from typing import Any
 
@@ -166,7 +167,7 @@ class FakeEngine:
 
 
 class FakeRepo:
-    """Stand-in for the agenda repository, recording every write."""
+    """Stand-in for the agenda repository, recording every write and the order it arrived in."""
 
     def __init__(self, *, info: AgendaRunInfo | None = None) -> None:
         """Configure the stored state the reader half answers with."""
@@ -176,8 +177,11 @@ class FakeRepo:
         self.topics: list[Any] = []
         self.assignments: list[Any] = []
         self.labels: dict[int, str | None] = {}
+        self.topic_labels: dict[int, tuple[str | None, str | None]] = {}
+        self.validation: tuple[str, float | None, str | None] | None = None
         self.metrics: Any = None
         self.outlet_rows: list[Any] = []
+        self.events: list[str] = []
 
     def start_run(self, stage: str, params_json: str) -> str:
         """Record the run opening."""
@@ -192,6 +196,7 @@ class FakeRepo:
 
     def store_web_topics(self, rows: list[Any], *, run_id: str) -> int:
         """Record the topic rows."""
+        self.events.append("topics")
         self.topics.extend(rows)
         return len(rows)
 
@@ -199,18 +204,50 @@ class FakeRepo:
         self, assignments: list[Any], *, method_version: str, labels: dict[int, str | None]
     ) -> int:
         """Record the assignments."""
+        self.events.append("assignments")
         self.assignments.extend(assignments)
         self.labels = dict(labels)
         return len(assignments)
 
     def store_web_topic_metrics(self, metrics: Any, *, run_id: str) -> None:
         """Record the run metrics."""
+        self.events.append("metrics")
         self.metrics = metrics
 
     def store_web_topic_outlet_metrics(self, rows: list[Any], *, run_id: str) -> int:
         """Record the per-outlet rows."""
+        self.events.append("outlets")
         self.outlet_rows.extend(rows)
         return len(rows)
+
+    def update_web_topic_labels(
+        self, run_id: str, labels: dict[int, tuple[str | None, str | None]]
+    ) -> int:
+        """Record the labels written after the fit was staged."""
+        self.events.append("labels")
+        self.topic_labels = dict(labels)
+        self.labels = {topic_id: pair[0] for topic_id, pair in labels.items()}
+        self.topics = [
+            replace(row, label_ka=labels[row.topic_id][0], label_en=labels[row.topic_id][1])
+            if row.topic_id in labels
+            else row
+            for row in self.topics
+        ]
+        return len(labels)
+
+    def update_publication_topic_labels(
+        self, method_version: str, labels: dict[int, str | None]
+    ) -> int:
+        """Record the assignment labels written after the fit was staged."""
+        self.events.append("assignment_labels")
+        return len(labels)
+
+    def update_web_topic_label_validation(
+        self, run_id: str, *, agreement: float | None, validator_model: str | None
+    ) -> None:
+        """Record the cross-vendor agreement."""
+        self.events.append("validation")
+        self.validation = (run_id, agreement, validator_model)
 
     def latest_agenda_run(self) -> AgendaRunInfo | None:
         """Return the stored run, when one was configured."""
@@ -810,6 +847,71 @@ def test_an_assignment_to_a_topic_without_a_summary_is_demoted_not_stored() -> N
     assert result.n_outliers == 1, "the stray member is counted as unclassified, not hidden (E35)"
 
 
+def test_a_failed_label_call_leaves_the_fit_stored_and_the_run_failed() -> None:
+    """A3: the expensive half of a fit survives a label failure — two pilot fits were lost to this."""
+    stored = many_publications(6)
+    repo = FakeRepo()
+
+    class ExplodingLabeller(FakeLabeller):
+        def label(self, prompt: str) -> str:
+            """Fail the way an exhausted free tier fails."""
+            self.asked.append(prompt)
+            raise RuntimeError("quota exhausted")
+
+    with pytest.raises(RuntimeError, match="quota exhausted"):
+        run_agenda(
+            FakeReader(stored),
+            bodies_for(stored),
+            FakeEngine(),
+            repo,
+            start=MONDAY,
+            end=MONDAY,
+            labeller=ExplodingLabeller(),
+            min_publications=3,
+            min_topic_size=1,
+        )
+
+    assert [row.label_ka for row in repo.topics] == [None], "the topic is stored unlabelled (FR-16)"
+    assert len(repo.assignments) == 6, "every assignment is stored before the labels are asked for"
+    assert repo.metrics is not None, "the run's own figures are stored too"
+    assert repo.outlet_rows, "the per-outlet rows as well"
+    assert [status for _, status, _ in repo.finished] == ["failed"]
+
+
+def test_the_fit_is_staged_before_the_first_label_call() -> None:
+    """A3: topics, assignments and metrics are durable before any provider call is made."""
+    stored = many_publications(6)
+    repo = FakeRepo()
+    labeller = FakeLabeller()
+    validator = FakeLabeller(model_name="fake-validator")
+    run_agenda(
+        FakeReader(stored),
+        bodies_for(stored),
+        FakeEngine(),
+        repo,
+        start=MONDAY,
+        end=MONDAY,
+        labeller=labeller,
+        validator=validator,
+        min_publications=3,
+        min_topic_size=1,
+    )
+
+    assert repo.events == [
+        "topics",
+        "assignments",
+        "metrics",
+        "outlets",
+        "labels",
+        "assignment_labels",
+        "validation",
+    ], "everything derived from the clustering is written before the labels arrive"
+    assert repo.topic_labels == {1: ("თემა ერთი", "topic one")}, "the stored labels are the run's"
+    assert repo.labels == {1: "თემა ერთი"}, "and the assignment table carries them too"
+    assert repo.validation is not None and repo.validation[2] == "fake-validator"
+    assert repo.validation[1] is None, "one topic is below the ten-topic sample floor (E27)"
+
+
 def test_a_publication_without_a_body_is_counted_and_left_without_a_topic() -> None:
     """No title stands in for a missing body; the coverage gate tells the reader (§4.4, FR-5)."""
     stored = many_publications(4)
@@ -1088,9 +1190,10 @@ def test_validation_records_the_second_vendor_it_used() -> None:
         min_publications=3,
         min_topic_size=1,
     )
-    assert repo.metrics is not None
-    assert repo.metrics.label_validator_model == "other-vendor"
-    assert repo.metrics.label_agreement is None, "one topic is below the ten-topic floor"
+    assert repo.validation is not None, "the validator's model is recorded, after the fit is staged"
+    assert repo.validation[2] == "other-vendor"
+    assert repo.validation[1] is None, "one topic is below the ten-topic floor"
+    assert repo.metrics is not None and repo.metrics.label_agreement is None
     assert result.label_agreement is None
     assert len(validator.asked) == 1
 

@@ -957,6 +957,37 @@ class CoherenceEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class EmbeddingKey:
+    """The identity of one cached publication vector (SPEC-022 A3).
+
+    Attributes:
+        publication_id: Publication the vector describes.
+        model_id: Sentence-transformer model that produced it.
+        strategy: §4.3 text strategy the text was rendered with.
+        chunker_version: Version of the windowing rule, so changing the rule invalidates the vectors
+            it no longer describes.
+    """
+
+    publication_id: str
+    model_id: str
+    strategy: str
+    chunker_version: int
+
+
+@dataclass(frozen=True, slots=True)
+class StoredEmbedding:
+    """One cache row: a key and the vector it maps to (SPEC-022 A3).
+
+    Attributes:
+        key: What the vector is a vector *of*.
+        vector: The embedding, as floats in the model's own order.
+    """
+
+    key: EmbeddingKey
+    vector: tuple[float, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class StoredAgendaRun:
     """One stored agenda run, as the coherence rebuild reads it (SPEC-022 A1).
 

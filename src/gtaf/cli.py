@@ -2869,7 +2869,12 @@ def _cmd_agenda(
         result = run_agenda(
             repo,
             WebBodyCache(BODY_CACHE_ROOT),
-            WebTopicsEngine(model_name=model, min_topic_size=min_topic_size, strategy=strategy),
+            WebTopicsEngine(
+                model_name=model,
+                min_topic_size=min_topic_size,
+                strategy=strategy,
+                cache=repo,
+            ),
             repo,
             start=window_start,
             end=window_end,

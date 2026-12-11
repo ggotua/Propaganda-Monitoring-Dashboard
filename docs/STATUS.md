@@ -1,26 +1,26 @@
 # STATUS — GTAF
 
-Last updated: **2026-12-11 (pilot fit ran; SPEC-022 A2 fixed the topic sizes; route A implemented; G3 pending)**. The
-pilot-window fit completed cleanly on the third attempt — run `9997e97f…`, status **`ok`**, 1 h 54 min, `chunk_mean` +
-`balanced` under D-055 — over 2026-11-01 … 11-30: **13,105 stored, 12,829 with a body, all 12,829 modelled, 2,496
-outliers, 19.46 % overall**, so D-055's **> 27.5 % fallback is not triggered** and `chunk_mean` stands (worst outlet GPB
-25.9 %, best POSTV 14.8 %; truncation share 0.0, duplicate rate 0.63 %, `reportable = true`). It found **16 topics, short
-of the 20-topic G3 sample**, and labelled them with DeepSeek for **USD 0.0024** after George raised this one run's cap
-to USD 50 (the FR-15 pre-flight priced 12,829 *calls*, USD 43.12, while a fit makes one call per topic). **G3 is
-PENDING**: the sample is [`WEB-TOPIC-COHERENCE.md`](WEB-TOPIC-COHERENCE.md) and FR-19 still forbids presenting any
-topic figure as a finding; the run's full evidence, the two failed attempts and the proposals are in
-[`AGENDA-PILOT-2026-11.md`](AGENDA-PILOT-2026-11.md). **SPEC-022 Amendment A2 is approved by George (2026-12-11),
-implemented tests-first and applied (schema **21**)**: a topic's size is its **assignments in the window**
-(`web_topics.n_publications`, 10,333 in total, median 221.5, largest 4,263 = 41 %), with the fit-sample size beside it in
-the new `n_fit_sample` column; the largest topic prints **ten** headlines; `gtaf agenda-coherence` rebuilds the sample
-from a stored run read-only, so the pilot's numbers were **repaired and the sample regenerated with no refit and no
-label call** (repair verified against E10/E35: 10,333 = 12,829 − 2,496). Still open: **FR-17 is unmeasured**
-(`label_agreement` NULL — Gemini's free tier is exhausted and a 429 must not be retried, SPEC-005 FR-5), and both failed
-attempts lost a full fit at the label call (2026-12-10 `QuotaExceededError`, 96 min; 2026-12-11 console
-`KeyboardInterrupt`, 46 min) because the run writes nothing until labels return — the proposed fix is a disk cache of
-`chunk_mean` embeddings plus staged writes, **not yet implemented**. **SPEC-023 route A is implemented, tested and
-committed** (`f2baf2b`, migration `020` `discovery_source`, live DB migrated; 16 new tests) with its archive list saved
-(2,199 ids) but **not yet run**.
+Last updated: **2026-12-11 (SPEC-022 A3 on branch: embedding cache + staged writes; route A walking; G3
+pending)**. A fit no longer throws away hours of work when a provider fails: amendment **A3** (SPEC-022 §21,
+approved by George 2026-12-11) adds `publication_embeddings` (migration `022`, schema **22**) keyed by
+publication, model, strategy and `CHUNKER_VERSION`, so a re-run embeds only what it has not seen, and it stages
+the topics, assignments, metrics and outlet rows **before** the first label call. Implemented tests-first on
+branch `spec-022-embedding-cache` (13 new tests; ruff/mypy/pytest green, 677 passed) and **not merged**. The
+pilot fit itself: run `9997e97f…`, status **`ok`**, 1 h 54 min, `chunk_mean` + `balanced` under D-055 —
+2026-11-01 … 11-30: **13,105 stored, 12,829 with a body, all 12,829 modelled, 2,496 outliers, 19.46 % overall**,
+so D-055's **> 27.5 % fallback is not triggered** (worst outlet GPB 25.9 %, best POSTV 14.8 %; truncation share
+0.0, duplicate rate 0.63 %, `reportable = true`). It found **16 topics, short of the 20-topic G3 sample**, and
+labelled them with DeepSeek for **USD 0.0024**. **G3 is PENDING**: the sample is
+[`WEB-TOPIC-COHERENCE.md`](WEB-TOPIC-COHERENCE.md) and FR-19 still forbids presenting any topic figure as a
+finding. **SPEC-022 A2 is implemented and applied (schema 21)**: a topic's size is its **assignments in the
+window** (10,333 in total, median 221.5, largest 4,263 = 41 %), with the fit-sample size beside it in
+`n_fit_sample`; the largest topic prints **ten** headlines; `gtaf agenda-coherence` rebuilds the sample from a
+stored run read-only, so the pilot's numbers were **repaired and the sample regenerated with no refit and no
+label call** (10,333 = 12,829 − 2,496). Still open: **FR-17 is unmeasured** (`label_agreement` NULL — Gemini's
+free tier is exhausted and a 429 must not be retried, SPEC-005 FR-5), and a re-label-without-refit command is
+deliberately not built (A3.4). **SPEC-023 route A is implemented, tested and committed** (`f2baf2b`, migration
+`020` `discovery_source`, 16 new tests) with its archive list saved (2,199 ids) and the walk **running** from
+2026-12-11 22:14 (400 requests per run, 2 s floor).
 
 Previous (2026-12-09, D-053 the pilot window, D-054 route A, SPEC-024 revised). George fixed the reporting
 windows: the first deliverable is a **one-month pilot for 2026-11-01 … 2026-11-30**, and it is the **baseline
