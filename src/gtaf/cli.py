@@ -24,6 +24,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import TypedDict
 
 from gtaf.application.actors import (
     audit_sample,
@@ -54,8 +55,16 @@ from gtaf.application.collect import (
     VideoUnavailableError,
     run_collection,
 )
+from gtaf.application.collection_health import conclude_run, record_locked_run
 from gtaf.application.concordance import compare
 from gtaf.application.config import ConfigError
+from gtaf.application.daily_web import (
+    DAILY_LISTING_LIMIT,
+    DEFAULT_MAX_REQUESTS_PER_RUN,
+    MIN_DAILY_DELAY,
+    daily_exit_code,
+    run_daily,
+)
 from gtaf.application.framing import (
     FramingBudgetRefusedError,
     FramingError,
@@ -150,6 +159,7 @@ from gtaf.infrastructure.web_labeller import GatewayTopicLabeller
 from gtaf.infrastructure.web_topics import WebTopicsEngine
 from gtaf.infrastructure.youtube import YtDlpSource, list_uploads_rss
 from gtaf.presentation.agenda_md import render_coherence_markdown
+from gtaf.presentation.daily_summary import render_daily_summary
 from gtaf.presentation.report_html import render_html
 from gtaf.presentation.report_public import render_public_report
 from gtaf.presentation.report_web import render_web_report
@@ -165,6 +175,27 @@ _REQUIRED_IMPORTS: tuple[str, ...] = ("duckdb", "pydantic", "yaml")
 
 BODY_CACHE_ROOT = Path("data/web-body")
 """Where `ingest-web` keeps article prose for the agenda (SPEC-022 §4.4); git-ignored, outside DuckDB."""
+
+DAILY_HEALTH_FILE = Path("data/collection-health.json")
+"""The daily job's failure state (SPEC-024 FR-10); git-ignored runtime state."""
+
+DAILY_ALERT_MARKER = Path("data/COLLECTION-ALERT.txt")
+"""Marker a standing alert leaves behind (SPEC-024 FR-10); git-ignored, checkable."""
+
+DAILY_ALERTS_MD = Path("ALERTS.md")
+"""Alert history at the repository root (SPEC-024 FR-10.1)."""
+
+DAILY_STATUS_DOC = Path("docs/STATUS.md")
+"""Status page whose top line carries a standing alert (SPEC-024 FR-10.1)."""
+
+
+class DailyDocuments(TypedDict):
+    """The four runtime documents a daily run reads and writes (FR-10, FR-10.1)."""
+
+    health_path: Path
+    marker_path: Path
+    alerts_md: Path
+    status_doc: Path
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -462,10 +493,21 @@ def _build_parser() -> argparse.ArgumentParser:
         help="walk one outlet's own discovery mechanism back to --start (SPEC-020 FR-8)",
     )
     ingest.add_argument(
+        "--daily",
+        action="store_true",
+        help=(
+            "the scheduled daily collection (SPEC-024): every active outlet, bodies cached at "
+            "discovery, one shared request budget, a lock treated as a normal outcome"
+        ),
+    )
+    ingest.add_argument(
         "--max-requests",
         type=int,
         default=None,
-        help="hard cap on requests spent by a --backfill run (FR-10); default 200",
+        help=(
+            "hard cap on requests spent by a --backfill run (FR-10) or by a --daily run "
+            f"(SPEC-024 FR-4, default {DEFAULT_MAX_REQUESTS_PER_RUN}); default 200 for --backfill"
+        ),
     )
     ingest.add_argument(
         "--cursor-dir",
@@ -2259,6 +2301,105 @@ def _run_backfill(
     return EXIT_OK
 
 
+def _daily_document_paths() -> DailyDocuments:
+    """Return the four runtime documents a daily run reads and writes (FR-10, FR-10.1).
+
+    Returns:
+        Keyword arguments for :func:`~gtaf.application.collection_health.conclude_run`.
+    """
+    return {
+        "health_path": DAILY_HEALTH_FILE,
+        "marker_path": DAILY_ALERT_MARKER,
+        "alerts_md": DAILY_ALERTS_MD,
+        "status_doc": DAILY_STATUS_DOC,
+    }
+
+
+def _cmd_daily_web(
+    *,
+    db_path: Path,
+    source_id: str | None,
+    delay: float,
+    max_requests: int | None,
+    log_dir: Path,
+) -> int:
+    """Run the scheduled daily web collection (SPEC-024).
+
+    Args:
+        db_path: Database file, opened read-write.
+        source_id: One outlet to collect, or None for every active source.
+        delay: Requested delay between requests; never lowered below SPEC-020 FR-5's 2 s floor.
+        max_requests: The run's request budget (FR-4), or None for the derived default.
+        log_dir: Directory the ``collect.*`` events are written to.
+
+    Returns:
+        Process exit code: 0 for success, a lock, or a resting outlet; 1 for a real error or a
+        standing alert (FR-6, FR-10).
+
+    Notes:
+        A lock is caught here and nowhere else: the run cannot open the database at all, so the only
+        honest thing to do is record the outcome, say so, and let the next day's run collect (FR-2).
+    """
+    logger = setup_logging(log_dir)
+    now = datetime.now(UTC).replace(tzinfo=None)
+    effective_delay = max(delay, MIN_DAILY_DELAY)
+    budget = max_requests if max_requests is not None else DEFAULT_MAX_REQUESTS_PER_RUN
+    paths = _daily_document_paths()
+    try:
+        conn = connect(db_path, read_only=False)
+    except DatabaseLockedError:
+        locked = record_locked_run(now=now, logger=logger, **paths)
+        print(
+            "skipped: another writer held the database. Nothing was collected and nothing failed; "
+            "the next run will do the work (SPEC-024 FR-2)."
+        )
+        return daily_exit_code("locked", locked.alert_reason)
+
+    cache = WebBodyCache(BODY_CACHE_ROOT)
+    try:
+        repo = DuckDBRepository(conn)
+        sources = repo.list_web_sources()
+        if source_id:
+            sources = tuple(item for item in sources if item.source_id == source_id)
+            if not sources:
+                print(f"unknown source {source_id!r}", file=sys.stderr)
+                return EXIT_CONFIG
+        fetcher = BrowserFetcher(delay_s=effective_delay)
+        try:
+            run = run_daily(
+                sources,
+                fetcher,
+                repo,
+                cache,
+                now=now,
+                max_requests=budget,
+                listing_limit=DAILY_LISTING_LIMIT,
+                logger=logger,
+            )
+        except Exception as exc:  # noqa: BLE001 - FR-10 records an unexpected exception as a real error
+            # The alternative is a traceback in the task log and no health record: the failure would
+            # then be invisible to the alert, which is the one thing FR-10 exists to prevent.
+            log_event(
+                logger, logging.ERROR, "collect.run", error=type(exc).__name__, outcome="error"
+            )
+            failed = conclude_run(outcome="error", now=now, logger=logger, **paths)
+            print(f"daily collection failed: {type(exc).__name__}")
+            return daily_exit_code("error", failed.alert_reason)
+        conclusion = conclude_run(
+            outcome=run.outcome, now=now, zero_stored=run.zero_stored, logger=logger, **paths
+        )
+        print(render_daily_summary(run, repo.list_web_sources(), cache.versions()))
+        if conclusion.alert_reason is not None:
+            print(
+                f"ALERT {conclusion.alert_reason}: consecutive failures "
+                f"{conclusion.record.consecutive_failures}; see {DAILY_ALERTS_MD} and "
+                f"{DAILY_ALERT_MARKER}"
+            )
+        return daily_exit_code(run.outcome, conclusion.alert_reason)
+    finally:
+        conn.close()
+
+
 def _cmd_ingest_web(
     *,
     db_path: Path,
@@ -2277,6 +2418,7 @@ def _cmd_ingest_web(
     grace_stop: int = DEFAULT_GRACE_STOP,
     mechanism: str | None = None,
     refetch: bool = False,
+    daily: bool = False,
     log_dir: Path = Path("logs"),
     archive_list: Path = IMEDI_ARCHIVE_LIST_PATH,
 ) -> int:
@@ -2295,17 +2437,27 @@ def _cmd_ingest_web(
         bodies_limit: Maximum publications to request per source when back-filling bodies (a cached row
             does not spend the limit, so a re-run continues).
         backfill: Walk one outlet's own discovery mechanism back to ``start`` (SPEC-020 FR-8).
-        max_requests: Hard cap on requests for a ``backfill`` run (FR-10).
+        max_requests: Hard cap on requests for a ``backfill`` run (FR-10) or a ``daily`` run
+            (SPEC-024 FR-4).
         cursor_dir: Directory holding resumable backfill cursors.
         grace_stop: Consecutive old articles that end a ``backfill`` walk (SPEC-023 FR-3).
         mechanism: Explicit walk when an outlet has more than one (SPEC-023 FR-16).
         refetch: Replace cached bodies whose extractor version is not current (SPEC-023 FR-13).
+        daily: Run the scheduled daily collection instead of the manual ingest (SPEC-024).
         log_dir: Directory for the JSON log the walks write their ``ingest.*`` events to.
         archive_list: Saved Internet-Archive CDX list route A replays (SPEC-023 FR-17).
 
     Returns:
         Process exit code.
     """
+    if daily:
+        return _cmd_daily_web(
+            db_path=db_path,
+            source_id=source_id,
+            delay=delay,
+            max_requests=max_requests,
+            log_dir=log_dir,
+        )
     conn = connect(db_path, read_only=False)
     try:
         repo = DuckDBRepository(conn)
@@ -3237,6 +3389,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 grace_stop=args.grace_stop,
                 mechanism=args.mechanism,
                 refetch=args.refetch_bodies,
+                daily=args.daily,
                 log_dir=args.log_dir,
                 archive_list=args.archive_list,
             )

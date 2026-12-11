@@ -1,6 +1,6 @@
 # STATUS — GTAF
 
-Last updated: **2026-12-11 (G3 FAIL recorded as D-056; SPEC-022 A4 approved and being implemented; route A walking)**. The
+Last updated: **2026-12-12 (route A complete; SPEC-024 merged; A4 committed, awaiting the refit)**. The
 pilot-window fit completed cleanly on the third attempt — run `9997e97f…`, status **`ok`**, 1 h 54 min, `chunk_mean` +
 `balanced` under D-055 — over 2026-11-01 … 11-30: **13,105 stored, 12,829 with a body, all 12,829 modelled, 2,496
 outliers, 19.46 % overall**, so D-055's **> 27.5 % fallback is not triggered** and `chunk_mean` stands (worst outlet GPB
@@ -17,7 +17,9 @@ newest-first G3 sampler, exact within-outlet duplicates) are answered by **SPEC-
 2026-12-11**: clean the text before embedding and c-TF-IDF (title suffixes, hashtags/channel tags, HTML entities; bumps
 `chunker_version` so the vector cache misses), collapse exact within-outlet duplicates for the fit, raise the balanced
 cap to **2,000 per outlet** with `min_topic_size` **15**, and sample **2 representative + 5 random** headlines per topic
-with the outlet mix — **implementation in progress** on branch `spec-022-a4-cleaning`. **SPEC-022 Amendment A3 (the
+with the outlet mix. A4 is **implemented, tested (718 tests green) and committed** (`0fabd27`, completed 2026-12-12 on
+branch `spec-022-a4-cleaning`), and **not applied**: the refit, its 20-pair `WEB-TEXT-CLEANING.md` report and the second
+G3 sample wait for that branch to merge. **SPEC-022 Amendment A3 (the
 embedding cache and staged writes) is implemented, tested (677 tests green) and committed on branch
 `spec-022-embedding-cache`, deliberately unmerged**: route A is the single live-DB writer right now. **SPEC-022 Amendment
 A2 is applied (schema 21)**: a topic's size is its **assignments in the window** (`web_topics.n_publications`, 10,333 in
@@ -26,8 +28,22 @@ rebuilds the sample from a stored run read-only, so the pilot's figures were **r
 (verified against E10/E35: 10,333 = 12,829 − 2,496). Still open: **FR-17 is unmeasured** (`label_agreement` NULL —
 Gemini's free tier is exhausted and a 429 must not be retried, SPEC-005 FR-5); deferred to the next quota reset. **SPEC-023
 route A is implemented, tested and committed** (`f2baf2b`, migration `020` `discovery_source`, live DB migrated; 16 new
-tests) and **is running now** — a detached walk of Imedi's 2,199 archived ids at `--delay 2`, last seen at 1,250 requests
-with the cursor at position 1,245 of 2,199 and no stall or rate limit.
+tests) and **finished on 2026-12-11 23:30** — a detached walk of Imedi's 2,199 archived ids at `--delay 2`, 2,204 requests,
+cursor **`complete`** at 2,199 of 2,199, no stall and no rate limit. **SPEC-024 (daily web collection, FR-10.1 alerts)
+is merged into `report1-prep`** on the strength of that end; scheduling it is George's act, not the code's.
+
+Previous (2026-12-10, SPEC-024 implemented). George approved SPEC-024 on 2026-12-09
+with one addition — **FR-10.1**: an alert is *delivered*, by appending a block to [`ALERTS.md`](../ALERTS.md) at the
+repository root and by putting one banner line at the top of this file. Implemented on branch `spec-024-impl`, cut from
+`report1-prep`: `gtaf ingest-web --daily` (FR-1 bodies cached at discovery, including Imedi's cards; FR-2 a lock is exit
+0 with `collect.skipped_locked`; FR-3 catch-up by the listing and then the outlet's own walk, with a shortfall recorded
+rather than guessed; FR-4 one shared 800-request budget; FR-5 `collect.*` events; FR-8 the per-outlet summary; FR-9
+card→article bodies with an absent card counted as a hole; FR-10/FR-10.1 the health record and the delivered alert),
+`scripts/run_daily_web_collection.ps1`, and a **separate** `scripts/register_daily_web_task.ps1` (`-StartWhenAvailable`,
+`IgnoreNew`, 90-minute limit, no wake). **Nothing is scheduled and no Windows task was created or modified** —
+registering it is George's act, not the code's. 27 offline tests, all fixtures synthetic; gates green (ruff, mypy,
+pytest 665). Deviation recorded in the spec's Implementation Status: the catch-up walk runs under its own
+`data/backfill/daily/` cursors because SPEC-023's cursors are `complete` after the backfill to 2026-10-01.
 
 Previous (2026-12-09, D-053 the pilot window, D-054 route A, SPEC-024 revised). George fixed the reporting
 windows: the first deliverable is a **one-month pilot for 2026-11-01 … 2026-11-30**, and it is the **baseline
