@@ -7,6 +7,7 @@ from datetime import date
 from gtaf.domain.agenda import (
     COHERENCE_SAMPLE_TOPICS,
     HEADLINES_PER_TOPIC,
+    LARGEST_TOPIC_HEADLINES,
     CoherenceEntry,
     CoherenceHeadline,
 )
@@ -20,17 +21,21 @@ def entry(
     topic_id: int = 3,
     *,
     label: str | None = "საბინაო კრიზისი",
-    n_publications: int = 412,
+    n_assignments: int = 412,
+    n_fit_sample: int | None = 97,
     keywords: tuple[str, ...] = ("ბინა", "ქირა"),
     headlines: tuple[CoherenceHeadline, ...] = (),
+    headline_cap: int = HEADLINES_PER_TOPIC,
 ) -> CoherenceEntry:
     """Return one sample entry as the application hands it to the renderer."""
     return CoherenceEntry(
         topic_id=topic_id,
         label=label,
-        n_publications=n_publications,
+        n_assignments=n_assignments,
+        n_fit_sample=n_fit_sample,
         keywords=keywords,
         headlines=headlines,
+        headline_cap=headline_cap,
     )
 
 
@@ -59,7 +64,7 @@ def test_sample_names_the_run_and_keeps_g3_pending() -> None:
 
 
 def test_sample_shows_label_terms_and_headline_with_outlet_and_date() -> None:
-    """§10: each topic carries its label, its top terms and three dated, attributed headlines."""
+    """§10 + A1: each topic carries its label, its terms, both sizes and dated attributed headlines."""
     headlines = (
         CoherenceHeadline(date(2026, 11, 1), "imedi", "ქირა გაიზარდა"),
         CoherenceHeadline(date(2026, 10, 30), "rustavi2", "ბინების ფასები"),
@@ -67,11 +72,34 @@ def test_sample_shows_label_terms_and_headline_with_outlet_and_date() -> None:
     text = render((entry(headlines=headlines),))
     assert "## 1. საბინაო კრიზისი" in text, "largest topic first, numbered"
     assert "Topic id: 3" in text
-    assert "Publications: 412" in text
+    assert "Publications: 412 assigned in the window · 97 in the fit sample" in text
     assert "Top terms: ბინა, ქირა" in text
     assert "- 2026-11-01 · imedi · ქირა გაიზარდა" in text
     assert "- 2026-10-30 · rustavi2 · ბინების ფასები" in text
     assert f"up to {HEADLINES_PER_TOPIC}" in text
+
+
+def test_sample_says_the_two_counts_measure_different_things() -> None:
+    """A1: a reader must not take the fit-sample count for the topic's size in the window."""
+    text = render((entry(),))
+    assert "assigned in the window" in text
+    assert "the clustering itself saw" in text, "the header explains the second count"
+    assert "4,263" not in text
+
+
+def test_sample_marks_an_unrecorded_sample_size_rather_than_printing_zero() -> None:
+    """A1: a run that never recorded the sampled size says so; zero would be a claim (never guess)."""
+    text = render((entry(n_fit_sample=None),))
+    assert "fit sample not recorded" in text
+    assert "0 in the fit sample" not in text
+
+
+def test_sample_gives_the_largest_topic_a_larger_headline_block() -> None:
+    """A1: ten headlines for the largest topic, so a mixed catch-all can be judged (G3)."""
+    headlines = tuple(CoherenceHeadline(date(2026, 11, 1), "imedi", f"h{i}") for i in range(10))
+    text = render((entry(headlines=headlines, headline_cap=LARGEST_TOPIC_HEADLINES),))
+    assert f"up to {LARGEST_TOPIC_HEADLINES}" in text
+    assert LARGEST_TOPIC_HEADLINES == 10
 
 
 def test_sample_says_when_a_label_is_missing_rather_than_inventing_one() -> None:

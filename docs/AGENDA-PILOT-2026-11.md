@@ -54,7 +54,7 @@ failure, so it is the one to watch if the rule is ever revisited.
 16 topics, **short of the 20-topic G3 sample** — the run found fewer topics than `COHERENCE_SAMPLE_TOPICS`, and the
 coherence file says so in its own words rather than padding the sample.
 
-| | sample-based (`web_topics.n_publications`) | corpus (`publication_topics`) |
+| | fit sample (clustering input) | assignments in the window |
 |---|---:|---:|
 | assignments | 2,318 | **10,333** |
 | topics | 16 | 16 |
@@ -65,15 +65,16 @@ coherence file says so in its own words rather than padding the sample.
 The largest topic is **41 % of every assignment in the window** — a concentration George should weigh in G3, because
 one undifferentiated cluster can carry a figure without representing an agenda.
 
-### Defect found while verifying (not fixed)
+### Defect found while verifying — fixed 2026-12-11 (SPEC-022 A2)
 
-`web_topics.n_publications` records a topic's size **inside the balanced fit sample** (2,318 documents), not its size
-in the corpus (10,333 assignments). The coherence file therefore prints `Publications: 909` for the topic that
-actually holds 4,263 publications — a 4.7× understatement placed in front of the G3 reader, and the reason the two
-columns above disagree. Fix: the writer should count `publication_topics` for the run's method version and keep the
-sample size as a separate field (or, at minimum, relabel the line *"publications in the fit sample"*). It is an
-`application`/`presentation` change with a regression test and needs no new decision: SPEC-022 §6 already says one
-row per discovered topic, and a topic's size is a claim about the corpus.
+`web_topics.n_publications` recorded a topic's size **inside the balanced fit sample** (2,318 documents), not its
+size in the corpus (10,333 assignments), so the coherence file printed `Publications: 909` for the topic holding
+4,263 publications — a 4.7× understatement placed in front of the G3 reader. Amendment **A2** (`SPEC-022` §20,
+approved by George 2026-12-11) makes the assignment count the topic's size everywhere, keeps the sampled size
+beside it in a new `web_topics.n_fit_sample` column (migration `021`, schema 21), gives the largest topic ten
+headlines, and adds `gtaf agenda-coherence` so the sample can be rebuilt from a stored run with no refit. The
+stored pilot run was repaired from its own assignments and verified (10,333 = 12,829 − 2,496); the sample in
+[`WEB-TOPIC-COHERENCE.md`](WEB-TOPIC-COHERENCE.md) was regenerated that way — no model ran, no label was bought.
 
 ## 3. Labels and the second vendor
 
@@ -117,9 +118,13 @@ destroys up to two hours of deterministic work.
 
 ## 6. What is still outstanding
 
-- **G3** — George reads [`WEB-TOPIC-COHERENCE.md`](WEB-TOPIC-COHERENCE.md) (16 topics × top terms × 3 headlines, ka +
-  en) and records a verdict in `docs/steering/decisions.md`. Only then may a topic figure appear as a finding.
+- **G3** — George reads [`WEB-TOPIC-COHERENCE.md`](WEB-TOPIC-COHERENCE.md) (16 topics × top terms × headlines, ka
+  labels; ten headlines for the largest topic) and records a verdict in `docs/steering/decisions.md`. Only then may a
+  topic figure appear as a finding.
 - **FR-17's second-vendor agreement** — unmeasured; it needs a working second vendor (a reset Gemini quota or a paid
   one).
-- The `n_publications` count defect in §2.
+- ~~The `n_publications` count defect in §2~~ — fixed 2026-12-11 by SPEC-022 **A2**; the stored run is repaired and
+  the sample rebuilt without a refit.
+- The pilot's second defect — a fit writes nothing until the labels return (embedding cache + staged writes) —
+  recorded, not implemented.
 

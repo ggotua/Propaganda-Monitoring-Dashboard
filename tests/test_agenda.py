@@ -22,6 +22,7 @@ from gtaf.application.agenda import (
 from gtaf.domain.agenda import (
     COHERENCE_SAMPLE_TOPICS,
     HEADLINES_PER_TOPIC,
+    LARGEST_TOPIC_HEADLINES,
     MAX_LABEL_TERMS,
     MAX_OUTLIER_RATE,
     MIN_BODY_COVERAGE,
@@ -36,6 +37,7 @@ from gtaf.domain.agenda import (
     WebTopicAssignment,
     WebTopicSummary,
     apply_size_floor,
+    assignment_counts,
     balanced_cap,
     balanced_sample,
     body_coverage,
@@ -153,7 +155,7 @@ class FakeEngine:
         summary = WebTopicSummary(
             topic_id=1,
             keywords=("k1", "k2"),
-            n_publications=sum(1 for a in assignments if a.topic_id >= 0),
+            n_fit_sample=sum(1 for a in assignments if a.topic_id >= 0),
         )
         return assignments, (summary,)
 
@@ -339,8 +341,8 @@ def test_method_version_distinguishes_strategies() -> None:
 def test_size_floor_demotes_rather_than_deletes() -> None:
     """A 3-item cluster's members become outliers, so the outlier rate pays for them (E14-E16)."""
     summaries = (
-        WebTopicSummary(topic_id=1, keywords=("a",), n_publications=25),
-        WebTopicSummary(topic_id=2, keywords=("b",), n_publications=24),
+        WebTopicSummary(topic_id=1, keywords=("a",), n_fit_sample=25),
+        WebTopicSummary(topic_id=2, keywords=("b",), n_fit_sample=24),
     )
     assignments = (
         WebTopicAssignment(publication_id="a", topic_id=1),
@@ -555,15 +557,15 @@ def test_agreement_is_none_when_a_sampled_topic_lacks_a_validator_label() -> Non
 
 
 def test_coherence_sample_covers_the_largest_topics_with_three_headlines() -> None:
-    """E28-E29: largest topic first, at most three headlines each, newest first (FR-18)."""
+    """E28-E29: largest topic first, three headlines each (ten for the largest), newest first (FR-18)."""
     documents = [
         document(f"p{topic}-{i}", published_on=date(2026, 10, 1 + i))
-        for topic in (1, 2)
-        for i in range(4)
+        for topic, count in ((1, 4), (2, 5))
+        for i in range(count)
     ]
     summaries = (
-        WebTopicSummary(topic_id=1, keywords=("a",), n_publications=2),
-        WebTopicSummary(topic_id=2, keywords=("b",), n_publications=6),
+        WebTopicSummary(topic_id=1, keywords=("a",), n_fit_sample=2),
+        WebTopicSummary(topic_id=2, keywords=("b",), n_fit_sample=5),
     )
     assignments = tuple(
         WebTopicAssignment(publication_id=d.publication_id, topic_id=int(d.publication_id[1]))
@@ -571,28 +573,91 @@ def test_coherence_sample_covers_the_largest_topics_with_three_headlines() -> No
     )
     entries = coherence_entries(summaries, assignments, documents, {1: "one", 2: None})
     assert [entry.topic_id for entry in entries] == [2, 1], "largest topic first"
-    assert entries[0].n_publications == 6
+    assert entries[0].n_assignments == 5, "the window's assignments, counted from the corpus"
+    assert entries[0].n_fit_sample == 5, "and the sampled size the engine reported, beside it"
     assert entries[1].label == "one"
     assert entries[0].label is None
-    assert len(entries[0].headlines) == HEADLINES_PER_TOPIC
+    assert entries[0].headline_cap == LARGEST_TOPIC_HEADLINES, "the largest topic shows more"
+    assert len(entries[0].headlines) == 5, "all five of its headlines, under the cap"
+    assert entries[1].headline_cap == HEADLINES_PER_TOPIC
+    assert len(entries[1].headlines) == HEADLINES_PER_TOPIC, "four assignments, three shown"
     newest = entries[0].headlines[0]
-    assert newest.title == "title p2-3", "newest headline first"
+    assert newest.title == "title p2-4", "newest headline first"
     assert newest.source_id == "imedi", "the sample must name the outlet (§10)"
-    assert newest.published_on == date(2026, 10, 4), "the sample must date the headline (§10)"
+    assert newest.published_on == date(2026, 10, 5), "the sample must date the headline (§10)"
     assert len(coherence_entries(summaries, assignments, documents, {}, limit=1)) == 1
     assert COHERENCE_SAMPLE_TOPICS == 20
+
+
+def test_coherence_sample_ranks_and_sizes_by_the_corpus_not_by_the_fit_sample() -> None:
+    """A1: the G3 reader must see the window's topic, not the fraction of it the clustering saw.
+
+    The two counts describe the same topic and can differ by an order of magnitude under `balanced`,
+    which is exactly how a 4,263-publication topic was printed as 909.
+    """
+    documents = [document(f"big-{i}", published_on=date(2026, 10, 1 + i)) for i in range(9)] + [
+        document(f"small-{i}", published_on=date(2026, 10, 1 + i)) for i in range(3)
+    ]
+    summaries = (
+        WebTopicSummary(topic_id=1, keywords=("big",), n_fit_sample=2),
+        WebTopicSummary(topic_id=2, keywords=("small",), n_fit_sample=3),
+    )
+    assignments = tuple(
+        WebTopicAssignment(
+            publication_id=d.publication_id, topic_id=1 if d.publication_id.startswith("big") else 2
+        )
+        for d in documents
+    )
+    entries = coherence_entries(summaries, assignments, documents, {})
+    assert [entry.topic_id for entry in entries] == [1, 2], "ranked by the corpus, largest first"
+    assert (entries[0].n_assignments, entries[0].n_fit_sample) == (9, 2)
+    assert (entries[1].n_assignments, entries[1].n_fit_sample) == (3, 3)
+
+
+def test_coherence_sample_gives_the_largest_topic_ten_headlines() -> None:
+    """A1: the largest topic gets ten headlines, so a mixed catch-all can be seen as one (G3)."""
+    documents = [document(f"p{i}") for i in range(12)] + [document(f"q{i}") for i in range(5)]
+    summaries = (
+        WebTopicSummary(topic_id=1, keywords=("a",), n_fit_sample=12),
+        WebTopicSummary(topic_id=2, keywords=("b",), n_fit_sample=5),
+    )
+    assignments = tuple(
+        WebTopicAssignment(
+            publication_id=d.publication_id, topic_id=1 if d.publication_id[0] == "p" else 2
+        )
+        for d in documents
+    )
+    entries = coherence_entries(summaries, assignments, documents, {})
+    assert LARGEST_TOPIC_HEADLINES == 10
+    assert entries[0].headline_cap == LARGEST_TOPIC_HEADLINES
+    assert len(entries[0].headlines) == LARGEST_TOPIC_HEADLINES, "ten, not twelve"
+    assert entries[1].headline_cap == HEADLINES_PER_TOPIC
+    assert len(entries[1].headlines) == HEADLINES_PER_TOPIC
+
+
+def test_assignment_counts_exclude_outliers() -> None:
+    """E10/E35: the corpus size of a topic is its assignments, and -1 is nobody's topic."""
+    assignments = (
+        WebTopicAssignment(publication_id="p1", topic_id=4),
+        WebTopicAssignment(publication_id="p2", topic_id=4),
+        WebTopicAssignment(publication_id="p3", topic_id=-1),
+        WebTopicAssignment(publication_id="p4", topic_id=7),
+    )
+    assert assignment_counts(assignments) == {4: 2, 7: 1}
+    assert sum(assignment_counts(assignments).values()) == inlier_total(assignments)
 
 
 def test_coherence_sample_never_pads_a_short_run() -> None:
     """E28: fewer topics than the sample size means a shorter file, never an invented topic."""
     documents = [document("p1"), document("p2")]
-    summaries = (WebTopicSummary(topic_id=1, keywords=("a",), n_publications=2),)
+    summaries = (WebTopicSummary(topic_id=1, keywords=("a",), n_fit_sample=2),)
     assignments = (
         WebTopicAssignment(publication_id="p1", topic_id=1),
         WebTopicAssignment(publication_id="p2", topic_id=-1),
     )
     entries = coherence_entries(summaries, assignments, documents, {})
     assert len(entries) == 1
+    assert (entries[0].n_assignments, entries[0].n_fit_sample) == (1, 2)
     assert [h.title for h in entries[0].headlines] == ["title p1"], "no outlier headline"
 
 
@@ -683,6 +748,66 @@ def test_balanced_fit_runs_on_the_sample_and_assigns_the_whole_corpus() -> None:
     assert result.n_fit_sample == 4, "cap 2 per outlet across two outlets"
     assert len(engine.fit_calls[0]) == 4
     assert len(engine.assign_calls[0]) == 6
+
+
+def test_balanced_fit_stores_the_window_size_with_the_sample_size_beside_it() -> None:
+    """E10/E35 under `balanced`: a topic's stored size is its assignments, not what was clustered.
+
+    The pilot run stored the sample instead, so a topic holding 4,263 publications in the window was
+    printed as 909. Both numbers are kept, because they answer different questions.
+    """
+    stored = many_publications(9, source_id="imedi") + many_publications(3, source_id="tvpirveli")
+    repo = FakeRepo()
+    result = run_agenda(
+        FakeReader(stored),
+        bodies_for(stored),
+        FakeEngine(),
+        repo,
+        start=MONDAY,
+        end=MONDAY,
+        fit_sample_kind="balanced",
+        min_publications=3,
+        min_topic_size=1,
+    )
+    assert result.n_fit_sample == 7, (
+        "cap 4 for imedi across two outlets, plus all three of tvpirveli"
+    )
+    assert [row.n_publications for row in repo.topics] == [12], "every assignment in the window"
+    assert [row.n_fit_sample for row in repo.topics] == [7], "and the sample the fit saw"
+    assert sum(row.n_publications for row in repo.topics) == result.n_modelled - result.n_outliers
+
+
+def test_an_assignment_to_a_topic_without_a_summary_is_demoted_not_stored() -> None:
+    """A topic the engine never summarised cannot reach ``web_topics``; its members are outliers."""
+
+    class StrayTopicEngine(FakeEngine):
+        def assign(self, document_ids: list[str], texts: list[str]) -> Any:
+            """Put the last publication in a topic the fit never reported."""
+            self.assign_calls.append(list(document_ids))
+            return tuple(
+                WebTopicAssignment(
+                    publication_id=document_id,
+                    topic_id=99 if index == len(document_ids) - 1 else 1,
+                )
+                for index, document_id in enumerate(document_ids)
+            )
+
+    stored = many_publications(6)
+    repo = FakeRepo()
+    result = run_agenda(
+        FakeReader(stored),
+        bodies_for(stored),
+        StrayTopicEngine(),
+        repo,
+        start=MONDAY,
+        end=MONDAY,
+        fit_sample_kind="balanced",
+        min_publications=3,
+        min_topic_size=1,
+    )
+    assert [row.topic_id for row in repo.topics] == [1], "topic 99 has no summary and no row"
+    assert sum(row.n_publications for row in repo.topics) == result.n_modelled - result.n_outliers
+    assert result.n_outliers == 1, "the stray member is counted as unclassified, not hidden (E35)"
 
 
 def test_a_publication_without_a_body_is_counted_and_left_without_a_topic() -> None:

@@ -1,23 +1,26 @@
 # STATUS — GTAF
 
-Last updated: **2026-12-11 (the November pilot fit ran; route A implemented; G3 pending)**. The pilot-window fit
-completed cleanly on the third attempt — run `9997e97f…`, status **`ok`**, 1 h 54 min, `chunk_mean` + `balanced` under
-D-055 — over 2026-11-01 … 11-30: **13,105 stored, 12,829 with a body, all 12,829 modelled, 2,496 outliers,
-19.46 % overall**, so D-055's **> 27.5 % fallback is not triggered** and `chunk_mean` stands (worst outlet GPB 25.9 %,
-best POSTV 14.8 %; truncation share 0.0, duplicate rate 0.63 %, `reportable = true`). It found **16 topics, short of
-the 20-topic G3 sample**, and labelled them with DeepSeek for **USD 0.0024** after George raised this one run's cap to
-USD 50 (the FR-15 pre-flight priced 12,829 *calls*, USD 43.12, while a fit makes one call per topic). **G3 is
+Last updated: **2026-12-11 (pilot fit ran; SPEC-022 A2 fixed the topic sizes; route A implemented; G3 pending)**. The
+pilot-window fit completed cleanly on the third attempt — run `9997e97f…`, status **`ok`**, 1 h 54 min, `chunk_mean` +
+`balanced` under D-055 — over 2026-11-01 … 11-30: **13,105 stored, 12,829 with a body, all 12,829 modelled, 2,496
+outliers, 19.46 % overall**, so D-055's **> 27.5 % fallback is not triggered** and `chunk_mean` stands (worst outlet GPB
+25.9 %, best POSTV 14.8 %; truncation share 0.0, duplicate rate 0.63 %, `reportable = true`). It found **16 topics, short
+of the 20-topic G3 sample**, and labelled them with DeepSeek for **USD 0.0024** after George raised this one run's cap
+to USD 50 (the FR-15 pre-flight priced 12,829 *calls*, USD 43.12, while a fit makes one call per topic). **G3 is
 PENDING**: the sample is [`WEB-TOPIC-COHERENCE.md`](WEB-TOPIC-COHERENCE.md) and FR-19 still forbids presenting any
 topic figure as a finding; the run's full evidence, the two failed attempts and the proposals are in
-[`AGENDA-PILOT-2026-11.md`](AGENDA-PILOT-2026-11.md). Two defects surfaced with the evidence: `web_topics.n_publications`
-counts the topic's size **in the fit sample** (2,318) rather than in the corpus (**10,333** assignments, median 221.5,
-largest 41 % of all assignments), so the coherence file understates sizes ~4.7× for the G3 reader; and **no label was
-cross-validated** (FR-17 unmeasured, `label_agreement` NULL) because Gemini's free tier is exhausted and a 429 must not
-be retried (SPEC-005 FR-5). Both failed attempts lost a full fit at the label call — 2026-12-10 `QuotaExceededError`
-(96 min) and 2026-12-11 a console `KeyboardInterrupt` (46 min) — because the run writes nothing until labels return;
-the proposed fix is a disk cache of `chunk_mean` embeddings plus staged writes. **SPEC-023 route A is implemented,
-tested and committed** (`f2baf2b`, migration `020` `discovery_source`, schema **20**, live DB migrated; 16 new tests) with
-its archive list saved (2,199 ids) but **not yet run**.
+[`AGENDA-PILOT-2026-11.md`](AGENDA-PILOT-2026-11.md). **SPEC-022 Amendment A2 is approved by George (2026-12-11),
+implemented tests-first and applied (schema **21**)**: a topic's size is its **assignments in the window**
+(`web_topics.n_publications`, 10,333 in total, median 221.5, largest 4,263 = 41 %), with the fit-sample size beside it in
+the new `n_fit_sample` column; the largest topic prints **ten** headlines; `gtaf agenda-coherence` rebuilds the sample
+from a stored run read-only, so the pilot's numbers were **repaired and the sample regenerated with no refit and no
+label call** (repair verified against E10/E35: 10,333 = 12,829 − 2,496). Still open: **FR-17 is unmeasured**
+(`label_agreement` NULL — Gemini's free tier is exhausted and a 429 must not be retried, SPEC-005 FR-5), and both failed
+attempts lost a full fit at the label call (2026-12-10 `QuotaExceededError`, 96 min; 2026-12-11 console
+`KeyboardInterrupt`, 46 min) because the run writes nothing until labels return — the proposed fix is a disk cache of
+`chunk_mean` embeddings plus staged writes, **not yet implemented**. **SPEC-023 route A is implemented, tested and
+committed** (`f2baf2b`, migration `020` `discovery_source`, live DB migrated; 16 new tests) with its archive list saved
+(2,199 ids) but **not yet run**.
 
 Previous (2026-12-09, D-053 the pilot window, D-054 route A, SPEC-024 revised). George fixed the reporting
 windows: the first deliverable is a **one-month pilot for 2026-11-01 … 2026-11-30**, and it is the **baseline

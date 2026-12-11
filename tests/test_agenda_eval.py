@@ -125,8 +125,8 @@ def test_strategy_outcome_derives_the_outlier_rate_from_the_assignments() -> Non
         WebTopicAssignment(publication_id="d", topic_id=-1),
     )
     summaries = (
-        WebTopicSummary(topic_id=1, keywords=("k",), n_publications=2),
-        WebTopicSummary(topic_id=-1, keywords=(), n_publications=2),
+        WebTopicSummary(topic_id=1, keywords=("k",), n_fit_sample=2),
+        WebTopicSummary(topic_id=-1, keywords=(), n_fit_sample=2),
     )
     outcome = strategy_outcome("title_lead", assignments, summaries, wall_seconds=12.5)
     assert outcome.strategy == "title_lead"
@@ -140,9 +140,9 @@ def test_strategy_outcome_excludes_the_outlier_bucket_from_the_topic_figures() -
     """Counting ``-1`` as a topic would make every strategy look better than it is (E14)."""
     assignments = (WebTopicAssignment(publication_id="a", topic_id=1),)
     summaries = (
-        WebTopicSummary(topic_id=1, keywords=("k",), n_publications=30),
-        WebTopicSummary(topic_id=2, keywords=("k",), n_publications=40),
-        WebTopicSummary(topic_id=-1, keywords=(), n_publications=999),
+        WebTopicSummary(topic_id=1, keywords=("k",), n_fit_sample=30),
+        WebTopicSummary(topic_id=2, keywords=("k",), n_fit_sample=40),
+        WebTopicSummary(topic_id=-1, keywords=(), n_fit_sample=999),
     )
     outcome = strategy_outcome("chunk_mean", assignments, summaries, wall_seconds=1.0)
     assert outcome.n_topics == 2

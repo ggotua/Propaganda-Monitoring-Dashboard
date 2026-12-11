@@ -15,8 +15,11 @@ import duckdb
 
 from gtaf.domain.agenda import (
     AgendaRunInfo,
+    CoherenceHeadline,
     OutletCounts,
     RunMetrics,
+    StoredAgendaRun,
+    StoredWebTopic,
     WebPublication,
     WebTopicAssignment,
     WebTopicRow,
@@ -1755,8 +1758,9 @@ class DuckDBRepository:
             return 0
         self._conn.executemany(
             "INSERT INTO web_topics "
-            "(run_id, topic_id, label_ka, label_en, keywords, n_publications, method_version) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "(run_id, topic_id, label_ka, label_en, keywords, n_publications, n_fit_sample, "
+            " method_version) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 (
                     run_id,
@@ -1765,6 +1769,7 @@ class DuckDBRepository:
                     row.label_en,
                     list(row.keywords),
                     row.n_publications,
+                    row.n_fit_sample,
                     row.method_version,
                 )
                 for row in rows
@@ -1877,6 +1882,143 @@ class DuckDBRepository:
             [run_id],
         ).fetchall()
         return {_as_int(row[0]): (None if row[1] is None else str(row[1])) for row in rows}
+
+    def stored_agenda_run(self, run_id: str | None = None) -> StoredAgendaRun | None:
+        """Return one stored agenda run's identity and window, or None when it is absent (A1).
+
+        Args:
+            run_id: The run to read; None reads the newest run that has metrics and topics.
+
+        Returns:
+            The run's id, method version, window and topic count, or None.
+
+        Notes:
+            The method version is read from ``web_topics`` rather than from ``runs.params_json``: the
+            version is what a rebuilt sample must quote (G-6), and parsing JSON for it would be a
+            second definition.
+        """
+        query = (
+            "SELECT m.run_id, min(t.method_version), m.window_start, m.window_end,"
+            " count(DISTINCT t.topic_id) "
+            "  FROM web_topic_metrics m JOIN web_topics t ON t.run_id = m.run_id "
+        )
+        parameters: list[object] = []
+        if run_id is not None:
+            query += " WHERE m.run_id = ? "
+            parameters.append(run_id)
+        query += " GROUP BY m.run_id, m.window_start, m.window_end "
+        query += " ORDER BY m.window_end DESC, m.run_id DESC LIMIT 1"
+        rows = self._conn.execute(query, parameters).fetchall()
+        if not rows:
+            return None
+        row = rows[0]
+        return StoredAgendaRun(
+            run_id=str(row[0]),
+            method_version=str(row[1]),
+            window_start=row[2],
+            window_end=row[3],
+            n_topics=_as_int(row[4]),
+        )
+
+    def stored_web_topics(self, run_id: str) -> tuple[StoredWebTopic, ...]:
+        """Return a run's topics with their window size and their fit-sample size (SPEC-022 A1).
+
+        Args:
+            run_id: The run to read.
+
+        Returns:
+            One row per stored topic, ordered by topic id; empty when the run is unknown.
+
+        Notes:
+            ``n_assignments`` is counted from ``publication_topics`` joined to the run's window, not
+            copied from ``web_topics.n_publications``. That is deliberate: the pilot stored the fit
+            sample there, and a rebuild must not repeat a stored mistake (A1).
+        """
+        info = self.stored_agenda_run(run_id)
+        if info is None:
+            return ()
+        rows = self._conn.execute(
+            """
+            SELECT t.topic_id, t.label_ka, t.keywords, coalesce(c.n, 0), t.n_fit_sample
+              FROM web_topics t
+              LEFT JOIN (
+                    SELECT p.topic_id, count(*) AS n
+                      FROM publication_topics p
+                      JOIN publications pub ON pub.publication_id = p.publication_id
+                     WHERE p.method_version = ?
+                       AND pub.status = ?
+                       AND pub.published_at IS NOT NULL
+                       AND CAST(pub.published_at AS DATE) BETWEEN ? AND ?
+                     GROUP BY p.topic_id
+                   ) c ON c.topic_id = t.topic_id
+             WHERE t.run_id = ?
+             ORDER BY t.topic_id
+            """,
+            [
+                info.method_version,
+                PUBLICATION_ACTIVE_STATUS,
+                info.window_start,
+                info.window_end,
+                info.run_id,
+            ],
+        ).fetchall()
+        return tuple(
+            StoredWebTopic(
+                topic_id=_as_int(row[0]),
+                label=None if row[1] is None else str(row[1]),
+                keywords=tuple(str(term) for term in row[2] or ()),
+                n_assignments=_as_int(row[3]),
+                n_fit_sample=None if row[4] is None else _as_int(row[4]),
+            )
+            for row in rows
+        )
+
+    def stored_topic_headlines(
+        self, run_id: str, *, limit_per_topic: int
+    ) -> dict[int, tuple[CoherenceHeadline, ...]]:
+        """Return each topic's example headlines from the stored assignments (SPEC-022 A1).
+
+        Args:
+            run_id: The run whose window and method version the headlines are read in.
+            limit_per_topic: Headlines kept per topic, newest first.
+
+        Returns:
+            ``topic_id -> headlines``; topics with no dated headline are absent.
+
+        Notes:
+            The window comes from ``web_topic_metrics`` and the method version from ``web_topics``, so
+            an older run's sample describes its own corpus rather than the current generation's.
+        """
+        info = self.stored_agenda_run(run_id)
+        if info is None:
+            return {}
+        rows = self._conn.execute(
+            """
+            SELECT p.topic_id, CAST(pub.published_at AS DATE), pub.source_id, pub.title
+              FROM publication_topics p
+              JOIN publications pub ON pub.publication_id = p.publication_id
+             WHERE p.method_version = ?
+               AND pub.status = ?
+               AND pub.published_at IS NOT NULL
+               AND CAST(pub.published_at AS DATE) BETWEEN ? AND ?
+             ORDER BY p.topic_id, pub.published_at DESC, pub.source_id, pub.title
+            """,
+            [info.method_version, PUBLICATION_ACTIVE_STATUS, info.window_start, info.window_end],
+        ).fetchall()
+        headlines: dict[int, list[CoherenceHeadline]] = {}
+        for row in rows:
+            topic_id = _as_int(row[0])
+            bucket = headlines.setdefault(topic_id, [])
+            if len(bucket) >= limit_per_topic:
+                continue
+            bucket.append(
+                CoherenceHeadline(
+                    published_on=row[1],
+                    source_id=str(row[2]),
+                    title=str(row[3]),
+                )
+            )
+        return {topic_id: tuple(found) for topic_id, found in headlines.items()}
 
     def list_publication_topics(self) -> tuple[tuple[str, int], ...]:
         """Return ``(publication_id, topic_id)`` for every publication that carries a topic."""

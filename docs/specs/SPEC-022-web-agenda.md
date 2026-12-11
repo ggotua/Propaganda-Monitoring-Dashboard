@@ -687,12 +687,14 @@ owes a verdict.** Over 2026-11-01 … 11-30 it modelled **12,829** publications 
 D-055's pre-registered **27.5 %**, so the fallback to `title_lead` + `balanced` is **not triggered** and the settled
 pair stands (worst outlet GPB 25.9 %). It found **16 topics, fewer than `COHERENCE_SAMPLE_TOPICS = 20`**, which the
 coherence file states rather than pads; labels came from DeepSeek for USD 0.0024. FR-19 binds: the sample in
-`docs/WEB-TOPIC-COHERENCE.md` is a proposal until G3 is recorded. Two defects the run exposed are recorded, not fixed:
-`web_topics.n_publications` counts a topic's members in the **balanced fit sample** (2,318 in total) instead of its
-corpus assignments (**10,333**, median 221.5, largest 41 % of all assignments), so the coherence file understates sizes
-for the reader who judges it; and every failed attempt before this one lost a complete fit at the label call because
-the run writes nothing until labels return. Full evidence, the failure records and the proposed embedding cache:
-[`../AGENDA-PILOT-2026-11.md`](../AGENDA-PILOT-2026-11.md).
+`docs/WEB-TOPIC-COHERENCE.md` is a proposal until G3 is recorded. One defect the run exposed is **fixed** the same
+day by amendment **A2** (§20): `web_topics.n_publications` had recorded a topic's size in the **balanced fit
+sample** (2,318 in total) instead of its corpus assignments (**10,333**, median 221.5, largest 41 % of all
+assignments), so the coherence file understated every size; the stored run was repaired (10,333 = 12,829 − 2,496),
+the sample was rebuilt from it without a refit (`gtaf agenda-coherence`), and the largest topic now prints ten
+headlines. The second defect remains open, recorded and not fixed: every failed attempt before this one lost a
+complete fit at the label call because the run writes nothing until labels return. Full evidence, the failure
+records and the proposed embedding cache: [`../AGENDA-PILOT-2026-11.md`](../AGENDA-PILOT-2026-11.md).
 
 
 
@@ -746,4 +748,72 @@ no-body count. (The other 21 are client-rendered weather stubs and two deleted-s
 
 - It does not change `MIN_BODY_COVERAGE`, `MIN_PUBLICATIONS`, `MAX_OUTLIER_RATE` or any §5 threshold.
 - It does not delete the 91 rows, and it does not re-walk Imedi. No new walk runs without George's word.
+
+## 20. Amendment A2 (2026-12-11, George's decision) — a topic's size is its assignments in the window
+
+**Status: approved by George, 2026-12-11.** Implemented tests-first against migration `021`.
+
+Recorded after the pilot fit (`9997e97fc4354177b63af627dfec6cca`). It amends §6 (`web_topics`), §10 (the G3 sample)
+and FR-18's headline count. It changes **no** threshold in §5, and it changes no fitting parameter: the model that
+produced the pilot is the model this sample describes.
+
+### A2.1 The finding
+
+The pilot's topics were written with the size of the **balanced fit sample**, not the topic's size in the window:
+
+| | stored (`web_topics.n_publications`) | assignments in the window (`publication_topics`) |
+|---|---:|---:|
+| all topics | 2,318 | **10,333** |
+| median topic | 64.5 | **221.5** |
+| largest topic | 909 | **4,263** |
+
+The 2,318 is the number of publications the clustering actually read; the 10,333 is what the run then assigned.
+G3 asks whether a topic is a subject, and a reader cannot answer that from a number that is 4.7× too small —
+the largest topic looked like 7 % of the corpus when it was 41 %, which is precisely the concentration the
+verdict has to weigh. The second topic was understated 7.6× (282 vs 2,155). E10/E35 already required
+`sum(n_publications) == n_modelled - n_outliers`; the writer met it only because the pilot's earlier tests fitted
+`pooled` corpora where the sample *is* the corpus.
+
+### A2.2 The rule
+
+- **FR-A2.1 (size means assignments).** `web_topics.n_publications` SHALL count the run's assignments to that
+  topic over the whole window (`publication_topics` for the run's `method_version`, joined to the run's window
+  and `status = 'active'`), outliers excluded. The engine's cluster size is never written there.
+- **FR-A2.2 (the sampled size is kept beside it).** `web_topics` gains a nullable `n_fit_sample`
+  (migration `021_web_topic_fit_sample.sql`, schema **20 → 21**) recording how many of those publications the
+  clustering saw. `NULL` means *not recorded*, never zero. Rows written before 021 are backfilled from their
+  old `n_publications` value by the migration; the pilot run's own `n_publications` was repaired from its stored
+  assignments in the same step, and the repair is verified against E10/E35 (10,333 = 12,829 − 2,496).
+- **FR-A2.3 (one definition, everywhere).** Every reader — the coherence sample, `gtaf agenda`'s summary, any
+  report line — sizes a topic from `domain.agenda.assignment_counts`. The engine's `WebTopicSummary` field is
+  renamed `n_fit_sample` so the sample count cannot be mistaken for a corpus count again.
+- **FR-A2.4 (the largest topic is shown in more detail).** The sample's first (largest) topic SHALL print up to
+  `LARGEST_TOPIC_HEADLINES = 10` headlines and its top terms; the remaining topics keep
+  `HEADLINES_PER_TOPIC = 3`. Three headlines cannot separate a subject from a catch-all that happens to hold two
+  fifths of the corpus.
+- **FR-A2.5 (rebuild without refitting).** `gtaf agenda-coherence [--run <id>] [--out <path>]` SHALL rebuild the
+  sample from a stored run, read-only: no model, no provider call, no run row. A presentation fix must not cost
+  two hours and a label call to see. The rebuild counts sizes from the stored assignments, so a run whose
+  `n_publications` was written under the old rule still prints the window's real counts.
+
+### A2.3 Acceptance tests (written before implementation)
+
+- `test_balanced_fit_stores_the_window_size_with_the_sample_size_beside_it` — a `balanced` run with a binding
+  cap stores the corpus size and the sampled size separately, and `sum(n_publications) == n_modelled − n_outliers`.
+- `test_coherence_sample_ranks_and_sizes_by_the_corpus_not_by_the_fit_sample` — ranking and both counts come from
+  the assignments, not from the engine's summary.
+- `test_coherence_sample_gives_the_largest_topic_ten_headlines` — ten for the largest topic, three for the rest.
+- `test_assignment_counts_exclude_outliers` — `-1` is nobody's topic and never inflates a size.
+- `tests/test_agenda_regen.py` — a rebuild from a stored run reproduces sizes, ordering, labels, headline caps and
+  the newest-first order without a fit; an unknown run id is a `LookupError`, not an empty sample.
+- `tests/test_migrations.py` — the chain reaches 21 and a second run applies nothing.
+
+### A2.4 What this amendment does NOT do
+
+- It does not refit the pilot, change `EMBED_STRATEGY`, `FIT_SAMPLE`, `chunk_mean`, `min_topic_size` or any
+  threshold in §5: the stored clustering is the one George judges at G3.
+- It does not make G3 pass, or any verdict. The sample still says `G3 status: PENDING`.
+- It does not resolve the pilot's second recorded defect (a fit writes nothing until the labels return). The
+  embedding cache and staged writes are a separate amendment.
+
 

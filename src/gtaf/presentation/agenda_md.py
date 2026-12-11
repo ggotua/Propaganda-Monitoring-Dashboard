@@ -3,6 +3,10 @@
 The file is the artefact George reads to decide whether the fitted topics are subjects rather than
 templates. It holds no figure of its own: every number in it comes from the run it describes, and the
 verdict line is fixed text because the verdict is George's to record, not the pipeline's.
+
+Since SPEC-022 A1 a topic is sized by its **assignments in the window**, with the fit-sample count
+printed beside it: a `balanced` fit clusters a sample of the window, so the cluster size the engine
+reports is a fraction of the topic and must never be read as the topic's size.
 """
 
 from __future__ import annotations
@@ -10,10 +14,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from datetime import date
 
-from gtaf.domain.agenda import COHERENCE_SAMPLE_TOPICS, HEADLINES_PER_TOPIC, CoherenceEntry
+from gtaf.domain.agenda import COHERENCE_SAMPLE_TOPICS, CoherenceEntry
 
 NO_LABEL = "(no label — the labeller returned none; the keywords stand)"
 """What the sample prints instead of a name when labelling failed (FR-16, never a keyword guess)."""
+
+NO_SAMPLE_SIZE = "(fit sample not recorded)"
+"""What a topic prints when the run stored no sampled size; zero would be a claim (never guess)."""
 
 
 def render_coherence_markdown(
@@ -62,6 +69,10 @@ def render_coherence_markdown(
             else f"- Sample: {covered} topic(s), largest first (target {COHERENCE_SAMPLE_TOPICS})"
         ),
         "",
+        "Sizes: the first count is what the topic holds across the window; the second is how many of those",
+        "publications the clustering itself saw. A topic can be far larger than the part that was clustered,",
+        "so a figure that counts only the sample understates the topic it names.",
+        "",
         "## G3 status: PENDING",
         "",
         "George's verdict has not been recorded in `docs/steering/decisions.md`, so to a reader of this",
@@ -84,14 +95,19 @@ def render_coherence_markdown(
 
     for index, entry in enumerate(entries, start=1):
         name = entry.label or NO_LABEL
+        sample_size = (
+            NO_SAMPLE_SIZE
+            if entry.n_fit_sample is None
+            else f"{entry.n_fit_sample:,} in the fit sample"
+        )
         lines += [
             f"## {index}. {name}",
             "",
             f"- Topic id: {entry.topic_id}",
-            f"- Publications: {entry.n_publications}",
+            f"- Publications: {entry.n_assignments:,} assigned in the window · {sample_size}",
             f"- Top terms: {', '.join(entry.keywords) if entry.keywords else '(none)'}",
             "",
-            f"Example headlines (up to {HEADLINES_PER_TOPIC}, newest first):",
+            f"Example headlines (up to {entry.headline_cap}, newest first):",
             "",
         ]
         if entry.headlines:

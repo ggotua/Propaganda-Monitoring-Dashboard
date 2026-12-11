@@ -154,7 +154,7 @@ class WebTopicsEngine:
                 WebTopicSummary(
                     topic_id=summary.topic_id,
                     keywords=tuple(summary.keywords),
-                    n_publications=summary.n_segments,
+                    n_fit_sample=summary.n_segments,
                 )
                 for summary in summaries
                 if summary.topic_id != OUTLIER_TOPIC_ID

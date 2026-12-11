@@ -44,6 +44,13 @@ COHERENCE_SAMPLE_TOPICS = 20
 HEADLINES_PER_TOPIC = 3
 """Example headlines printed per sampled topic (FR-18, §10)."""
 
+LARGEST_TOPIC_HEADLINES = 10
+"""Example headlines for the sample's first (largest) topic (SPEC-022 A1, G3).
+
+Three headlines cannot distinguish a subject from a catch-all mixing several: the pilot's largest topic
+held 4,263 of 10,333 assignments, so it is shown with ten headlines and its top terms.
+"""
+
 MIN_LABEL_VALIDATION_SAMPLE = 10
 """Topics a second vendor must re-label before an agreement figure may be recorded (§10)."""
 
@@ -138,12 +145,14 @@ class WebTopicSummary:
     Attributes:
         topic_id: Topic identifier.
         keywords: Top terms, in rank order.
-        n_publications: Publications the engine put in the cluster.
+        n_fit_sample: Publications the engine put in the cluster *in the fit sample*. Under
+            ``balanced`` this is not the topic's size in the window, which is why
+            :class:`WebTopicRow` carries both numbers (SPEC-022 A1).
     """
 
     topic_id: int
     keywords: tuple[str, ...]
-    n_publications: int
+    n_fit_sample: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,7 +164,10 @@ class WebTopicRow:
         label_ka: Georgian label, or None when the reply was unusable (FR-16).
         label_en: English label, or None.
         keywords: Top terms stored with the topic.
-        n_publications: Publications assigned.
+        n_publications: Publications assigned to the topic in the window (E10/E35): the topic's real
+            size, counted from the assignments rather than from the fit sample.
+        n_fit_sample: Publications the clustering actually saw for this topic, or None when the run did
+            not record it.
         method_version: Method and version (D-009).
     """
 
@@ -164,6 +176,7 @@ class WebTopicRow:
     label_en: str | None
     keywords: tuple[str, ...]
     n_publications: int
+    n_fit_sample: int | None
     method_version: str
 
 
@@ -547,6 +560,28 @@ def inlier_total(assignments: Sequence[WebTopicAssignment]) -> int:
     return sum(1 for a in assignments if a.topic_id != OUTLIER_TOPIC_ID)
 
 
+def assignment_counts(assignments: Sequence[WebTopicAssignment]) -> dict[int, int]:
+    """Return ``topic_id -> publications assigned`` over the window, outliers excluded (E10/E35).
+
+    Args:
+        assignments: Every assignment the fit produced, outliers included.
+
+    Returns:
+        One entry per topic that carries at least one assignment.
+
+    Notes:
+        This is the only definition of a topic's size a reader may be shown (SPEC-022 A1). It counts
+        the *window's* assignments, so a `balanced` fit — which clusters a sample and then assigns the
+        whole corpus — reports the corpus, not the sample.
+    """
+    counts: dict[int, int] = {}
+    for assignment in assignments:
+        if assignment.topic_id == OUTLIER_TOPIC_ID:
+            continue
+        counts[assignment.topic_id] = counts.get(assignment.topic_id, 0) + 1
+    return counts
+
+
 def duplicate_rate(publications: Sequence[WebPublication]) -> float:
     """Return the cross-outlet duplication rate (FR-10).
 
@@ -822,7 +857,7 @@ def apply_size_floor(
         run's outlier rate must say so. Silently dropping those assignments would flatter the outlier
         rate by exactly the size of the coincidence clusters.
     """
-    kept = {s.topic_id for s in summaries if is_topic(s.n_publications, minimum=minimum)}
+    kept = {s.topic_id for s in summaries if is_topic(s.n_fit_sample, minimum=minimum)}
     kept_summaries = tuple(s for s in summaries if s.topic_id in kept)
     demoted = tuple(
         WebTopicAssignment(
@@ -899,21 +934,65 @@ class CoherenceHeadline:
 
 @dataclass(frozen=True, slots=True)
 class CoherenceEntry:
-    """One topic of the G3 coherence sample (FR-18).
+    """One topic of the G3 coherence sample (FR-18, SPEC-022 A1).
 
     Attributes:
         topic_id: Topic.
         label: Georgian label, when the labeller returned one.
-        n_publications: Publications assigned to the topic.
+        n_assignments: Publications assigned to the topic across the window (E10/E35) — the topic's
+            size, and what ranks it.
+        n_fit_sample: Publications the clustering saw for this topic, or None when unrecorded.
         keywords: Top terms quoted from the engine.
         headlines: Example headlines, newest first, each with its outlet and date.
+        headline_cap: How many headlines this entry was allowed to show.
     """
 
     topic_id: int
     label: str | None
-    n_publications: int
+    n_assignments: int
+    n_fit_sample: int | None
     keywords: tuple[str, ...]
     headlines: tuple[CoherenceHeadline, ...]
+    headline_cap: int
+
+
+@dataclass(frozen=True, slots=True)
+class StoredAgendaRun:
+    """One stored agenda run, as the coherence rebuild reads it (SPEC-022 A1).
+
+    Attributes:
+        run_id: The run.
+        method_version: Method and strategy the fit recorded (G-6).
+        window_start: First day of the fitted window.
+        window_end: Last day, inclusive.
+        n_topics: Topics the run stored.
+    """
+
+    run_id: str
+    method_version: str
+    window_start: date
+    window_end: date
+    n_topics: int
+
+
+@dataclass(frozen=True, slots=True)
+class StoredWebTopic:
+    """A topic as a stored run records it, for rebuilding the sample without a refit (A1).
+
+    Attributes:
+        topic_id: Topic.
+        label: Georgian label, or None.
+        keywords: Top terms as stored.
+        n_assignments: Assigned publications counted from the stored assignments, not from
+            ``web_topics.n_publications``.
+        n_fit_sample: Sampled size as stored, or None.
+    """
+
+    topic_id: int
+    label: str | None
+    keywords: tuple[str, ...]
+    n_assignments: int
+    n_fit_sample: int | None
 
 
 def topic_label_prompt(keywords: Sequence[str], headlines: Sequence[str]) -> str:
@@ -1005,6 +1084,50 @@ def label_agreement(
     return agree / len(compared)
 
 
+def _headline_cap(rank: int) -> int:
+    """Return how many headlines the topic at ``rank`` (0 = largest) may show (A1)."""
+    return LARGEST_TOPIC_HEADLINES if rank == 0 else HEADLINES_PER_TOPIC
+
+
+def coherence_entries_from_rows(
+    topics: Sequence[StoredWebTopic],
+    headlines: Mapping[int, Sequence[CoherenceHeadline]],
+    *,
+    limit: int = COHERENCE_SAMPLE_TOPICS,
+) -> tuple[CoherenceEntry, ...]:
+    """Return the largest topics with example headlines, from rows a caller already has (A1).
+
+    Args:
+        topics: One row per topic, ``n_assignments`` counted from the window's assignments.
+        headlines: ``topic_id -> headlines``, newest first.
+        limit: Topics to cover; fewer are returned when the run has fewer topics (E28).
+
+    Returns:
+        Entries, largest topic first by ``n_assignments``, the first with
+        :data:`LARGEST_TOPIC_HEADLINES` headlines and the rest with :data:`HEADLINES_PER_TOPIC`.
+
+    Notes:
+        This is the single place the sample is assembled, so a rebuilt sample and a fresh fit cannot
+        disagree about ordering, sizing or headline caps.
+    """
+    entries: list[CoherenceEntry] = []
+    ordered = sorted(topics, key=lambda t: (-t.n_assignments, t.topic_id))[:limit]
+    for rank, topic in enumerate(ordered):
+        cap = _headline_cap(rank)
+        entries.append(
+            CoherenceEntry(
+                topic_id=topic.topic_id,
+                label=topic.label,
+                n_assignments=topic.n_assignments,
+                n_fit_sample=topic.n_fit_sample,
+                keywords=topic.keywords,
+                headlines=tuple(headlines.get(topic.topic_id, ()))[:cap],
+                headline_cap=cap,
+            )
+        )
+    return tuple(entries)
+
+
 def coherence_entries(
     summaries: Sequence[WebTopicSummary],
     assignments: Sequence[WebTopicAssignment],
@@ -1013,22 +1136,26 @@ def coherence_entries(
     *,
     limit: int = COHERENCE_SAMPLE_TOPICS,
 ) -> tuple[CoherenceEntry, ...]:
-    """Return the largest topics with example headlines for the G3 sample (FR-18).
+    """Return the largest topics with example headlines for the G3 sample (FR-18, A1).
 
     Args:
         summaries: The topics that survived the size floor.
-        assignments: The fit's assignments.
+        assignments: The fit's assignments over the whole window.
         documents: The publications assigned.
         labels: ``topic_id -> Georgian label``.
         limit: Topics to cover; fewer are returned when the run has fewer topics (E28).
 
     Returns:
-        Entries, largest topic first, each with at most :data:`HEADLINES_PER_TOPIC` headlines.
+        Entries, largest topic first, each with its window size and its fit-sample size.
 
     Notes:
+        The size is counted from ``assignments`` (E10/E35), never taken from the engine's summary: the
+        summary describes the fit sample, which under `balanced` is a fraction of the window.
+
         A run with fewer topics than ``limit`` still produces a sample and reports the shortfall; the
         file is never padded with invented topics.
     """
+    counts = assignment_counts(assignments)
     by_id = {d.publication_id: d for d in documents}
     headlines: dict[int, list[CoherenceHeadline]] = {}
     for assignment in assignments:
@@ -1044,20 +1171,16 @@ def coherence_entries(
                 title=document.title,
             )
         )
-    entries: list[CoherenceEntry] = []
-    for summary in sorted(summaries, key=lambda s: (-s.n_publications, s.topic_id))[:limit]:
-        picked = sorted(
-            headlines.get(summary.topic_id, []),
-            key=lambda h: (h.published_on, h.source_id, h.title),
-            reverse=True,
+    for found in headlines.values():
+        found.sort(key=lambda h: (h.published_on, h.source_id, h.title), reverse=True)
+    rows = tuple(
+        StoredWebTopic(
+            topic_id=summary.topic_id,
+            label=labels.get(summary.topic_id),
+            keywords=summary.keywords,
+            n_assignments=counts.get(summary.topic_id, 0),
+            n_fit_sample=summary.n_fit_sample,
         )
-        entries.append(
-            CoherenceEntry(
-                topic_id=summary.topic_id,
-                label=labels.get(summary.topic_id),
-                n_publications=summary.n_publications,
-                keywords=summary.keywords,
-                headlines=tuple(picked[:HEADLINES_PER_TOPIC]),
-            )
-        )
-    return tuple(entries)
+        for summary in summaries
+    )
+    return coherence_entries_from_rows(rows, headlines, limit=limit)

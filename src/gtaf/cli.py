@@ -36,6 +36,7 @@ from gtaf.application.agenda import (
     InsufficientPublicationsError,
     NotReportableError,
     agenda_shares,
+    coherence_from_store,
     run_agenda,
 )
 from gtaf.application.backfill import (
@@ -607,6 +608,21 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     agenda_shares.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
     agenda_shares.add_argument("--week", required=True, help="any day of the week (ISO date)")
+
+    agenda_coherence = sub.add_parser(
+        "agenda-coherence",
+        help="rebuild the G3 coherence sample from a stored run, with no refit (SPEC-022 A1)",
+    )
+    agenda_coherence.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
+    agenda_coherence.add_argument(
+        "--run", default=None, help="the stored agenda run to rebuild (default: the newest)"
+    )
+    agenda_coherence.add_argument(
+        "--out",
+        type=Path,
+        default=Path("docs/WEB-TOPIC-COHERENCE.md"),
+        help="where to write the sample (FR-18)",
+    )
 
     return parser
 
@@ -3030,6 +3046,48 @@ def _cmd_agenda_shares(*, db_path: Path, week: str) -> int:
     return EXIT_OK
 
 
+def _cmd_agenda_coherence(*, db_path: Path, run_id: str | None, out: Path) -> int:
+    """Rebuild the G3 coherence sample from a stored run and write it (SPEC-022 A1, read-only).
+
+    Args:
+        db_path: Database file, opened read-only: a rebuild never writes the corpus.
+        run_id: The run to rebuild, or None for the newest stored run.
+        out: Destination file for the sample.
+
+    Returns:
+        Process exit code: ``2`` when no such run is stored.
+
+    Notes:
+        The command exists so a presentation fix costs nothing: re-running the pilot fit would cost
+        two hours and a provider call, and the run already stored everything the sample needs.
+    """
+    conn = open_database(db_path, read_only=True)
+    try:
+        repo = DuckDBRepository(conn)
+        sample = coherence_from_store(repo, run_id=run_id)
+    except LookupError as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_CONFIG
+    finally:
+        conn.close()
+
+    _write_coherence_sample(
+        out,
+        sample.entries,
+        run_id=sample.run_id,
+        method_version=sample.method_version,
+        window_start=sample.window_start,
+        window_end=sample.window_end,
+        n_topics=sample.n_topics,
+    )
+    counted = sum(entry.n_assignments for entry in sample.entries)
+    print(
+        f"rebuilt from the stored run, no fit and no label call: {counted} assignment(s) counted "
+        "over the window"
+    )
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI.
 
@@ -3117,6 +3175,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         if args.command == "agenda-shares":
             return _cmd_agenda_shares(db_path=args.db, week=args.week)
+        if args.command == "agenda-coherence":
+            return _cmd_agenda_coherence(db_path=args.db, run_id=args.run, out=args.out)
         if args.command == "review-web":
             return _cmd_review_web(
                 db_path=args.db,

@@ -32,24 +32,30 @@ from typing import Protocol
 from gtaf.domain.agenda import (
     COHERENCE_SAMPLE_TOPICS,
     HEADLINES_PER_TOPIC,
+    LARGEST_TOPIC_HEADLINES,
     MAX_LABEL_TERMS,
     MIN_LABEL_VALIDATION_SAMPLE,
     MIN_PUBLICATIONS,
     MIN_TOPIC_SIZE_WEB,
     AgendaRunInfo,
     CoherenceEntry,
+    CoherenceHeadline,
     OutletCounts,
     RunMetrics,
     ShareRow,
+    StoredAgendaRun,
+    StoredWebTopic,
     TopicDocument,
     WebPublication,
     WebTopicAssignment,
     WebTopicRow,
     WebTopicSummary,
     apply_size_floor,
+    assignment_counts,
     body_coverage,
     build_topic_text,
     coherence_entries,
+    coherence_entries_from_rows,
     duplicate_rate,
     fit_sample,
     is_reportable,
@@ -477,6 +483,7 @@ def run_agenda(
                 [texts[document.publication_id] for document in documents],
             )
         topics, assignments = apply_size_floor(summaries, assignments, minimum=min_topic_size)
+        counts = assignment_counts(assignments)
 
         headlines = _headlines_by_topic(assignments, documents)
         labels = _labels_for(topics, headlines, labeller)
@@ -486,8 +493,8 @@ def run_agenda(
         sampled_topics: tuple[int, ...] = ()
         if labeller is not None and validator is not None and topics:
             sampled_topics = tuple(
-                summary.topic_id
-                for summary in sorted(topics, key=lambda s: s.n_publications, reverse=True)[
+                topic_id
+                for topic_id, _ in sorted(counts.items(), key=lambda item: (-item[1], item[0]))[
                     :MIN_LABEL_VALIDATION_SAMPLE
                 ]
             )
@@ -546,7 +553,8 @@ def run_agenda(
                     label_ka=labels[summary.topic_id][0],
                     label_en=labels[summary.topic_id][1],
                     keywords=summary.keywords,
-                    n_publications=summary.n_publications,
+                    n_publications=counts[summary.topic_id],
+                    n_fit_sample=summary.n_fit_sample,
                     method_version=version,
                 )
                 for summary in topics
@@ -680,4 +688,89 @@ def agenda_shares(
         unlabelled_topics=tuple(
             sorted(topic_id for topic_id in printed if not labels.get(topic_id))
         ),
+    )
+
+
+class CoherenceStore(Protocol):
+    """The read-only slice of the repository the sample rebuild needs (A1)."""
+
+    def stored_agenda_run(self, run_id: str | None = None) -> StoredAgendaRun | None:
+        """Return the named run (or the newest), or None when no agenda run is stored."""
+        ...
+
+    def stored_web_topics(self, run_id: str) -> tuple[StoredWebTopic, ...]:
+        """Return the run's topics, each with its window size and its fit-sample size."""
+        ...
+
+    def stored_topic_headlines(
+        self, run_id: str, *, limit_per_topic: int
+    ) -> dict[int, tuple[CoherenceHeadline, ...]]:
+        """Return ``topic_id -> headlines``, newest first, at most ``limit_per_topic`` each."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class StoredCoherence:
+    """A coherence sample rebuilt from a stored run, with no refit (SPEC-022 A1).
+
+    Attributes:
+        run_id: The run the sample describes.
+        method_version: Method and strategy recorded on that run (G-6).
+        window_start: First day of the fitted window.
+        window_end: Last day, inclusive.
+        n_topics: Topics the run stored, so a short sample is visible as a shortfall.
+        entries: The sample, largest topic first.
+    """
+
+    run_id: str
+    method_version: str
+    window_start: date
+    window_end: date
+    n_topics: int
+    entries: tuple[CoherenceEntry, ...]
+
+
+def coherence_from_store(
+    store: CoherenceStore,
+    *,
+    run_id: str | None = None,
+    limit: int = COHERENCE_SAMPLE_TOPICS,
+) -> StoredCoherence:
+    """Rebuild the G3 coherence sample from a stored run without fitting anything (SPEC-022 A1).
+
+    Args:
+        store: Read-only access to the run, its topics and its assignments.
+        run_id: The run to rebuild; None reads the newest stored agenda run.
+        limit: Topics to cover (FR-18's twenty).
+
+    Returns:
+        The sample, with both sizes per topic and the same headline caps a fresh fit would give.
+
+    Raises:
+        LookupError: When no agenda run is stored, or the named one does not exist.
+
+    Notes:
+        Exists because a fit costs hours and its labels cost a provider call: correcting how a figure
+        is presented must not require re-running the model (the pilot fit took 114 minutes). The
+        sizes come from the stored assignments, so a run whose ``n_publications`` was written from
+        the fit sample still prints the window's real counts.
+    """
+    info = store.stored_agenda_run(run_id)
+    if info is None:
+        raise LookupError(
+            f"run {run_id} is not a stored agenda run"
+            if run_id
+            else "no agenda run is stored; run `gtaf agenda` first"
+        )
+    topics = store.stored_web_topics(info.run_id)
+    headlines = store.stored_topic_headlines(
+        info.run_id, limit_per_topic=max(LARGEST_TOPIC_HEADLINES, HEADLINES_PER_TOPIC)
+    )
+    return StoredCoherence(
+        run_id=info.run_id,
+        method_version=info.method_version,
+        window_start=info.window_start,
+        window_end=info.window_end,
+        n_topics=info.n_topics,
+        entries=coherence_entries_from_rows(topics, headlines, limit=limit),
     )
