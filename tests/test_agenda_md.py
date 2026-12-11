@@ -5,13 +5,14 @@ from __future__ import annotations
 from datetime import date
 
 from gtaf.domain.agenda import (
+    COHERENCE_HEADLINES_PER_TOPIC,
     COHERENCE_SAMPLE_TOPICS,
-    HEADLINES_PER_TOPIC,
-    LARGEST_TOPIC_HEADLINES,
+    RANDOM_HEADLINES_PER_TOPIC,
+    REPRESENTATIVE_PER_TOPIC,
     CoherenceEntry,
     CoherenceHeadline,
 )
-from gtaf.presentation.agenda_md import NO_LABEL, render_coherence_markdown
+from gtaf.presentation.agenda_md import NO_LABEL, NO_OUTLET_MIX, render_coherence_markdown
 
 WINDOW_START = date(2026, 10, 26)
 WINDOW_END = date(2026, 11, 1)
@@ -25,7 +26,8 @@ def entry(
     n_fit_sample: int | None = 97,
     keywords: tuple[str, ...] = ("ბინა", "ქირა"),
     headlines: tuple[CoherenceHeadline, ...] = (),
-    headline_cap: int = HEADLINES_PER_TOPIC,
+    headline_cap: int = COHERENCE_HEADLINES_PER_TOPIC,
+    outlet_mix: tuple[tuple[str, int], ...] = (),
 ) -> CoherenceEntry:
     """Return one sample entry as the application hands it to the renderer."""
     return CoherenceEntry(
@@ -36,10 +38,13 @@ def entry(
         keywords=keywords,
         headlines=headlines,
         headline_cap=headline_cap,
+        outlet_mix=outlet_mix,
     )
 
 
-def render(entries: tuple[CoherenceEntry, ...], *, n_topics: int = 5) -> str:
+def render(
+    entries: tuple[CoherenceEntry, ...], *, n_topics: int = 5, verdict: str | None = None
+) -> str:
     """Render the sample with the fixed run header."""
     return render_coherence_markdown(
         entries,
@@ -49,6 +54,7 @@ def render(entries: tuple[CoherenceEntry, ...], *, n_topics: int = 5) -> str:
         window_end=WINDOW_END,
         n_topics=n_topics,
         generated_on=date(2026, 11, 2),
+        verdict=verdict,
     )
 
 
@@ -74,9 +80,11 @@ def test_sample_shows_label_terms_and_headline_with_outlet_and_date() -> None:
     assert "Topic id: 3" in text
     assert "Publications: 412 assigned in the window · 97 in the fit sample" in text
     assert "Top terms: ბინა, ქირა" in text
-    assert "- 2026-11-01 · imedi · ქირა გაიზარდა" in text
-    assert "- 2026-10-30 · rustavi2 · ბინების ფასები" in text
-    assert f"up to {HEADLINES_PER_TOPIC}" in text
+    assert "- [newest] 2026-11-01 · imedi · ქირა გაიზარდა" in text
+    assert "- [newest] 2026-10-30 · rustavi2 · ბინების ფასები" in text
+    assert f"up to {COHERENCE_HEADLINES_PER_TOPIC}" in text
+    assert f"{REPRESENTATIVE_PER_TOPIC} representative" in text
+    assert f"{RANDOM_HEADLINES_PER_TOPIC} random" in text
 
 
 def test_sample_says_the_two_counts_measure_different_things() -> None:
@@ -94,12 +102,35 @@ def test_sample_marks_an_unrecorded_sample_size_rather_than_printing_zero() -> N
     assert "0 in the fit sample" not in text
 
 
-def test_sample_gives_the_largest_topic_a_larger_headline_block() -> None:
-    """A1: ten headlines for the largest topic, so a mixed catch-all can be judged (G3)."""
-    headlines = tuple(CoherenceHeadline(date(2026, 11, 1), "imedi", f"h{i}") for i in range(10))
-    text = render((entry(headlines=headlines, headline_cap=LARGEST_TOPIC_HEADLINES),))
-    assert f"up to {LARGEST_TOPIC_HEADLINES}" in text
-    assert LARGEST_TOPIC_HEADLINES == 10
+def test_sample_marks_each_headline_as_representative_or_random() -> None:
+    """A4: a reader must be able to tell a typical document from a random one (FR-A4.6)."""
+    headlines = (
+        CoherenceHeadline(date(2026, 11, 1), "imedi", "h1", "representative"),
+        CoherenceHeadline(date(2026, 10, 2), "gpb", "h2", "random"),
+    )
+    text = render((entry(headlines=headlines),))
+    assert "- [representative] 2026-11-01 · imedi · h1" in text
+    assert "- [random] 2026-10-02 · gpb · h2" in text
+
+
+def test_sample_reports_the_outlet_mix_of_the_whole_topic() -> None:
+    """A4: a topic one outlet dominates is visible without reading its headlines (FR-A4.6)."""
+    text = render((entry(outlet_mix=(("imedi", 300), ("gpb", 112))),))
+    assert "Outlet mix (412 assigned): imedi 300 (73%), gpb 112 (27%)" in text
+
+
+def test_sample_says_when_the_outlet_mix_was_not_counted() -> None:
+    """A4: a rebuild has no per-outlet counts and says so instead of printing zero (never guess)."""
+    text = render((entry(),))
+    assert NO_OUTLET_MIX in text
+
+
+def test_a_recorded_verdict_is_printed_verbatim_instead_of_pending() -> None:
+    """FR-19: the verdict is George's, quoted from decisions.md; the file never implies a pass."""
+    text = render((entry(),), verdict="FAIL — recorded by George as D-056 (2026-12-11)")
+    assert "G3 status: RECORDED" in text
+    assert "D-056" in text
+    assert "G3 status: PENDING" not in text
 
 
 def test_sample_says_when_a_label_is_missing_rather_than_inventing_one() -> None:

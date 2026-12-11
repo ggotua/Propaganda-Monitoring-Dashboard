@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from gtaf.application.agenda import coherence_from_store
-from gtaf.domain.agenda import HEADLINES_PER_TOPIC, LARGEST_TOPIC_HEADLINES, WebTopicAssignment
+from gtaf.domain.agenda import COHERENCE_HEADLINES_PER_TOPIC, WebTopicAssignment
 from gtaf.infrastructure.db import connect
 from gtaf.infrastructure.repository import DuckDBRepository
 
@@ -115,10 +115,10 @@ def test_rebuilt_sample_counts_the_window_and_the_sample_beside_each_other(
     assert small.label is None, "a NULL label stays NULL, never a keyword guess (FR-16)"
 
 
-def test_rebuilt_sample_keeps_the_headline_caps_and_the_newest_first_order(
+def test_rebuilt_sample_caps_every_topic_at_seven_and_marks_newest(
     initialized_db: Path,
 ) -> None:
-    """A1: the largest topic keeps ten headlines after a rebuild, the rest three, newest first."""
+    """A4: a rebuild has no vectors, so every topic shows seven newest headlines marked *newest* (FR-A4.7)."""
     conn = connect(initialized_db)
     try:
         repo = DuckDBRepository(conn)
@@ -128,17 +128,22 @@ def test_rebuilt_sample_keeps_the_headline_caps_and_the_newest_first_order(
         conn.close()
 
     big, small = sample.entries
-    assert big.headline_cap == LARGEST_TOPIC_HEADLINES
-    assert len(big.headlines) == LARGEST_TOPIC_HEADLINES
+    assert big.headline_cap == COHERENCE_HEADLINES_PER_TOPIC == 7
+    assert len(big.headlines) == COHERENCE_HEADLINES_PER_TOPIC
+    assert all(headline.kind == "newest" for headline in big.headlines), (
+        "a rebuild cannot judge representativeness and must not pretend to"
+    )
     assert big.headlines[0].published_on == WINDOW_START + timedelta(days=11), "newest first"
     assert big.headlines[0].source_id == "imedi"
     assert big.headlines[0].title == "headline big-11"
-    assert small.headline_cap == HEADLINES_PER_TOPIC
+    assert big.outlet_mix == (), "no per-outlet counts from a rebuild, and the file says so"
+    assert small.headline_cap == COHERENCE_HEADLINES_PER_TOPIC
     assert [h.title for h in small.headlines] == [
         "headline small-03",
         "headline small-02",
         "headline small-01",
-    ]
+        "headline small-00",
+    ], "four members, four headlines: A4's cap is seven"
 
 
 def test_rebuilt_sample_can_name_an_older_run(initialized_db: Path) -> None:
