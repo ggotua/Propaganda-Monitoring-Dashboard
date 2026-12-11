@@ -1,0 +1,5 @@
+Rules for long-running jobs:
+- Never use Start-Sleep, wait loops or repeated polling. Never run the same command more than twice in a row.
+- Launch long jobs (fits, walks, body passes, measurements) detached, report the PID and one check command, then end the task.
+- The user tells you when to continue; then check once and proceed.
+- Never read .env files. Never set a .status file to approved.
