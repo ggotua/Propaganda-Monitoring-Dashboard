@@ -1,7 +1,7 @@
 # STATUS — GTAF
 
 Last updated: **2026-12-11 (the November pilot fit ran; route A implemented; G3 pending)**. The pilot-window fit
-completed cleanly on the sixth attempt — run `9997e97f…`, status **`ok`**, 1 h 54 min, `chunk_mean` + `balanced` under
+completed cleanly on the third attempt — run `9997e97f…`, status **`ok`**, 1 h 54 min, `chunk_mean` + `balanced` under
 D-055 — over 2026-11-01 … 11-30: **13,105 stored, 12,829 with a body, all 12,829 modelled, 2,496 outliers,
 19.46 % overall**, so D-055's **> 27.5 % fallback is not triggered** and `chunk_mean` stands (worst outlet GPB 25.9 %,
 best POSTV 14.8 %; truncation share 0.0, duplicate rate 0.63 %, `reportable = true`). It found **16 topics, short of
