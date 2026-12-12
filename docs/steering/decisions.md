@@ -2509,3 +2509,40 @@ Consequences: the pilot fit is `chunk_mean` + `balanced`, `a5-v3`, window 2026-1
 its cold run re-embeds every publication under `chunker_version` 5. `docs/WEB-TOPIC-COHERENCE.md` is regenerated from
 that fit with the ≥ 90 %-one-outlet count and list, and FR-19 still keeps every topic figure out of reports until
 George records G3 — his verdict is the next entry, not this one.
+
+## D-059: G3 PASS on the A5 pilot fit — the pilot's topics are subjects, with recorded limits
+
+Status: **Recorded by George, 2026-12-12.** The verdict on run `8585f1fb18ae44a5b64c442bdea3a0e7` (window
+2026-11-01 … 2026-11-30, `chunk_mean` + `balanced` under A5, `a5-v3`, chunker 5, 122 topics, 8,500 assigned
+publications). It replaces the pending state of that run and says nothing about any later fit.
+
+Verdict: **PASS.** 20 of 20 sampled topics are *coherent subject*; none is *template/mixed* and none is
+*incoherent*. No topic of the run carries 90 % or more of its publications from one outlet (0 of 122, D-057's
+count). The defect D-058 diagnosed — GPB's section labels surviving into the clusters — is gone under the measured
+per-outlet cleaning of D-057, so the pilot corpus measures subjects rather than outlets' furniture.
+
+Recorded limits, which every figure from this run must carry:
+
+- **Only the 20 largest topics were judged** — 4,102 of 8,500 assigned publications (48.3 %). The remaining 102
+  topics (4,398 assignments) were not read, and no claim is made about them.
+- **The outlier share is 33.7 %** — a third of the window's publications fall to the outlier bucket and carry no
+  topic. That is a property of the fit, not of the sample, and the hierarchy step inherits it.
+- **No label has been generated** — `label_ka` is `NULL` for all 122 topics, so every heading in the G3 file reads
+  "no label". Labels are checked separately before any report prints them (FR-16 keeps a keyword guess out of the
+  heading).
+- **The sample was rebuilt, not re-fitted** — after the fit's own document write was refused, the sample was
+  rebuilt from the stored run (`gtaf agenda-coherence --run 8585f1fb…`, SPEC-022 A5.7) with the run's own stored
+  vectors judging representatives, so it is the sample the fit would have written.
+
+Merge candidates George hands to the hierarchy step (his, not the agent's): topics **1 and 4** (the Ponichala event
+and the condolences that followed it) and topics **10 and 17** (police/crime). They are candidates for the theme
+level, not merges performed in the topics.
+
+Rejected: none — the verdict is a pass, and a conditional verdict (named topics excluded) would have required a
+topic whose figures are not published; the run has none.
+
+Consequences: FR-19 is satisfied for this run — its topic figures may be cited, each with the limits above, and
+the exclusion list is empty because the verdict is a pass and not a conditional. `docs/WEB-TOPIC-COHERENCE.md`
+prints the verdict in place of the pending notice, quoted from `G3_VERDICTS_BY_RUN_PREFIX`
+(`src/gtaf/domain/agenda.py`), so a regeneration cannot silently drop it. The next steps are DeepSeek labels for
+the 122 topics and the hierarchy merge to roughly 20-30 themes; both are proposed to George, neither is run.

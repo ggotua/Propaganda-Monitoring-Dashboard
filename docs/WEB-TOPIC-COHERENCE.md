@@ -18,12 +18,12 @@ stored vector for this run's text rule. The pipeline never presents a newest-fir
 
 - Representatives: judged from the run's stored vectors (`sentence-transformers/paraphrase-multilingual-mpnet-base-v2`, chunker 5) for all 20 sampled topic(s); no topic falls back to newest-first.
 
-## G3 status: PENDING
+## G3 status: RECORDED
 
-George's verdict has not been recorded in `docs/steering/decisions.md`, so to a reader of this
-file the sample below is a proposal, not a result. Until the verdict is recorded, FR-19 forbids
-presenting any topic figure as a finding in a report; the figures stay internally available and
-carry the statement that G3 is pending.
+- Verdict: **PASS — recorded by George as D-059 (2026-12-12): 20 of 20 sampled topics *coherent subject*, none *template/mixed*; 0 of 122 topics carry 90 % or more from one outlet. The recorded limits — the 20 largest topics only (4,102 of 8,500 assignments), a 33.7 % outlier share and no labels yet — are in `docs/steering/decisions.md` with the merge candidates handed to the hierarchy step**
+
+The verdict is George's, quoted from `docs/steering/decisions.md`; the agent writes the sample and
+the numbers, never the verdict. It applies to this run and to no other.
 
 Per topic, the verdict is one of *coherent subject*, *template/mixed*, *incoherent*. For the whole
 run it is **G3 pass** (the subject-looking majority carries the figures), **G3 conditional** (named

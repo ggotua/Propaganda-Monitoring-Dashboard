@@ -2212,6 +2212,12 @@ def coherence_entries(
 
 G3_VERDICTS_BY_RUN_PREFIX: Mapping[str, str] = {
     "9997e97f": "FAIL — recorded by George as D-056 (2026-12-11); no topic figure from this run is published",
+    "8585f1fb": (
+        "PASS — recorded by George as D-059 (2026-12-12): 20 of 20 sampled topics *coherent subject*, none "
+        "*template/mixed*; 0 of 122 topics carry 90 % or more from one outlet. The recorded limits — the 20 "
+        "largest topics only (4,102 of 8,500 assignments), a 33.7 % outlier share and no labels yet — are in "
+        "`docs/steering/decisions.md` with the merge candidates handed to the hierarchy step"
+    ),
 }
 """G3 verdicts George has recorded, keyed by a prefix of the run id they judge (FR-18, FR-19).
 

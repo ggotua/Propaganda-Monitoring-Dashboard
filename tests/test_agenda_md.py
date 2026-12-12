@@ -14,6 +14,7 @@ from gtaf.domain.agenda import (
     CoherenceHeadline,
     HeadlineProvenance,
     OutletDominance,
+    recorded_g3_verdict,
 )
 from gtaf.presentation.agenda_md import (
     NO_DOMINANCE,
@@ -148,6 +149,20 @@ def test_a_recorded_verdict_is_printed_verbatim_instead_of_pending() -> None:
     assert "G3 status: RECORDED" in text
     assert "D-056" in text
     assert "G3 status: PENDING" not in text
+
+
+def test_the_pilot_runs_verdict_is_read_from_the_recorded_table() -> None:
+    """FR-19 + D-059: George's pass is in the code, so regenerating the sample cannot revert it to pending."""
+    verdict = recorded_g3_verdict("8585f1fb18ae44a5b64c442bdea3a0e7")
+    assert verdict is not None
+    assert verdict.startswith("PASS")
+    assert "D-059" in verdict
+    text = render((entry(),), verdict=verdict)
+    assert "G3 status: RECORDED" in text
+    assert "PASS" in text
+    assert recorded_g3_verdict("00000000000000000000000000000000") is None, (
+        "a later fit stays pending"
+    )
 
 
 def test_sample_says_when_a_label_is_missing_rather_than_inventing_one() -> None:
