@@ -32,7 +32,7 @@ from gtaf.infrastructure.topics_bertopic import DEFAULT_MODEL, BertopicEngine
 DEFAULT_EMBEDDING_WINDOW = 512
 """Fallback window in tokens when the encoder reports none. Written to every run, never assumed."""
 
-CHUNKER_VERSION = 4
+CHUNKER_VERSION = 5
 """Version of the text-preparation and windowing rule in :meth:`WebTopicsEngine._mean_embeddings`.
 
 Bump it whenever the split, the averaging **or the text the split runs on** changes: the cached vectors then stop
@@ -40,7 +40,9 @@ being valid for the new rule, and a stale cache must not be mistaken for a fit o
 Version 2 is A4's cleaning — a vector computed from a title still carrying `| Rustavi2` is a vector of a document
 this method no longer reads. Version 3 is A5's boilerplate strip — a vector of a text that still carries an
 outlet's section label is a vector of the outlet's furniture (SPEC-022 A5, FR-A5.4). Version 4 is §A5.5's date-stamp
-removal: the same article now embeds without the byline clock it used to carry.
+removal: the same article now embeds without the byline clock it used to carry. Version 5 adds GPB's numeric stamp
+(`10:51, 01.11.2026`, `a5-v3`), so a vector of a body that still began with it describes text this rule no longer
+feeds the model.
 """
 
 

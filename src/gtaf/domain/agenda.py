@@ -42,7 +42,7 @@ of the corpus (D-056). An outlet below the ceiling contributes all of its window
 always meant to mean at this corpus size.
 """
 
-TEXT_CLEANING_VERSION = "a5-v2"
+TEXT_CLEANING_VERSION = "a5-v3"
 """Version of the text rule in :func:`clean_web_text` and :func:`detect_outlet_boilerplate` (SPEC-022 A4/A5).
 
 `method_version` keeps §5's format, so the text rule — not the model, the strategy or the clustering — is what
@@ -50,7 +50,9 @@ changed; this string and the cache's ``chunker_version`` are how a reader tells 
 A4 (`a4-v1`) removed the outlet's own furniture by name; A5 (`a5-v1`) also removed the phrases the *window* measures
 as one outlet's furniture, which is the only way a label no one wrote down can be caught. `a5-v2` is George's review
 of that list (§A5.5): a date stamp is removed by its own pattern rather than as a measured single token, so imedi's
-`ნოემბერი 2026,` goes in every window instead of only where the 20 % floor happens to catch it.
+`ნოემბერი 2026,` goes in every window instead of only where the 20 % floor happens to catch it. `a5-v3` adds the
+second stamp shape George approved — GPB's `10:51, 01.11.2026` — as its own pattern for the same reason: it is
+furniture by shape, and a window that measured it as tokens would only catch the dates the window contained.
 """
 
 BOILERPLATE_MIN_OUTLET_SHARE = 0.20
@@ -113,6 +115,14 @@ TITLE_LEAD_CHARS = 1200
 
 COHERENCE_SAMPLE_TOPICS = 20
 """Topics the G3 coherence sample must cover (FR-18)."""
+
+SINGLE_OUTLET_SHARE = 0.90
+"""Share of a topic's assignments one outlet must hold for the topic to count as single-outlet (D-057).
+
+This is a *diagnostic*, not a gate: a topic held by one outlet is a candidate for the cleaning defect D-058
+diagnosed (an outlet's furniture clustering with itself), and equally often a subject only that outlet covered. The
+figure is reported beside the G3 sample so the next review reads the same arithmetic; it decides nothing.
+"""
 
 HEADLINES_PER_TOPIC = 3
 """Example headlines quoted to the labeller (FR-15, §10)."""
@@ -561,6 +571,19 @@ followed by a clock time at the top of the page is furniture. `უკან` is 
 follows it, so the word itself is never deleted from prose.
 """
 
+NUMERIC_DATE_STAMP_PATTERN = re.compile(
+    r"(?<!\d)\d{1,2}:\d{2}\s*,\s*\d{1,2}\.\d{1,2}\.\d{4}(?!\d)",
+)
+"""GPB's byline stamp: `10:51, 01.11.2026` (SPEC-022 §A5.5, `a5-v3`, George's approval).
+
+The same reasoning as :data:`DATE_STAMP_PATTERN`, for the outlet that writes its byline numerically: the clock time
+is what anchors it, so a dotted date the story is about (`01.11.2026`) is left alone, and so is a bare time. Both
+edges are guarded on digits, so a stamp glued to a longer figure (`110:51`, `…20265`) is not half-deleted.
+"""
+
+DATE_STAMP_PATTERNS = (DATE_STAMP_PATTERN, NUMERIC_DATE_STAMP_PATTERN)
+"""Every byline stamp shape the cleaner removes, in no significant order — the earliest match wins."""
+
 
 @dataclass(frozen=True, slots=True)
 class CleanedText:
@@ -671,14 +694,17 @@ def _strip_date_stamps(text: str) -> tuple[str, tuple[str, ...]]:
     Notes:
         A stamp is furniture on every article of the outlet that prints it, so it is removed by its shape rather than
         by a measured token list: the list would only catch the month a window happens to cover, while the pattern
-        catches every month of every window. Only the shape in :data:`DATE_STAMP_PATTERN` is cut — a date the story
-        is about carries no clock time and stays.
+        catches every month of every window. Every shape in :data:`DATE_STAMP_PATTERNS` is tried and the **earliest**
+        match is cut first, so a page carrying two kinds of stamp loses them in reading order and the recorded list
+        stays a transcript of the text. Only the shapes are cut — a date the story is about carries no clock time and
+        stays.
     """
     removed: list[str] = []
     while True:
-        match = DATE_STAMP_PATTERN.search(text)
-        if match is None:
+        found = [match for pattern in DATE_STAMP_PATTERNS if (match := pattern.search(text))]
+        if not found:
             break
+        match = min(found, key=lambda candidate: candidate.start())
         removed.append(match.group(0))
         text = f"{text[: match.start()]} {text[match.end() :]}".strip()
         text = " ".join(text.split())
@@ -1531,6 +1557,78 @@ def outlet_counts(
         )
         for source_id, n_stored in sorted(stored.items())
     )
+
+
+@dataclass(frozen=True, slots=True)
+class OutletDominance:
+    """One topic's outlet mix reduced to its largest outlet (SPEC-022 §10, D-057).
+
+    Attributes:
+        topic_id: Topic.
+        outlet: Outlet holding the most of the topic's assignments.
+        n_outlet: Publications that outlet contributed to the topic.
+        n_assigned: Publications assigned to the topic across the window.
+    """
+
+    topic_id: int
+    outlet: str
+    n_outlet: int
+    n_assigned: int
+
+    @property
+    def share(self) -> float:
+        """Return the largest outlet's share of the topic, or 0.0 for an empty topic."""
+        return self.n_outlet / self.n_assigned if self.n_assigned else 0.0
+
+    @property
+    def single_outlet(self) -> bool:
+        """Return True when one outlet holds at least :data:`SINGLE_OUTLET_SHARE` of the topic."""
+        return self.n_assigned > 0 and self.share >= SINGLE_OUTLET_SHARE
+
+
+def outlet_dominance(
+    assignments: Sequence[WebTopicAssignment],
+    documents: Sequence[TopicDocument],
+) -> tuple[OutletDominance, ...]:
+    """Return each topic's largest outlet and its share, largest share first (D-057).
+
+    Args:
+        assignments: The run's assignments over the window (outliers included; they are skipped).
+        documents: The assigned publications, the only source of an outlet.
+
+    Returns:
+        One row per topic with at least one assignment, ordered by share descending, then size, then topic id.
+
+    Notes:
+        The count is over the *window*, not the fit sample, so a `balanced` fit's sample cannot make a topic look
+        narrower than it is. A publication the caller has no document for is skipped rather than attributed to a
+        guessed outlet. The rows are a diagnostic for the G3 review (D-057), never a filter: no topic is dropped or
+        relabelled because one outlet holds it, and the caller reads
+        :attr:`OutletDominance.single_outlet` to count the ones that are single-outlet.
+    """
+    source_of = {document.publication_id: document.source_id for document in documents}
+    mixes: dict[int, dict[str, int]] = {}
+    for assignment in assignments:
+        if assignment.topic_id == OUTLIER_TOPIC_ID:
+            continue
+        source_id = source_of.get(assignment.publication_id)
+        if source_id is None:
+            continue
+        counts = mixes.setdefault(assignment.topic_id, {})
+        counts[source_id] = counts.get(source_id, 0) + 1
+    rows: list[OutletDominance] = []
+    for topic_id, counts in mixes.items():
+        outlet, n_outlet = min(counts.items(), key=lambda item: (-item[1], item[0]))
+        rows.append(
+            OutletDominance(
+                topic_id=topic_id,
+                outlet=outlet,
+                n_outlet=n_outlet,
+                n_assigned=sum(counts.values()),
+            )
+        )
+    rows.sort(key=lambda row: (-row.share, -row.n_assigned, row.topic_id))
+    return tuple(rows)
 
 
 @dataclass(frozen=True, slots=True)

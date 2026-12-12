@@ -125,7 +125,9 @@ from gtaf.domain.agenda import (
     EMBED_STRATEGIES,
     FIT_SAMPLES,
     MIN_TOPIC_SIZE_WEB,
+    SINGLE_OUTLET_SHARE,
     CoherenceEntry,
+    OutletDominance,
     recorded_g3_verdict,
 )
 from gtaf.domain.agenda import MIN_BODY_COVERAGE as MIN_AGENDA_BODY_COVERAGE
@@ -3086,6 +3088,7 @@ def _cmd_agenda(
         window_start=result.window_start,
         window_end=result.window_end,
         n_topics=result.n_topics,
+        dominance=result.dominance,
     )
     return _print_agenda_result(result)
 
@@ -3099,6 +3102,7 @@ def _write_coherence_sample(
     window_start: date,
     window_end: date,
     n_topics: int,
+    dominance: tuple[OutletDominance, ...] | None = None,
 ) -> None:
     """Write the G3 coherence sample and say where it went (FR-18).
 
@@ -3110,6 +3114,7 @@ def _write_coherence_sample(
         window_start: First day of the fitted window.
         window_end: Last day, inclusive.
         n_topics: Topics the run discovered.
+        dominance: Each topic's largest outlet and its share (D-057), or None for a rebuild that cannot count it.
 
     Notes:
         Writing after the run succeeded means a failed fit leaves the previous sample in place rather than
@@ -3127,6 +3132,7 @@ def _write_coherence_sample(
             n_topics=n_topics,
             generated_on=date.today(),
             verdict=recorded_g3_verdict(run_id),
+            dominance=dominance,
         ),
         encoding="utf-8",
     )
@@ -3181,6 +3187,12 @@ def _print_agenda_result(result: AgendaResult) -> int:
     print(
         f"boilerplate list frozen: {result.boilerplate_file} (sha256 {result.boilerplate_sha256})"
     )
+    if result.dominance:
+        single = sum(1 for row in result.dominance if row.single_outlet)
+        print(
+            f"single-outlet topics: {single} of {len(result.dominance)} carry "
+            f"≥{SINGLE_OUTLET_SHARE:.0%} from one outlet (D-057; listed in the coherence sample)"
+        )
     if result.label_agreement is not None:
         print(
             f"label agreement between vendors: {result.label_agreement:.0%} over "

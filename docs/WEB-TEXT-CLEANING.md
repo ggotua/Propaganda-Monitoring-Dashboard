@@ -4,7 +4,7 @@ Generated 2026-12-12 by `gtaf agenda-cleaning` from stored publications, read-on
 model was loaded and no provider was called.
 
 - Window: 2026-11-01 … 2026-11-30
-- Cleaning rule: `a5-v2` (outlet title suffixes, hashtags/channel tags, HTML entities,
+- Cleaning rule: `a5-v3` (outlet title suffixes, hashtags/channel tags, HTML entities,
   non-breaking and zero-width characters, byline date stamps, whitespace, and the boilerplate phrases
   measured below)
 - Examples: 20
@@ -20,7 +20,7 @@ least **20%** of that outlet's documents and in at most
 **1%** of every other outlet's. Phrases are
 2-4 tokens, matched case-folded on whole tokens, longest first.
 
-A single token is never stripped by this rule: at that length `2026,` and `ხუთშაბათი` are indistinguishable, so a date stamp is removed by its own pattern instead (`უკან 11 დეკემბერი 2026, 23:09`), which works in every window (§A5.5).
+A single token is never stripped by this rule: at that length `2026,` and `ხუთშაბათი` are indistinguishable, so a date stamp is removed by its own pattern instead (`უკან 11 დეკემბერი 2026, 23:09`), which works in every window (§A5.5), and so is GPB's numeric one (`10:51, 01.11.2026`, §A5.6).
 
 An outlet below **50** documents is not measured: with a denominator that
 small every word of it is 100 % of that outlet, and stripping would delete the outlet's news rather than
@@ -516,7 +516,7 @@ _Fewer than 50 documents, so no phrase is measured for this outlet and none of i
 
 ## 1. gpb · 2026-11-01 · `d4f6debb3c46e070683c34de8841f74c`
 
-- Removed: `დაკარი 2026 საზეიმოდ გაიხსნა #1TVSPORT`, `#1TVSPORT`
+- Removed: `დაკარი 2026 საზეიმოდ გაიხსნა #1TVSPORT`, `08:00, 01.11.2026`, `#1TVSPORT`
 - Title changed: yes · Body changed: yes
 
 **Title, before**
@@ -535,7 +535,7 @@ _Fewer than 50 documents, so no phrase is measured for this outlet and none of i
 
 **Body, after** (first 400 characters)
 
-> მთავარი სპორტი მეოთხე ახალგაზრდული ოლიმპიური თამაშები – დაკარი 2026 საზეიმოდ გაიხსნა 08:00, 01.11.2026 სენეგალის დედაქალაქ დაკარში, აბდულაი ვადეს სახელობის ოლიმპიურ სტადიონზე გაიმართა ზაფხულის IV ახალგაზრდული ოლიმპიური თამაშების გახსნის საზეიმო ცერემონია. მაყურებლის წინაშე წარმოდგენილი იყო სენეგალის კულტურა და ტრადიციები, მუსიკალური, ქორეოგრაფიული და თეატრალური ნომრები, რომლებმაც ღონისძიებას განსა
+> მთავარი სპორტი მეოთხე ახალგაზრდული ოლიმპიური თამაშები – დაკარი 2026 საზეიმოდ გაიხსნა სენეგალის დედაქალაქ დაკარში, აბდულაი ვადეს სახელობის ოლიმპიურ სტადიონზე გაიმართა ზაფხულის IV ახალგაზრდული ოლიმპიური თამაშების გახსნის საზეიმო ცერემონია. მაყურებლის წინაშე წარმოდგენილი იყო სენეგალის კულტურა და ტრადიციები, მუსიკალური, ქორეოგრაფიული და თეატრალური ნომრები, რომლებმაც ღონისძიებას განსაკუთრებული განწყობა
 
 ## 2. tvpirveli · 2026-11-01 · `e83a1eca74bd0c4ccf6992cddb706529`
 
@@ -840,7 +840,7 @@ _Fewer than 50 documents, so no phrase is measured for this outlet and none of i
 
 ## 15. gpb · 2026-11-01 · `d93914cd599b3fe006f7161576d81987`
 
-- Removed: (nothing named — only entities or spacing changed)
+- Removed: `10:49, 01.11.2026`
 - Title changed: no · Body changed: yes
 
 **Title, before**
@@ -857,11 +857,11 @@ _Fewer than 50 documents, so no phrase is measured for this outlet and none of i
 
 **Body, after** (first 400 characters)
 
-> მთავარი მსოფლიო „ბიბისი“ – ფრანკფურტში ახალგაზრდების მიერ ორგანიზებული აქციის მონაწილეებმა მაღაზიები დაარბიეს, სამართალდამცველებმა დემონსტრანტების დასაშლელად წყლის ჭავლი გამოიყენეს 10:49, 01.11.2026 გერმანიის ქალაქ ფრანკფურტში საცხოვრებელი ხარჯების გაძვირების წინააღმდეგ აქცია გაიმართა, რომელიც მალევე ძალადობასა და მაღაზიების დარბევებში გადაიზარდა. ამის შესახებ „ბიბისი“ წერს. ახალგაზრდების ორგანიზე
+> მთავარი მსოფლიო „ბიბისი“ – ფრანკფურტში ახალგაზრდების მიერ ორგანიზებული აქციის მონაწილეებმა მაღაზიები დაარბიეს, სამართალდამცველებმა დემონსტრანტების დასაშლელად წყლის ჭავლი გამოიყენეს გერმანიის ქალაქ ფრანკფურტში საცხოვრებელი ხარჯების გაძვირების წინააღმდეგ აქცია გაიმართა, რომელიც მალევე ძალადობასა და მაღაზიების დარბევებში გადაიზარდა. ამის შესახებ „ბიბისი“ წერს. ახალგაზრდების ორგანიზებით მობილიზებული ა
 
 ## 16. gpb · 2026-11-01 · `7d820d65cc83e126bb8c07f29f66778b`
 
-- Removed: (nothing named — only entities or spacing changed)
+- Removed: `10:51, 01.11.2026`
 - Title changed: no · Body changed: yes
 
 **Title, before**
@@ -878,7 +878,7 @@ _Fewer than 50 documents, so no phrase is measured for this outlet and none of i
 
 **Body, after** (first 400 characters)
 
-> მთავარი სამართალი პოლიციამ თბილისში განსაკუთრებით დიდი ოდენობით ნარკოტიკული საშუალება „მეთადონი“ ამოიღო, დაკავებულია ორი პირი 10:51, 01.11.2026 შინაგან საქმეთა სამინისტროს თბილისის პოლიციის დეპარტამენტის გლდანი-ნაძალადევისა და ისანი-სამგორის მთავარი სამმართველოების თანამშრომლებმა განსაკუთრებით დიდი ოდენობით ნარკოტიკული საშუალების უკანონო შეძენა-შენახვისა და რეალიზაციის ხელშეწყობის ბრალდებით უცხო ქ
+> მთავარი სამართალი პოლიციამ თბილისში განსაკუთრებით დიდი ოდენობით ნარკოტიკული საშუალება „მეთადონი“ ამოიღო, დაკავებულია ორი პირი შინაგან საქმეთა სამინისტროს თბილისის პოლიციის დეპარტამენტის გლდანი-ნაძალადევისა და ისანი-სამგორის მთავარი სამმართველოების თანამშრომლებმა განსაკუთრებით დიდი ოდენობით ნარკოტიკული საშუალების უკანონო შეძენა-შენახვისა და რეალიზაციის ხელშეწყობის ბრალდებით უცხო ქვეყნის ორი მოქალაქ
 
 ## 17. postv · 2026-11-01 · `2500c38d62fdc6aec1c5bdc2433173be`
 
@@ -909,7 +909,7 @@ _Fewer than 50 documents, so no phrase is measured for this outlet and none of i
 
 ## 18. gpb · 2026-11-01 · `4ddea6c7c21430bf6f4a3047037380c3`
 
-- Removed: (nothing named — only entities or spacing changed)
+- Removed: `11:00, 01.11.2026`
 - Title changed: no · Body changed: yes
 
 **Title, before**
@@ -928,7 +928,7 @@ _Fewer than 50 documents, so no phrase is measured for this outlet and none of i
 
 **Body, after** (first 400 characters)
 
-> მთავარი მსოფლიო ლისაბონში აქცია გაიმართა, აქტივისტები პორტუგალიაში საბინაო კრიზისის გამწვავებას აპროტესტებდნენ 11:00, 01.11.2026 ლისაბონის ქუჩებში ათასობით ადამიანმა მსვლელობა გამართა. აქტივისტები პორტუგალიაში არსებული საბინაო კრიზისის გამწვავებას აპროტესტებდნენ. აქტივისტებმა ლისაბონის ცენტრში მსვლელობის შემდეგ მოედანზე 50-ზე მეტი კარავი გაშალეს. მედიის ცნობით, პოლიციამ ლისაბონის როსიოს მოედანზე კ
+> მთავარი მსოფლიო ლისაბონში აქცია გაიმართა, აქტივისტები პორტუგალიაში საბინაო კრიზისის გამწვავებას აპროტესტებდნენ ლისაბონის ქუჩებში ათასობით ადამიანმა მსვლელობა გამართა. აქტივისტები პორტუგალიაში არსებული საბინაო კრიზისის გამწვავებას აპროტესტებდნენ. აქტივისტებმა ლისაბონის ცენტრში მსვლელობის შემდეგ მოედანზე 50-ზე მეტი კარავი გაშალეს. მედიის ცნობით, პოლიციამ ლისაბონის როსიოს მოედანზე კარვების ბანაკის და
 
 ## 19. rustavi2 · 2026-11-01 · `a7e0fb4861dcd58bccacf126d7287f59`
 
@@ -955,7 +955,7 @@ _Fewer than 50 documents, so no phrase is measured for this outlet and none of i
 
 ## 20. gpb · 2026-11-01 · `88bc8e72de507af979cc0e8f56e1c09b`
 
-- Removed: (nothing named — only entities or spacing changed)
+- Removed: `11:08, 01.11.2026`
 - Title changed: no · Body changed: yes
 
 **Title, before**
@@ -974,4 +974,4 @@ _Fewer than 50 documents, so no phrase is measured for this outlet and none of i
 
 **Body, after** (first 400 characters)
 
-> მთავარი მსოფლიო დონალდ ტრამპი აცხადებს, რომ „დიდი ოცეულის“ სამიტზე ვოლოდიმირ ზელენსკის მიიწვევდა 11:08, 01.11.2026 აშშ-ის პრეზიდენტი დონალდ ტრამპი აცხადებს, რომ „დიდი ოცეულის“ სამიტზე ვოლოდიმირ ზელენსკის მიიწვევდა. ამის შესახებ თეთრი სახლის ლიდერმა პრესკონფერენციაზე ჟურნალისტებთან საუბრისას განაცხადა. პრესკონფერენციაზე ტრამპს ჰკითხეს, მიიწვევდა თუ არა ზელენსკის G20-ის სამიტზე, იმის გათვალისწინებით
+> მთავარი მსოფლიო დონალდ ტრამპი აცხადებს, რომ „დიდი ოცეულის“ სამიტზე ვოლოდიმირ ზელენსკის მიიწვევდა აშშ-ის პრეზიდენტი დონალდ ტრამპი აცხადებს, რომ „დიდი ოცეულის“ სამიტზე ვოლოდიმირ ზელენსკის მიიწვევდა. ამის შესახებ თეთრი სახლის ლიდერმა პრესკონფერენციაზე ჟურნალისტებთან საუბრისას განაცხადა. პრესკონფერენციაზე ტრამპს ჰკითხეს, მიიწვევდა თუ არა ზელენსკის G20-ის სამიტზე, იმის გათვალისწინებით, რომ აშშ-მა სამიტ

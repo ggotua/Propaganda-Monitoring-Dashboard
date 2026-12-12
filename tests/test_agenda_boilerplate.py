@@ -243,9 +243,9 @@ def test_a_text_without_the_phrases_is_returned_unchanged() -> None:
 
 
 def test_a5_moves_the_versions_that_invalidate_a_cache() -> None:
-    """FR-A5.4, §A5.5: the embedded text changed twice — the strip and then the stamp — so both move."""
-    assert TEXT_CLEANING_VERSION == "a5-v2"
-    assert CHUNKER_VERSION == 4
+    """FR-A5.4, §A5.5: the embedded text changed twice — the strip and then the stamps — so both move."""
+    assert TEXT_CLEANING_VERSION == "a5-v3"
+    assert CHUNKER_VERSION == 5
 
 
 def test_a_date_stamp_is_removed_by_its_pattern_in_every_month() -> None:
@@ -275,6 +275,56 @@ def test_the_navigation_word_alone_is_never_removed() -> None:
     """§A5.5: `უკან` is only consumed when a stamp follows it; the word itself belongs to prose."""
     text = "უკან დაბრუნება ბინის ფასი"
     assert clean_web_text(text).text == text
+
+
+def test_a_numeric_stamp_is_removed_by_its_pattern() -> None:
+    """§A5.5: `10:51, 01.11.2026` is GPB's byline; the clock time anchors it, so the shape is furniture."""
+    cleaned = clean_web_text("10:51, 01.11.2026 ბინის ფასი გაიზარდა")
+    assert cleaned.text == "ბინის ფასი გაიზარდა"
+    assert cleaned.removed == ("10:51, 01.11.2026",)
+
+
+def test_a_numeric_stamp_is_recognised_without_the_space_after_the_comma() -> None:
+    """The comma spacing is the outlet's rendering, not part of the shape."""
+    for stamp in ("10:51,01.11.2026", "9:05, 1.11.2026", "23:59, 31.12.2026"):
+        cleaned = clean_web_text(f"ბინის ფასი გაიზარდა {stamp}")
+        assert cleaned.text == "ბინის ფასი გაიზარდა", stamp
+        assert cleaned.removed == (stamp,), stamp
+
+
+def test_a_time_or_a_dotted_date_alone_is_not_a_numeric_stamp() -> None:
+    """§A5.5: the pattern is anchored on the *pair*; either half alone is prose or a date the story is about."""
+    for text in (
+        "10:51 ბინის ფასი გაიზარდა",
+        "01.11.2026 ბინის ფასი გაიზარდა",
+        "01.11.2026 10:51 ბინის ფასი გაიზარდა",
+        "ბინის ფასი 10:51-ზე გაიზარდა",
+    ):
+        assert clean_web_text(text).text == text
+
+
+def test_a_numeric_stamp_does_not_eat_digits_of_a_longer_number() -> None:
+    """The boundaries are digits, so a stamp glued to a longer figure stays a figure and is not rewritten."""
+    for text in (
+        "110:51, 01.11.2026 ბინის ფასი",
+        "10:51, 01.11.20265 ბინის ფასი",
+    ):
+        assert clean_web_text(text).text == text, text
+
+
+def test_cleaning_a_numeric_stamp_twice_changes_nothing_more() -> None:
+    """Idempotent with both stamp shapes in the cleaner."""
+    once = clean_web_text("10:51, 01.11.2026 ბინის ფასი გაიზარდა")
+    twice = clean_web_text(once.text)
+    assert twice.text == once.text
+    assert twice.removed == ()
+
+
+def test_both_stamp_shapes_can_appear_in_one_text() -> None:
+    """GPB prints the numeric stamp and Imedi the Georgian one; a page carrying both loses both."""
+    cleaned = clean_web_text("უკან 11 დეკემბერი 2026, 23:09 10:51, 01.11.2026 ბინის ფასი")
+    assert cleaned.text == "ბინის ფასი"
+    assert cleaned.removed == ("უკან 11 დეკემბერი 2026, 23:09", "10:51, 01.11.2026")
 
 
 def test_cleaning_a_date_stamp_twice_changes_nothing_more() -> None:
@@ -476,7 +526,7 @@ def test_the_run_records_what_it_stripped() -> None:
         min_publications=1,
         min_topic_size=1,
     )
-    assert repo.params["text_cleaning"] == "a5-v2"
+    assert repo.params["text_cleaning"] == "a5-v3"
     assert repo.params["boilerplate_phrases"] == {"gpb": 1}
     assert repo.params["boilerplate_texts_changed"] == N // 2
     assert repo.params["boilerplate_file"] == repo.boilerplate_file

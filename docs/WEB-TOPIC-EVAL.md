@@ -222,3 +222,40 @@ python spikes/web_topic_eval.py --help
 
 Every number above comes from a run's stored `web_topic_metrics` / `web_topic_outlet_metrics` rows and its
 `agenda.fit` event; nothing in this document is computed by hand.
+
+## 9. The A5 re-run of the strategy comparison — 2026-12-12 (D-057)
+
+Sections 3–5 measured the strategies on A4's text. A5 changed the text (§A5.5: 2–4-token measured strip, byline
+date stamps removed by pattern), so the comparison was repeated rather than assumed: same window
+(**2026-11-01 … 2026-11-30**, native rows only), same seed, same `balanced` sample (9,175 of **12,829** publications
+with a body), same model, no provider — only the strategy differs. Each run froze the phrase list it measured and
+cites it in `runs.params_json`:
+
+| | `chunk_mean` + `balanced` | `title_lead` + `balanced` |
+|---|---|---|
+| run | `bcf0ad95…` | `dc9142f8…` |
+| topics | **128** | 112 |
+| outliers / modelled | 4,248 / 12,829 | 4,645 / 12,829 |
+| outlier rate | **33.1 %** | 36.2 % |
+| texts cut at the embedding window | **0.0 %** | 64.1 % |
+| duplicate rate | 0.63 % | 0.63 % |
+| body coverage | 97.9 % | 97.9 % |
+| topics ≥ 90 % one outlet | **0 of 128** | **0 of 112** |
+| frozen list | `data/boilerplate/b5230af5e0e2fe7f.json` (gpb 433, postv 21) | `data/boilerplate/15365edec5429c73.json` (gpb 44, postv 21) |
+| sha256 | `b5230af5e0e2fe7f2d50dfe962fafd1000f60a6fc6ef1559c95089d4c8970b0f` | `15365edec5429c7326aff8e8e344ff46b01422655c63f3010f0bf8739b460309` |
+| wall time | 83 min | 33 min |
+
+The two lists differ because the detector measures the text **the strategy reads**: `title_lead` keeps only
+`TITLE_LEAD_CHARS` of a body, so a GPB schedule block beyond that cut never becomes a candidate phrase. Both runs are
+`a5-v2` / `chunker_version` 4.
+
+The A4 defect D-058 diagnosed does not survive either fit: **no topic is ≥ 90 % one outlet**, where run `4b591d54…`
+had three GPB-furniture topics at 95-100 %. The strategy decision is therefore on the remaining evidence, and the
+result repeats Section 4 under the cleaned text: `chunk_mean` holds **3.1 points fewer outliers**, finds **16 more
+topics**, and cuts **none** of its documents at the 128-token embedding window. `title_lead`'s 50-minute saving per
+fit is paid for in the text it never reads.
+
+**Decision (D-057): the pilot fit is `chunk_mean` + `balanced`, and D-055's pre-registered fallback is closed** — it
+required the `title_lead` + `balanced` number if the outlier rate exceeded 27.5 %, and that number is 36.2 % against
+`chunk_mean`'s 33.1 %. The A5 cleaning is **frozen for the pilot and every later window** (SPEC-022 §A5.6, `a5-v3`);
+any further change to it needs a new decision.

@@ -2422,6 +2422,12 @@ tokens — a single token is never stripped automatically, however often it recu
 phrase list a fit strips is frozen under `data/boilerplate/` with its `sha256` in `runs.params_json`, so a pilot
 report cites a list no later window can move. `CHUNKER_VERSION` becomes **4** and `text_cleaning` becomes `a5-v2`.
 
+Amended a fourth time on George's approval of GPB's **numeric** stamp (**SPEC-022 §A5.6**, 2026-12-12): the shape
+`10:51, 01.11.2026` is removed by its own pattern, anchored on the clock time and the dotted date, because 5,899 of
+GPB's 5,945 cached bodies carry it and no body of any other outlet carries it at all. `CHUNKER_VERSION` becomes **5**
+and `text_cleaning` becomes `a5-v3`. This cleaning is **frozen for the pilot and every later window**; any further
+change needs a new decision.
+
 Rejected:
 
 - **Naming GPB's labels in the cleaner** — the same fix as A4 that just failed: a list of strings cannot cover an
@@ -2436,5 +2442,70 @@ that are ≥ 90 % one outlet is reported beside it, so the next G3 reads the sam
 in force — no topic figure from run `4b591d54…` or from the A5 fits is published while G3 is open. The verdict on the
 A5 fit is recorded as its own entry.
 
+## D-057: The A5 side-by-side — `chunk_mean` + `balanced` keeps the lower outlier rate, and this cleaning is frozen
 
+Status: Accepted (2026-12-12). Decided by George in session on the A5 side-by-side SPEC-022 §A5.4 requires: both
+strategies re-fitted on the pilot window under the **a5-v2** cleaning, identical settings, each run citing its own
+frozen phrase list. It settles the strategy the pilot fit uses and closes D-055's pre-registered fallback.
 
+Context: A5 changed the text the model reads (§A5.5: 2–4-token measured strip, byline date stamps removed by
+pattern), so the D-055 comparison could not be assumed to survive it. Window **2026-11-01 … 2026-11-30**, native
+rows only (D-053): 13,105 stored publications, **12,829** with a cached body (97.9 %), 9,175 in the `balanced` fit
+sample, 12,829 assigned, 276 without a body left untopiced (FR-5). Model
+`sentence-transformers/paraphrase-multilingual-mpnet-base-v2`, seed unchanged, no provider (`--provider` omitted), so
+labels are NULL and the runs cost nothing.
+
+| | `chunk_mean` + `balanced` | `title_lead` + `balanced` |
+|---|---|---|
+| run | `bcf0ad950c8b4ef7be85108905fc2147` (14:15:10–15:38:21) | `dc9142f802f64bcfad374beed942d916` (15:38:22–16:10:59) |
+| topics that survived the floor | **128** | 112 |
+| outliers of 12,829 modelled | 4,248 | 4,645 |
+| outlier rate | **33.1 %** | 36.2 % |
+| texts cut at the embedding window | **0.0 %** | 64.1 % |
+| duplicate rate (FR-10) | 0.63 % | 0.63 % |
+| body coverage (floor 75 %) | 97.9 % | 97.9 % |
+| topics ≥ 90 % one outlet | **0 of 128** | **0 of 112** |
+| wall time | 83 min | 33 min |
+
+Each fit measured and stripped the list for the text **it** reads: `chunk_mean` froze
+`data/boilerplate/b5230af5e0e2fe7f.json` (sha256 `b5230af5e0e2fe7f2d50dfe962fafd1000f60a6fc6ef1559c95089d4c8970b0f`;
+gpb 433 phrases, postv 21), `title_lead` froze `data/boilerplate/15365edec5429c73.json` (sha256
+`15365edec5429c7326aff8e8e344ff46b01422655c63f3010f0bf8739b460309`; gpb 44, postv 21). The detector runs on the
+strategy's rendered text, and `title_lead` keeps only `TITLE_LEAD_CHARS` of a body, so a schedule block beyond that
+cut is never proposed as a phrase — a difference of the strategy's window, not of the rule. Both runs are `a5-v2`,
+`chunker_version` 4, and their `method_version` differs only in the strategy field.
+
+The defect D-058 diagnosed is gone under both strategies: **no topic in either fit is ≥ 90 % one outlet**, against
+three GPB-furniture topics in run `4b591d54…` under A4. The A5.5 strip and the date-stamp pattern did what the review
+asked, so the strategy choice is decided on the remaining evidence — the outlier rate and what the model is fed.
+
+Decision:
+
+- **`EMBED_STRATEGY = "chunk_mean"`, `FIT_SAMPLE = "balanced"`** — D-055 stands unchanged, now measured under the
+  cleaned text. The pilot fit runs on this pair.
+- **D-055's pre-registered fallback is closed.** It required the pair to be repeated as `title_lead` + `balanced` and
+  both numbers reported if the outlier rate exceeded 27.5 %. It is reported, at 33.1 % vs 36.2 %, and `chunk_mean`
+  keeps the lower rate: no fallback switch.
+- **The cleaning is frozen.** `a5-v3` (§A5.6, GPB's numeric stamp included) is the text of the pilot fit and every
+  later window. Any further change to the cleaning needs a new decision — a window that re-cleaned its text after
+  seeing its own topics would no longer be measuring the corpus.
+- **The single-outlet count is reported beside every coherence sample** (`SINGLE_OUTLET_SHARE = 0.90`,
+  `outlet_dominance`), counted over every topic of the run, not only the 20 sampled ones, so the next G3 reads the
+  same arithmetic that cleared the A4 defect.
+
+Rejected:
+
+- **`title_lead`** — 3.1 points more outliers, 16 fewer topics, and 64.1 % of its documents are cut to the model's
+  first 128 tokens; the fit that reads whole articles is the fit whose topics can be about the article. Its 50-minute
+  saving per fit is not a criterion on a machine that fits once per window.
+- **Choosing on stability between strategies** — the two fits partition the corpus differently by construction
+  (§4.3 step 3, D-055); agreement cannot rank two genuinely different inputs.
+- **Keeping the A4 boilerplate rule without re-measuring** — the phrases are window evidence, and a rule whose effect
+  is unseen under the new text would have left the G3 question open.
+- **Re-cleaning the text per report** — the cleaning is frozen at the fit that produced the figures; a per-report
+  clean would make two reports of one window incomparable.
+
+Consequences: the pilot fit is `chunk_mean` + `balanced`, `a5-v3`, window 2026-11-01 … 2026-11-30, no provider, and
+its cold run re-embeds every publication under `chunker_version` 5. `docs/WEB-TOPIC-COHERENCE.md` is regenerated from
+that fit with the ≥ 90 %-one-outlet count and list, and FR-19 still keeps every topic figure out of reports until
+George records G3 — his verdict is the next entry, not this one.

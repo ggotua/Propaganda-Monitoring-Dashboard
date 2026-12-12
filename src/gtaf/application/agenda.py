@@ -52,6 +52,7 @@ from gtaf.domain.agenda import (
     EmbeddingKey,
     OutletBoilerplate,
     OutletCounts,
+    OutletDominance,
     RunMetrics,
     ShareRow,
     StoredAgendaRun,
@@ -78,6 +79,7 @@ from gtaf.domain.agenda import (
     label_agreement,
     method_version,
     outlet_counts,
+    outlet_dominance,
     outlet_week_cells,
     parse_topic_label,
     reportable_reason,
@@ -312,6 +314,8 @@ class AgendaResult:
         outlet_rows: Each outlet's row (FR-6).
         coherence: The G3 sample — the largest topics with their example headlines (FR-18).
         label_agreement: Cross-vendor agreement, or None when the sample was too small (§10).
+        dominance: Each topic's largest outlet and its share, for the single-outlet count the G3 review reads
+            beside the sample (D-057).
     """
 
     run_id: str
@@ -339,6 +343,10 @@ class AgendaResult:
     outlet_rows: tuple[OutletCounts, ...]
     coherence: tuple[CoherenceEntry, ...]
     label_agreement: float | None
+    dominance: tuple[OutletDominance, ...] = ()
+    """Each topic's largest outlet and its share (D-057), in the order
+    :func:`gtaf.domain.agenda.outlet_dominance` returns them.
+    """
 
     @property
     def coherence_sample(self) -> int:
@@ -798,6 +806,9 @@ def run_agenda(
         reportable = is_reportable(body_coverage_share=coverage, outlier_share=outlier_share)
         reason = reportable_reason(body_coverage_share=coverage, outlier_share=outlier_share)
         outlet_rows = outlet_counts(publications, documents, assignments)
+        # The single-outlet count the G3 review reads (D-057): counted from the same assignments the sample is
+        # built from, so the file and the console line cannot disagree.
+        dominance = outlet_dominance(assignments, documents)
 
         # Staged write (A3): everything the clustering produced is durable *before* the first provider
         # call. Two pilot fits were lost at the label call; a failed label must cost the labels only.
@@ -923,6 +934,7 @@ def run_agenda(
         outlet_rows=outlet_rows,
         coherence=entries,
         label_agreement=agreement,
+        dominance=dominance,
     )
 
 

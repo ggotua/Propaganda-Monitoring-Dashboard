@@ -65,7 +65,8 @@ def _boilerplate_section(boilerplate: Sequence[OutletBoilerplate]) -> list[str]:
         "",
         "A single token is never stripped by this rule: at that length `2026,` and `ხუთშაბათი` are"
         " indistinguishable, so a date stamp is removed by its own pattern instead"
-        " (`უკან 11 დეკემბერი 2026, 23:09`), which works in every window (§A5.5).",
+        " (`უკან 11 დეკემბერი 2026, 23:09`), which works in every window (§A5.5), and so is GPB's numeric one"
+        " (`10:51, 01.11.2026`, §A5.6).",
         "",
         f"An outlet below **{BOILERPLATE_MIN_OUTLET_DOCUMENTS}** documents is not measured: with a denominator that",
         "small every word of it is 100 % of that outlet, and stripping would delete the outlet's news rather than",

@@ -242,7 +242,7 @@ def test_the_collapsed_count_is_reported_and_recorded() -> None:
     assert params["n_within_outlet_duplicates"] == 1
     assert params["n_unique_documents"] == 2
     assert params["n_with_body"] == 3
-    assert params["text_cleaning"] == "a5-v2"
+    assert params["text_cleaning"] == "a5-v3"
 
 
 def test_a_duplicate_of_an_outlier_is_an_outlier() -> None:

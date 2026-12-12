@@ -1087,6 +1087,28 @@ version, each phrase with its evidence and the digest of the whole are all in on
 The list is regenerated (`gtaf agenda-cleaning`) under `a5-v2` before the A5 fits; step 2 of the A5 programme is the
 D-057 side-by-side under this rule, and G3 remains pending until George reads it.
 
+### A5.6 George's approval of GPB's numeric stamp (2026-12-12)
+
+A fifth ruling on the same review: GPB's byline stamp `10:51, 01.11.2026` is furniture and is removed by its own
+pattern (`NUMERIC_DATE_STAMP_PATTERN`), **anchored on the clock time and the dotted date**. Measured before the rule
+was written, read-only over the cached bodies (2026-12-12): **5,899 of GPB's 5,945** stored bodies carry the shape in
+their first 400 characters, and **no body of any other outlet carries it at all** (imedi, rustavi2, tvpirveli, postv,
+formula: 0). It is an outlet's byline, not a shared date convention.
+
+The pattern is the pair, exactly as the ruling states: a clock time alone, a dotted date alone, the date written
+before the time, and a stamp glued to a longer figure all stay. When a page carries both this stamp and the Georgian
+one, the two are cut in reading order, so the recorded list stays a transcript of the text.
+
+Because the embedded text changes, `CHUNKER_VERSION` becomes **5** and `text_cleaning` becomes `"a5-v3"`. The A5.5
+freeze still applies — each run cites the list it measured — and **this cleaning is frozen for the pilot and every
+later window**: any further change to it needs a new decision.
+
+Acceptance tests, written before the implementation (`tests/test_agenda_boilerplate.py`): the shape is removed; the
+comma spacing is free; a time alone, a dotted date alone, the reversed order and a time carrying a case suffix stay;
+a stamp glued to a longer number is not half-deleted; both stamp shapes in one text are cut in reading order; a
+second cleaning changes nothing; and the two version values move together (`text_cleaning = "a5-v3"`,
+`CHUNKER_VERSION = 5`).
+
 
 
 

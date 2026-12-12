@@ -12,18 +12,24 @@ Since A4 each topic shows **two representative documents** — the members close
 embedding space — and **five random headlines** drawn across the window and the outlets, plus the topic's
 outlet mix: newest-first headlines hid a recurring template as a subject (D-056). A sample rebuilt from a
 stored run has no vectors, so its headlines are marked *newest* and the file says why.
+
+Since D-057 the file also carries the **single-outlet count**: how many of the run's topics hold at least
+:data:`gtaf.domain.agenda.SINGLE_OUTLET_SHARE` of their publications from one outlet, and which. It is the arithmetic the
+next G3 reads beside the sample — a diagnostic, never a filter.
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date
 
 from gtaf.domain.agenda import (
     COHERENCE_SAMPLE_TOPICS,
     RANDOM_HEADLINES_PER_TOPIC,
     REPRESENTATIVE_PER_TOPIC,
+    SINGLE_OUTLET_SHARE,
     CoherenceEntry,
+    OutletDominance,
 )
 
 NO_LABEL = "(no label — the labeller returned none; the keywords stand)"
@@ -37,6 +43,75 @@ NO_OUTLET_MIX = "(not counted: a rebuilt sample has no per-outlet counts)"
 
 KIND_LABELS = {"representative": "representative", "random": "random", "newest": "newest"}
 """How each headline's ``kind`` is printed (FR-A4.6, FR-A4.7)."""
+
+
+NO_DOMINANCE = (
+    "_(not counted: a sample rebuilt from the stored run has no per-topic outlet counts — the fresh fit's file "
+    "carries this section)_"
+)
+"""What the section says when the caller could not count the topics' outlets (an A1 rebuild)."""
+
+
+def _dominance_lines(
+    dominance: Sequence[OutletDominance] | None,
+    labels: Mapping[int, str | None],
+) -> list[str]:
+    """Render the single-outlet count and the topics that carry it (D-057).
+
+    Args:
+        dominance: One row per topic, largest share first; None when the caller has no counts.
+        labels: ``topic_id -> Georgian label`` for the topics the sample already names, so a listed topic can be
+            read without looking its id up below.
+
+    Returns:
+        The section's lines, newline-free.
+
+    Notes:
+        The count is stated over *every* topic the run assigned, because that is the figure the next G3 compares;
+        the sample below covers at most :data:`COHERENCE_SAMPLE_TOPICS` of them and would understate it.
+    """
+    lines = ["## One outlet's share per topic (D-057)", ""]
+    if dominance is None:
+        return [*lines, NO_DOMINANCE, ""]
+    single = [row for row in dominance if row.single_outlet]
+    if not dominance:
+        return [
+            *lines,
+            "_No topic carries an assignment, so there is no outlet share to count._",
+            "",
+        ]
+    lines += [
+        (
+            f"- **{len(single)} of {len(dominance)} topic(s) carry at least {SINGLE_OUTLET_SHARE:.0%} of their "
+            "publications from one outlet.**"
+        ),
+        "- Counted over every topic the run assigned in the window, from the same assignments the sample below "
+        "is drawn from — not only the sampled topics.",
+        "",
+    ]
+    if not single:
+        return [
+            *lines,
+            f"_No topic carries {SINGLE_OUTLET_SHARE:.0%} or more from one outlet._",
+            "",
+        ]
+    lines += [
+        "| topic | label | outlet | publications | share of topic |",
+        "|---:|---|---|---:|---:|",
+    ]
+    lines += [
+        f"| {row.topic_id} | {labels.get(row.topic_id) or NO_LABEL} | {row.outlet} | "
+        f"{row.n_outlet:,} of {row.n_assigned:,} | {row.share:.0%} |"
+        for row in single
+    ]
+    return [
+        *lines,
+        "",
+        "A single-outlet topic is a *candidate* for the cleaning defect the G3 review diagnosed (D-058), not a "
+        "verdict on it: an outlet can be the only one that covered a subject. The headlines below decide that, "
+        "not the share.",
+        "",
+    ]
 
 
 def _outlet_mix_line(entry: CoherenceEntry) -> str:
@@ -61,6 +136,7 @@ def render_coherence_markdown(
     n_topics: int,
     generated_on: date,
     verdict: str | None = None,
+    dominance: Sequence[OutletDominance] | None = None,
 ) -> str:
     """Render the coherence sample as the markdown file FR-18 requires.
 
@@ -75,6 +151,8 @@ def render_coherence_markdown(
         verdict: The G3 verdict George recorded for this run, quoted from
             :func:`gtaf.domain.agenda.recorded_g3_verdict`; None while none is recorded, which the file states as
             pending rather than implying a pass (FR-19).
+        dominance: Each topic's largest outlet and its share, for the single-outlet count the G3 review reads
+            (D-057), or None for a rebuild that cannot count it.
 
     Returns:
         The document text, newline-terminated.
@@ -143,6 +221,7 @@ def render_coherence_markdown(
         "plausible.",
         "",
     ]
+    lines += _dominance_lines(dominance, {entry.topic_id: entry.label for entry in entries})
     if not entries:
         lines += ["_No topic survived the size floor, so there is nothing to check._", ""]
         return "\n".join(lines)

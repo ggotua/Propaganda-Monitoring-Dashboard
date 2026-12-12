@@ -9,10 +9,17 @@ from gtaf.domain.agenda import (
     COHERENCE_SAMPLE_TOPICS,
     RANDOM_HEADLINES_PER_TOPIC,
     REPRESENTATIVE_PER_TOPIC,
+    SINGLE_OUTLET_SHARE,
     CoherenceEntry,
     CoherenceHeadline,
+    OutletDominance,
 )
-from gtaf.presentation.agenda_md import NO_LABEL, NO_OUTLET_MIX, render_coherence_markdown
+from gtaf.presentation.agenda_md import (
+    NO_DOMINANCE,
+    NO_LABEL,
+    NO_OUTLET_MIX,
+    render_coherence_markdown,
+)
 
 WINDOW_START = date(2026, 10, 26)
 WINDOW_END = date(2026, 11, 1)
@@ -43,7 +50,11 @@ def entry(
 
 
 def render(
-    entries: tuple[CoherenceEntry, ...], *, n_topics: int = 5, verdict: str | None = None
+    entries: tuple[CoherenceEntry, ...],
+    *,
+    n_topics: int = 5,
+    verdict: str | None = None,
+    dominance: tuple[OutletDominance, ...] | None = None,
 ) -> str:
     """Render the sample with the fixed run header."""
     return render_coherence_markdown(
@@ -55,6 +66,7 @@ def render(
         n_topics=n_topics,
         generated_on=date(2026, 11, 2),
         verdict=verdict,
+        dominance=dominance,
     )
 
 
@@ -152,6 +164,49 @@ def test_sample_with_no_topics_says_there_is_nothing_to_check() -> None:
     """A run whose topics all fell below the floor produces an empty sample, not a fabricated one."""
     text = render((), n_topics=0)
     assert "_No topic survived the size floor, so there is nothing to check._" in text
+
+
+def test_single_outlet_section_counts_every_topic_not_only_the_sample() -> None:
+    """D-057: the count is over the run's topics, so a 20-topic sample cannot understate it."""
+    dominance = (
+        OutletDominance(topic_id=9, outlet="gpb", n_outlet=40, n_assigned=40),
+        OutletDominance(topic_id=3, outlet="imedi", n_outlet=9, n_assigned=10),
+        OutletDominance(topic_id=5, outlet="postv", n_outlet=4, n_assigned=10),
+    )
+    text = render((entry(),), dominance=dominance)
+    assert f"**2 of 3 topic(s) carry at least {SINGLE_OUTLET_SHARE:.0%}" in text
+    assert "not only the sampled topics" in text
+    assert f"| 9 | {NO_LABEL} |" in text, (
+        "a topic outside the sample prints as unlabelled, not guessed"
+    )
+    assert "gpb | 40 of 40 | 100%" in text
+    assert "imedi | 9 of 10 | 90%" in text
+    assert (
+        "| 5 |" not in text.split("## One outlet's share per topic", 1)[1].split("## 1.", 1)[0]
+    ), "a topic below the line is not listed"
+    assert "D-058" in text, "the section names the defect it is a diagnostic for"
+
+
+def test_single_outlet_section_uses_the_labels_the_sample_already_holds() -> None:
+    """A listed topic the sample names is printed with its label instead of an id-only row."""
+    dominance = (OutletDominance(topic_id=3, outlet="gpb", n_outlet=5, n_assigned=5),)
+    text = render((entry(label="საბინაო კრიზისი"),), dominance=dominance)
+    assert "| 3 | საბინაო კრიზისი | gpb | 5 of 5 | 100% |" in text
+
+
+def test_single_outlet_section_says_when_no_topic_is_single_outlet() -> None:
+    """Zero qualifying topics is stated as zero, never left as an empty table."""
+    dominance = (OutletDominance(topic_id=3, outlet="imedi", n_outlet=4, n_assigned=10),)
+    text = render((entry(),), dominance=dominance)
+    assert "**0 of 1 topic(s)" in text
+    assert f"_No topic carries {SINGLE_OUTLET_SHARE:.0%} or more from one outlet._" in text
+    assert "| topic | label |" not in text
+
+
+def test_single_outlet_section_says_when_it_was_not_counted() -> None:
+    """An A1 rebuild stores no per-topic outlet counts and says so (never guess)."""
+    text = render((entry(),))
+    assert NO_DOMINANCE in text
 
 
 def test_writer_creates_the_file_and_reports_g3_pending(tmp_path, capsys) -> None:
