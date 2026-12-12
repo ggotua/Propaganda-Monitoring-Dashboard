@@ -1,6 +1,6 @@
 # STATUS — GTAF
 
-Last updated: **2026-12-12 (route A complete; SPEC-024 merged; A4 committed, awaiting the refit)**. The
+Last updated: **2026-12-12 (route A complete; SPEC-024 merged; the A4 refit done — G3 pending on the new sample)**. The
 pilot-window fit completed cleanly on the third attempt — run `9997e97f…`, status **`ok`**, 1 h 54 min, `chunk_mean` +
 `balanced` under D-055 — over 2026-11-01 … 11-30: **13,105 stored, 12,829 with a body, all 12,829 modelled, 2,496
 outliers, 19.46 % overall**, so D-055's **> 27.5 % fallback is not triggered** and `chunk_mean` stands (worst outlet GPB
@@ -11,15 +11,25 @@ verdict on that run is FAIL, recorded as D-056 (2026-12-11)**: eight topics judg
 11, 15, 13 — about 22 % of the assignments) and fourteen template, mixed or incoherent (0 the giant mixed cluster, 1 a
 catch-all, 3, 6, 5, 12, 14 a condolence template, 10 carrying the `1tvმეცნიერება` channel tag). FR-19 therefore still
 forbids presenting any topic figure as a finding — from *that* run; the sample, the two failed attempts and the full
-evidence are in [`WEB-TOPIC-COHERENCE.md`](WEB-TOPIC-COHERENCE.md) and [`AGENDA-PILOT-2026-11.md`](AGENDA-PILOT-2026-11.md).
+evidence are in [`AGENDA-PILOT-2026-11.md`](AGENDA-PILOT-2026-11.md), and that run's 16-topic sample is in git at
+`b66d5b8` because the committed [`WEB-TOPIC-COHERENCE.md`](WEB-TOPIC-COHERENCE.md) now carries the A4 sample.
 The diagnosed causes (a fit sample of 2,318 for 10,333 assignments, outlet boilerplate inside the embedded text, a
 newest-first G3 sampler, exact within-outlet duplicates) are answered by **SPEC-022 Amendment A4, approved by George
 2026-12-11**: clean the text before embedding and c-TF-IDF (title suffixes, hashtags/channel tags, HTML entities; bumps
 `chunker_version` so the vector cache misses), collapse exact within-outlet duplicates for the fit, raise the balanced
 cap to **2,000 per outlet** with `min_topic_size` **15**, and sample **2 representative + 5 random** headlines per topic
-with the outlet mix. A4 is **implemented, tested and merged** (2026-12-12, `0fabd27`), and its effect on the pilot
-window is the refit now running: cleaning bumps `CHUNKER_VERSION` to 2 so no A3 vector is reused, and the run records
-`text_cleaning = "a4-v1"`. **SPEC-022 Amendment A3 (the
+with the outlet mix. A4 is **implemented, tested and merged** (2026-12-12, `0fabd27`), and its refit of the pilot
+window has **finished**: run `4b591d54…`, status **`ok`**, 2 min of wall clock because every one of the 12,769 vectors
+came from the A3 cache (A4 bumped `CHUNKER_VERSION` to 2, so the first post-A4 run, `8684e03…`, embedded them all in
+94 min and this run reused them), with `text_cleaning = "a4-v1"` recorded. It found **127 topics** (smallest 17
+publications, largest 573), assigned **8,401** of the 12,829 modelled publications and left **4,428 outliers
+(34.52 %)**, labelled all 127 from the label cache for **USD 0.0000**, and reports `reportable = true`; the four topics
+the old floor had let through below 15 publications are gone, which is the 50-outlier difference to `8684e03…`
+(4,378, 34.13 %). The outlier rate is now flat across outlets (32.9 – 36.1 %), so it **exceeds D-055's 27.5 % fallback
+threshold** — a decision for George, recorded rather than taken. **G3 is pending on that run**: the new sample, 20 topics
+sampled largest-first from the 127 with 2 representative + 5 random headlines each and the outlet mix, is
+[`WEB-TOPIC-COHERENCE.md`](WEB-TOPIC-COHERENCE.md) and the measurement is §7 of
+[`AGENDA-PILOT-2026-11.md`](AGENDA-PILOT-2026-11.md); the pre-A4 sample D-056 judged is in git at `b66d5b8`. **SPEC-022 Amendment A3 (the
 embedding cache and staged writes) is implemented, tested and **merged** (2026-12-12, `publication_embeddings`,
 migration `022`, schema **22**; a re-run embeds only what it has not seen and the topics, assignments, metrics and
 outlet rows are staged before the first label call). **SPEC-022 Amendment

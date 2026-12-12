@@ -128,3 +128,74 @@ destroys up to two hours of deterministic work.
 - The pilot's second defect — a fit writes nothing until the labels return (embedding cache + staged writes) —
   recorded, not implemented.
 
+
+## 7. The A4 refit (2026-12-12)
+
+A4 was implemented, tested and merged (`0fabd27`); the pilot window was then refit as run
+`4b591d54dfd8462396d025345c083b5f`, stage `web_topics`, **status `ok`**, 2026-12-12 06:17:40 → 06:19:40 UTC
+(10:17:40 → 10:19:40 local, **2 min**). Same window and `balanced` sample as §1 — the only differences are A4's.
+
+| | value |
+|---|---|
+| stored / with body | 13,105 / 12,829 |
+| unique documents after the within-outlet dedupe | 12,769 (60 exact duplicate rows collapsed) |
+| **embeddings reused from the A3 cache** | **12,769** |
+| **embeddings computed** | **0** |
+| topics | **127** (smallest 17, largest 573 publications) |
+| assignments in the window | 8,401 |
+| outliers | **4,428 (34.52 %)** |
+| label calls / cost | 127, all cache hits, **USD 0.0000** |
+| reportable | **true** |
+
+Two minutes against §4's 114: the A3 cache served every vector, so this run only clustered. The *first* post-A4 run
+(`8684e03ba6fe45f2932ca25dc1fca02c`, 2026-12-11 19:51 → 21:25 UTC, 94 min) had to embed all 12,769 itself — A4 bumps
+`CHUNKER_VERSION` to 2, so no A3 vector matched — and it is that cache that made this second run cheap.
+
+### Per outlet
+
+| outlet | stored | with body | modelled | outliers | rate |
+|---|---:|---:|---:|---:|---:|
+| Imedi | 3,661 | 3,640 | 3,640 | 1,254 | 34.5 % |
+| Rustavi 2 | 3,323 | 3,289 | 3,289 | 1,082 | 32.9 % |
+| GPB | 2,707 | 2,695 | 2,695 | 973 | 36.1 % |
+| TV Pirveli | 1,841 | 1,841 | 1,841 | 641 | 34.8 % |
+| POSTV | 1,108 | 903 | 903 | 321 | 35.6 % |
+| Formula | 432 | 429 | 429 | 145 | 33.8 % |
+| Netgazeti | 32 | 31 | 31 | 11 | 35.5 % |
+| Publika | 1 | 1 | 1 | 1 | 100 % |
+
+The rate is now flat across outlets (32.9 – 36.1 %, Publika's single publication aside). §1's GPB outlier, 25.9 % against
+17.4 % at TV Pirveli, is gone: whatever separates out is no longer outlet-specific.
+
+### What moved against §1
+
+- **16 → 127 topics**, assignments 10,333 → 8,401 and outliers 2,496 → 4,428. Only **50** of the extra outliers are the
+  size floor (the four formerly sub-15 topics: `8684e03…` 4,378 → 4,428 here); the remaining rise is what HDBSCAN
+  returned as noise under `min_topic_size = 15` over a 2,000-per-outlet balanced sample. Whether that is A4 working as
+  intended or a parameter that now needs revisiting is G3's question, not this file's.
+- Outlier rate **19.46 % → 34.52 %**, so D-055's **> 27.5 % fallback is triggered by this fit**: the rule reads "refit
+  with `title_lead` + `balanced` only if the pilot window's outlier rate exceeds 27.5 %", and 34.52 % does. That refit
+  is a methodological decision for George — D-055 set the threshold against pre-A4 text, and whether cleaned text moves
+  the threshold with it is exactly the kind of call this file may not make.
+- **The floor holds.** The run before the floor fix (`8684e03…`) produced 131 topics and left four of them below
+  `min_topic_size = 15` once the count was taken over the window instead of the fit sample; the fix demoted exactly
+  those four, hence 127 topics, 8,401 assignments and 50 more outliers than `8684e03…` (4,378, 34.13 %). No topic in the
+  stored fit is smaller than 17 publications.
+
+### The reading, and the deliberate absence of a verdict
+
+These numbers make A4's effect measurable; they do not settle G3. §1's failure was that the *labels* described templates
+and channel boilerplate rather than subjects, and that is a property of the clusters, not of their count — a refit that
+finds more, smaller clusters can be better or worse for it. **The sample to judge is the new one**: 20 topics sampled
+largest-first from the 127 (the sampler's target), each with 2 representative + 5 random headlines and its outlet mix,
+in [`WEB-TOPIC-COHERENCE.md`](WEB-TOPIC-COHERENCE.md); the pre-A4 sample that D-056 judged is in git at `b66d5b8`.
+
+### The outage that followed
+
+The refit finished at 10:19:40 local, and the machine's clean power-off at **11:31:54** (event 1074 from `winlogon` on
+behalf of SYSTEM, no Kernel-Power 41 — a mains cut ended by a battery-critical shutdown) came 72 minutes later, so it
+interrupted no fit: nothing in the workspace was written between 10:19:42 and 11:32. The audit found exactly one
+`running` row — a 2026-11-13 YouTube collect with no end time — and closed it as `failed`; the System log shows the
+machine booted that day at 05:24 and recorded no shutdown until after 11-15, so that row is a collector abandoned during
+the IP block (D-033), not a casualty of any outage.
+
