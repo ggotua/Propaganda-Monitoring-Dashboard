@@ -1107,11 +1107,18 @@ def apply_size_floor(
         The surviving summaries, and assignments where a member of a dropped cluster is ``-1``.
 
     Notes:
+        The count is taken from ``assignments`` (``assignment_counts``), never from ``n_fit_sample``: a
+        ``balanced`` fit clusters a sample and then assigns the whole corpus, so a cluster can be large where it
+        was found and small where it is reported. The topic a reader sees is the corpus's, and storing
+        ``n_publications = 11`` beside ``is_topic(11) is False`` made the pilot refit contradict itself in four
+        rows.
+
         Demotion rather than deletion: a publication in a 3-item cluster is *unclassified*, and the
         run's outlier rate must say so. Silently dropping those assignments would flatter the outlier
         rate by exactly the size of the coincidence clusters.
     """
-    kept = {s.topic_id for s in summaries if is_topic(s.n_fit_sample, minimum=minimum)}
+    counts = assignment_counts(assignments)
+    kept = {s.topic_id for s in summaries if is_topic(counts.get(s.topic_id, 0), minimum=minimum)}
     kept_summaries = tuple(s for s in summaries if s.topic_id in kept)
     demoted = tuple(
         WebTopicAssignment(

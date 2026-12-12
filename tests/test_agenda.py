@@ -396,19 +396,40 @@ def test_method_version_distinguishes_strategies() -> None:
 
 
 def test_size_floor_demotes_rather_than_deletes() -> None:
-    """A 14-item cluster's members become outliers, so the outlier rate pays for them (E14-E16, A4)."""
+    """A 14-publication cluster's members become outliers, so the outlier rate pays for them (E14-E16, A4)."""
     summaries = (
         WebTopicSummary(topic_id=1, keywords=("a",), n_fit_sample=15),
         WebTopicSummary(topic_id=2, keywords=("b",), n_fit_sample=14),
     )
-    assignments = (
-        WebTopicAssignment(publication_id="a", topic_id=1),
-        WebTopicAssignment(publication_id="b", topic_id=2),
-    )
+    assignments = tuple(
+        WebTopicAssignment(publication_id=f"a{i}", topic_id=1) for i in range(15)
+    ) + tuple(WebTopicAssignment(publication_id=f"b{i}", topic_id=2) for i in range(14))
     kept, rewritten = apply_size_floor(summaries, assignments)
     assert [summary.topic_id for summary in kept] == [1]
-    assert dict((a.publication_id, a.topic_id) for a in rewritten) == {"a": 1, "b": -1}
-    assert inlier_total(rewritten) == 1
+    assert sum(1 for a in rewritten if a.publication_id.startswith("b") and a.topic_id == -1) == 14
+    assert inlier_total(rewritten) == 15
+
+
+def test_size_floor_counts_publications_not_fit_sample_members() -> None:
+    """A cluster of 19 sampled documents that keeps 11 publications is below the floor (A4, §5).
+
+    A `balanced` fit clusters a sample and then assigns the whole corpus, so a cluster can be large where it
+    was found and small where it is reported. The floor is about the topic a reader sees: storing
+    ``n_publications = 11`` beside a rule that says 11 is not a topic is the contradiction this covers.
+    The pilot refit of 2026-11-01..30 produced four such topics (11, 12, 13 and 14 publications), which is
+    how the fit-sample reading was caught.
+    """
+    summaries = (
+        WebTopicSummary(topic_id=1, keywords=("a",), n_fit_sample=19),
+        WebTopicSummary(topic_id=2, keywords=("b",), n_fit_sample=22),
+    )
+    assignments = tuple(
+        WebTopicAssignment(publication_id=f"t1-{i}", topic_id=1) for i in range(11)
+    ) + tuple(WebTopicAssignment(publication_id=f"t2-{i}", topic_id=2) for i in range(15))
+    kept, rewritten = apply_size_floor(summaries, assignments)
+    assert [summary.topic_id for summary in kept] == [2]
+    assert sum(1 for a in rewritten if a.topic_id == -1) == 11
+    assert inlier_total(rewritten) == 15
 
 
 def test_is_topic_uses_the_floor_inclusively() -> None:
