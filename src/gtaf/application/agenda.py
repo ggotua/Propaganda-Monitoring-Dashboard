@@ -50,6 +50,7 @@ from gtaf.domain.agenda import (
     CoherenceEntry,
     CoherenceHeadline,
     EmbeddingKey,
+    HeadlineProvenance,
     OutletBoilerplate,
     OutletCounts,
     OutletDominance,
@@ -57,6 +58,7 @@ from gtaf.domain.agenda import (
     ShareRow,
     StoredAgendaRun,
     StoredEmbedding,
+    StoredVectors,
     StoredWebTopic,
     TopicDocument,
     WebPublication,
@@ -84,6 +86,8 @@ from gtaf.domain.agenda import (
     outlet_week_cells,
     parse_topic_label,
     reportable_reason,
+    representatives_from_vectors,
+    sampled_headlines,
     strip_boilerplate_phrases,
     topic_label_prompt,
     validate_fit_sample,
@@ -682,6 +686,8 @@ def run_agenda(
     validator: TopicLabeller | None = None,
     min_publications: int = MIN_PUBLICATIONS,
     min_topic_size: int = MIN_TOPIC_SIZE_WEB,
+    model_id: str | None = None,
+    chunker_version: int | None = None,
 ) -> AgendaResult:
     """Fit one topic model over the window's web publications and store the agenda (FR-1…FR-10).
 
@@ -698,6 +704,9 @@ def run_agenda(
         validator: Optional second vendor for the cross-vendor agreement (FR-17).
         min_publications: Publications **with body** required before fitting (FR-7).
         min_topic_size: Cluster size below which a cluster is an outlier (§5).
+        model_id: The embedding model the engine loaded, recorded so a rebuild can find the vectors the run
+            computed (A3, FR-A4.6). None when the caller does not know it.
+        chunker_version: The windowing rule those vectors were computed under, recorded for the same reason.
 
     Returns:
         A summary of the run.
@@ -778,6 +787,8 @@ def run_agenda(
             "n_within_outlet_duplicates": n_duplicates_collapsed,
             "min_publications": min_publications,
             "min_topic_size": min_topic_size,
+            "model_id": model_id,
+            "chunker_version": chunker_version,
         },
         sort_keys=True,
     )
@@ -1050,6 +1061,14 @@ class CoherenceStore(Protocol):
         """Return ``topic_id -> {source_id: publications}`` from the run's stored assignments (D-057)."""
         ...
 
+    def stored_topic_members(self, run_id: str) -> dict[int, tuple[TopicDocument, ...]]:
+        """Return ``topic_id -> its assigned publications``, so the sample can be drawn from them (A4)."""
+        ...
+
+    def stored_topic_vectors(self, run_id: str) -> StoredVectors | None:
+        """Return the vectors the run was fitted with, per topic, or None when unattributable (A3)."""
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class StoredCoherence:
@@ -1064,6 +1083,9 @@ class StoredCoherence:
         entries: The sample, largest topic first.
         dominance: Each topic's largest outlet and its share, counted from the stored assignments (D-057) —
             the single-outlet count the G3 review reads, available without a refit.
+        provenance: The model and chunking rule whose stored vectors judged the representatives, with how many
+            sampled topics fell back to *newest*; None when no stored vector could be attributed to the run
+            (FR-A4.6, FR-A4.7).
     """
 
     run_id: str
@@ -1073,6 +1095,7 @@ class StoredCoherence:
     n_topics: int
     entries: tuple[CoherenceEntry, ...]
     dominance: tuple[OutletDominance, ...] = ()
+    provenance: HeadlineProvenance | None = None
 
 
 def coherence_from_store(
@@ -1101,6 +1124,12 @@ def coherence_from_store(
         the fit sample still prints the window's real counts. The outlet mix and the single-outlet count
         (D-057) are counted from the same stored assignments, so a rebuilt sample reports them exactly as
         the fit that produced the run would have — the count is presentation, not a new fit (A1).
+
+        The headlines are drawn by :func:`gtaf.domain.agenda.sampled_headlines`, the same function a fit
+        uses, and judged with the vectors the run stored (A3): two representative documents nearest each
+        topic's centre, then five random ones. Only a topic whose publications carry no stored vector falls
+        back to newest-first headlines, and :attr:`StoredCoherence.provenance` counts those so the file can
+        say how many (FR-A4.6, FR-A4.7).
     """
     info = store.stored_agenda_run(run_id)
     if info is None:
@@ -1110,9 +1139,28 @@ def coherence_from_store(
             else "no agenda run is stored; run `gtaf agenda` first"
         )
     topics = store.stored_web_topics(info.run_id)
-    headlines = store.stored_topic_headlines(
-        info.run_id, limit_per_topic=COHERENCE_HEADLINES_PER_TOPIC
+    members = store.stored_topic_members(info.run_id)
+    vectors = store.stored_topic_vectors(info.run_id)
+    by_topic: Mapping[int, Mapping[str, Sequence[float]]] = (
+        vectors.by_topic if vectors is not None else {}
     )
+    sampled = [
+        row.topic_id for row in sorted(topics, key=lambda t: (-t.n_assignments, t.topic_id))[:limit]
+    ]
+    judged = {topic_id: members[topic_id] for topic_id in sampled if by_topic.get(topic_id)}
+    unjudged = [topic_id for topic_id in sampled if topic_id not in judged]
+    headlines = sampled_headlines(
+        judged,
+        representatives=representatives_from_vectors(
+            {topic_id: by_topic[topic_id] for topic_id in judged},
+            per_topic=REPRESENTATIVE_PER_TOPIC,
+        ),
+    )
+    if unjudged:
+        newest = store.stored_topic_headlines(
+            info.run_id, limit_per_topic=COHERENCE_HEADLINES_PER_TOPIC
+        )
+        headlines.update({topic_id: newest.get(topic_id, ()) for topic_id in unjudged})
     outlet_mixes = store.stored_topic_outlets(info.run_id)
     return StoredCoherence(
         run_id=info.run_id,
@@ -1130,4 +1178,14 @@ def coherence_from_store(
             limit=limit,
         ),
         dominance=outlet_dominance_from_mixes(outlet_mixes),
+        provenance=(
+            HeadlineProvenance(
+                model_id=vectors.model_id,
+                chunker_version=vectors.chunker_version,
+                n_judged=len(judged),
+                n_unjudged=len(unjudged),
+            )
+            if vectors is not None
+            else None
+        ),
     )

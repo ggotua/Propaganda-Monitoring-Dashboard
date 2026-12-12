@@ -233,6 +233,29 @@ def test_freeze_boilerplate_is_content_addressed_and_hashes_its_bytes(
     assert len(list(tmp_path.glob("*.json"))) == 1, "the same list never grows a second file"
 
 
+def test_the_frozen_list_on_disk_hashes_to_the_digest_the_run_records(
+    initialized_db: Path, tmp_path: Path
+) -> None:
+    """A5.7: the cited sha256 is the file's own digest, so an outside `sha256sum` must agree.
+
+    `Path.write_text` translates `\\n` to `\\r\\n` on Windows, so the bytes on disk were not the bytes that
+    were hashed and every external check of the citation failed.
+    """
+    import hashlib
+
+    conn = connect(initialized_db)
+    try:
+        repo = DuckDBRepository(conn, boilerplate_root=tmp_path)
+        payload = '{"window_start": "2026-11-01",\n "window_end": "2026-11-30"}\n'
+        path, digest = repo.freeze_boilerplate(payload)
+    finally:
+        conn.close()
+
+    on_disk = Path(path).read_bytes()
+    assert on_disk == payload.encode("utf-8"), "the file keeps the payload's LF endings"
+    assert hashlib.sha256(on_disk).hexdigest() == digest, "the cited digest is the file's own"
+
+
 def test_run_lifecycle(initialized_db: Path) -> None:
     """A run opens as `running` and finalises with status, counts and watermark (INV-8)."""
     conn = connect(initialized_db)

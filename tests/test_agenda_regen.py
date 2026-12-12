@@ -6,13 +6,24 @@ read what the run stored — topics, labels, assignments, publications — and n
 
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
-from gtaf.application.agenda import coherence_from_store
-from gtaf.domain.agenda import COHERENCE_HEADLINES_PER_TOPIC, WebTopicAssignment
+from gtaf.application.agenda import coherence_entries, coherence_from_store
+from gtaf.domain.agenda import (
+    COHERENCE_HEADLINES_PER_TOPIC,
+    RANDOM_HEADLINES_PER_TOPIC,
+    REPRESENTATIVE_PER_TOPIC,
+    EmbeddingKey,
+    StoredEmbedding,
+    TopicDocument,
+    WebTopicAssignment,
+    WebTopicSummary,
+    representatives_from_vectors,
+)
 from gtaf.infrastructure.db import connect
 from gtaf.infrastructure.repository import DuckDBRepository
 
@@ -20,6 +31,9 @@ WINDOW_START = date(2026, 11, 1)
 WINDOW_END = date(2026, 11, 30)
 METHOD_VERSION = "webtopic-fake-chunk_mean-1"
 RUN_ID = "run-stored"
+MODEL_ID = "sentence-transformers/fake-mpnet"
+STRATEGY = "chunk_mean"
+CHUNKER_VERSION = 5
 
 
 def _publication(
@@ -43,12 +57,25 @@ def _publication(
     )
 
 
-def _stored_run(conn, *, topics: int = 2, big_members: int = 12, small_members: int = 4) -> None:
+def _stored_run(
+    conn,
+    *,
+    topics: int = 2,
+    big_members: int = 12,
+    small_members: int = 4,
+    params: str = "{}",
+) -> None:
     """Write a run's rows straight into the tables, bypassing the fit (its cost is the point)."""
     conn.execute(
         "INSERT INTO runs (run_id, stage, status, started_at, finished_at, n_items, params_json)"
-        " VALUES (?, 'web_topics', 'ok', ?, ?, ?, '{}')",
-        [RUN_ID, datetime(2026, 12, 11, 10, 0, 0), datetime(2026, 12, 11, 12, 0, 0), 16],
+        " VALUES (?, 'web_topics', 'ok', ?, ?, ?, ?)",
+        [
+            RUN_ID,
+            datetime(2026, 12, 11, 10, 0, 0),
+            datetime(2026, 12, 11, 12, 0, 0),
+            16,
+            params,
+        ],
     )
     conn.execute(
         "INSERT INTO web_topic_metrics (run_id, window_start, window_end, n_stored, n_with_body,"
@@ -92,6 +119,50 @@ def _seed(conn, repo: DuckDBRepository, *, topics: int = 2) -> None:
     )
 
 
+def _params_record(
+    *, model_id: str | None = MODEL_ID, chunker_version: int | None = CHUNKER_VERSION
+) -> str:
+    """Return a run's parameters as `run_agenda` now writes them (A3's triple included)."""
+    return json.dumps(
+        {"strategy": STRATEGY, "model_id": model_id, "chunker_version": chunker_version},
+        sort_keys=True,
+    )
+
+
+def _store_vectors(
+    repo: DuckDBRepository,
+    vectors: dict[str, tuple[float, ...]],
+    *,
+    created_at: datetime | None = None,
+    chunker_version: int = CHUNKER_VERSION,
+    model_id: str = MODEL_ID,
+) -> None:
+    """Store one generation of vectors, as the fit's cache wrote them (SPEC-022 A3)."""
+    repo.store_embeddings(
+        [
+            StoredEmbedding(
+                key=EmbeddingKey(
+                    publication_id=publication_id,
+                    model_id=model_id,
+                    strategy=STRATEGY,
+                    chunker_version=chunker_version,
+                ),
+                vector=vector,
+            )
+            for publication_id, vector in vectors.items()
+        ],
+        created_at=created_at,
+    )
+
+
+def _topic_one_vectors() -> dict[str, tuple[float, ...]]:
+    """Ten documents at one pole and two at another, so the centre and its nearest members are known."""
+    vectors = {f"big-{index:02d}": (1.0, 0.0, 0.0) for index in range(10)}
+    vectors["big-10"] = (0.0, 1.0, 0.0)
+    vectors["big-11"] = (0.0, 1.0, 0.0)
+    return vectors
+
+
 def test_rebuilt_sample_counts_the_window_and_the_sample_beside_each_other(
     initialized_db: Path,
 ) -> None:
@@ -120,7 +191,10 @@ def test_rebuilt_sample_counts_the_window_and_the_sample_beside_each_other(
 def test_rebuilt_sample_caps_every_topic_at_seven_and_marks_newest(
     initialized_db: Path,
 ) -> None:
-    """A4: a rebuild has no vectors, so every topic shows seven newest headlines marked *newest* (FR-A4.7)."""
+    """A4: a run whose publications carry no stored vector shows seven newest headlines, marked *newest*.
+
+    FR-A4.7: the fallback is always visible — newest-first is never presented as typical.
+    """
     conn = connect(initialized_db)
     try:
         repo = DuckDBRepository(conn)
@@ -241,3 +315,178 @@ def test_rebuilding_a_run_that_does_not_exist_is_refused(initialized_db: Path) -
             coherence_from_store(repo, run_id="nope")
     finally:
         conn.close()
+
+
+def test_a_rebuilt_sample_judges_representatives_from_the_stored_vectors(
+    initialized_db: Path,
+) -> None:
+    """A4 on a rebuild: two documents nearest the topic's centre, then five drawn with seed 42.
+
+    The run stored its vectors (A3), so a rebuild has exactly what the fit had and must judge with it
+    rather than fall back to newest-first headlines.
+    """
+    conn = connect(initialized_db)
+    try:
+        repo = DuckDBRepository(conn)
+        _seed(conn, repo)
+        conn.execute("UPDATE runs SET params_json = ? WHERE run_id = ?", [_params_record(), RUN_ID])
+        vectors = _topic_one_vectors()
+        vectors.update({f"small-{index:02d}": (0.0, 0.0, 1.0) for index in range(4)})
+        _store_vectors(repo, vectors)
+        sample = coherence_from_store(repo)
+    finally:
+        conn.close()
+
+    big, small = sample.entries
+    kinds = [headline.kind for headline in big.headlines]
+    assert kinds == ["representative"] * REPRESENTATIVE_PER_TOPIC + ["random"] * (
+        RANDOM_HEADLINES_PER_TOPIC
+    ), "two representatives first, then five random headlines (FR-A4.6)"
+    assert [h.title for h in big.headlines[:REPRESENTATIVE_PER_TOPIC]] == [
+        "headline big-00",
+        "headline big-01",
+    ], "the ten documents at the centre tie on similarity, so the id breaks the tie"
+    rep_titles = {h.title for h in big.headlines[:REPRESENTATIVE_PER_TOPIC]}
+    assert not rep_titles & {h.title for h in big.headlines[REPRESENTATIVE_PER_TOPIC:]}
+    assert small.headlines[0].kind == "representative"
+    assert sample.provenance is not None
+    assert (sample.provenance.model_id, sample.provenance.chunker_version) == (
+        MODEL_ID,
+        CHUNKER_VERSION,
+    )
+    assert (sample.provenance.n_judged, sample.provenance.n_unjudged) == (2, 0)
+
+
+def test_a_rebuilt_sample_marks_newest_only_for_the_topics_without_vectors(
+    initialized_db: Path,
+) -> None:
+    """A topic whose publications carry no stored vector cannot be judged: its headlines say *newest*."""
+    conn = connect(initialized_db)
+    try:
+        repo = DuckDBRepository(conn)
+        _seed(conn, repo)
+        conn.execute("UPDATE runs SET params_json = ? WHERE run_id = ?", [_params_record(), RUN_ID])
+        _store_vectors(repo, _topic_one_vectors())
+        sample = coherence_from_store(repo)
+    finally:
+        conn.close()
+
+    big, small = sample.entries
+    assert big.headlines[0].kind == "representative"
+    assert all(headline.kind == "newest" for headline in small.headlines), (
+        "four small-* publications, no vectors: the fallback is stated, never dressed as typical"
+    )
+    assert sample.provenance is not None
+    assert (sample.provenance.n_judged, sample.provenance.n_unjudged) == (1, 1)
+
+
+def test_the_rebuild_samples_exactly_as_the_a4_fit_does(initialized_db: Path) -> None:
+    """One sampler, one answer: the rebuilt entry equals what the fit itself would have printed."""
+    conn = connect(initialized_db)
+    try:
+        repo = DuckDBRepository(conn)
+        _seed(conn, repo)
+        conn.execute("UPDATE runs SET params_json = ? WHERE run_id = ?", [_params_record(), RUN_ID])
+        vectors = _topic_one_vectors()
+        vectors.update({f"small-{index:02d}": (0.0, 0.0, 1.0) for index in range(4)})
+        _store_vectors(repo, vectors)
+        rebuilt = coherence_from_store(repo)
+
+        assigned = [f"big-{index:02d}" for index in range(12)] + [
+            f"small-{index:02d}" for index in range(4)
+        ]
+        documents = [
+            TopicDocument(
+                publication_id=publication_id,
+                source_id="imedi",
+                title=f"headline {publication_id}",
+                body="",
+                published_on=WINDOW_START + timedelta(days=index % 28),
+            )
+            for index, publication_id in enumerate(assigned)
+        ]
+        members = {
+            1: {pid: vectors[pid] for pid in assigned if pid.startswith("big")},
+            2: {pid: vectors[pid] for pid in assigned if pid.startswith("small")},
+        }
+        fresh = coherence_entries(
+            (
+                WebTopicSummary(topic_id=1, keywords=("a", "b"), n_fit_sample=12),
+                WebTopicSummary(topic_id=2, keywords=("c",), n_fit_sample=1),
+            ),
+            [_assignment(publication_id) for publication_id in assigned],
+            documents,
+            {1: "დიდი თემა"},
+            representatives=representatives_from_vectors(
+                members, per_topic=REPRESENTATIVE_PER_TOPIC
+            ),
+        )
+    finally:
+        conn.close()
+
+    assert rebuilt.entries == fresh, "a rebuild must not sample differently from the fit (FR-A4.6)"
+
+
+def test_the_rebuild_reads_the_vectors_the_run_itself_wrote(initialized_db: Path) -> None:
+    """A run that recorded no triple still resolves one: the generation written inside its own hours.
+
+    `publication_embeddings` keeps one generation per chunker version, and the corpus was embedded by
+    several. Reading the wrong one would judge the sample against a text this run never fitted.
+    """
+    conn = connect(initialized_db)
+    try:
+        repo = DuckDBRepository(conn)
+        _seed(conn, repo)
+        conn.execute(
+            "UPDATE runs SET params_json = ? WHERE run_id = ?",
+            [json.dumps({"strategy": STRATEGY}), RUN_ID],
+        )
+        _store_vectors(
+            repo,
+            _topic_one_vectors(),
+            created_at=datetime(2026, 12, 11, 9, 0, 0),
+            chunker_version=2,
+        )
+        _store_vectors(
+            repo,
+            _topic_one_vectors(),
+            created_at=datetime(2026, 12, 11, 10, 30, 0),
+            chunker_version=CHUNKER_VERSION,
+        )
+        sample = coherence_from_store(repo)
+    finally:
+        conn.close()
+
+    assert sample.provenance is not None, "the run's own vectors are stored, so they are read"
+    assert sample.provenance.chunker_version == CHUNKER_VERSION
+    assert "newest" not in {headline.kind for headline in sample.entries[0].headlines}
+
+
+def test_two_ambient_vector_generations_are_refused_rather_than_guessed(
+    initialized_db: Path,
+) -> None:
+    """Two generations written inside one run's hours: neither is chosen, and the sample says so."""
+    conn = connect(initialized_db)
+    try:
+        repo = DuckDBRepository(conn)
+        _seed(conn, repo)
+        _store_vectors(
+            repo,
+            _topic_one_vectors(),
+            created_at=datetime(2026, 12, 11, 10, 30, 0),
+            chunker_version=4,
+        )
+        _store_vectors(
+            repo,
+            _topic_one_vectors(),
+            created_at=datetime(2026, 12, 11, 11, 0, 0),
+            chunker_version=CHUNKER_VERSION,
+        )
+        sample = coherence_from_store(repo)
+    finally:
+        conn.close()
+
+    assert sample.provenance is None, "no triple can be attributed to this run, so none is claimed"
+    assert all(
+        headline.kind == "newest" for entry in sample.entries for headline in entry.headlines
+    )

@@ -25,6 +25,7 @@ from gtaf.domain.agenda import (
     StoredEmbedding,
     WebTopicAssignment,
     WebTopicSummary,
+    representatives_from_vectors,
 )
 from gtaf.domain.topics import OUTLIER_TOPIC_ID
 from gtaf.infrastructure.topics_bertopic import DEFAULT_MODEL, BertopicEngine
@@ -241,40 +242,22 @@ class WebTopicsEngine:
             ``topic_id -> publication ids``, ordered by descending cosine similarity to the topic's centroid.
 
         Notes:
-            The centroid is the mean of the topic's unit vectors and the similarity is measured against it, so the
-            answer is the documents that sit where the cluster actually is rather than the ones published most
-            recently. Ties break on the publication id, so two runs of one corpus agree (FR-11).
+            The arithmetic is :func:`gtaf.domain.agenda.representatives_from_vectors`, which a rebuild from a
+            stored run calls with the run's own vectors: one definition, so a refit and a rebuild cannot pick
+            different representatives for one corpus (FR-11).
 
             A document whose vector this engine never computed — the plain ``title_lead`` path embeds elsewhere —
             cannot be judged and is left out; the caller then samples randomly and says so (FR-A4.7).
         """
-        import numpy as np
-
-        members: dict[int, list[str]] = {}
+        members: dict[int, dict[str, Sequence[float]]] = {}
         for assignment in assignments:
             if assignment.topic_id == OUTLIER_TOPIC_ID:
                 continue
-            if assignment.publication_id not in self._vectors:
+            vector = self._vectors.get(assignment.publication_id)
+            if vector is None:
                 continue
-            members.setdefault(assignment.topic_id, []).append(assignment.publication_id)
-
-        chosen: dict[int, tuple[str, ...]] = {}
-        for topic_id, publication_ids in members.items():
-            matrix = np.vstack(
-                [np.asarray(self._vectors[pid], dtype="float64") for pid in publication_ids]
-            )
-            norms = np.linalg.norm(matrix, axis=1)
-            norms[norms == 0] = 1.0
-            unit = matrix / norms[:, None]
-            centroid = unit.mean(axis=0)
-            centroid_norm = float(np.linalg.norm(centroid)) or 1.0
-            similarity = unit @ (centroid / centroid_norm)
-            order = sorted(
-                range(len(publication_ids)),
-                key=lambda index: (-float(similarity[index]), publication_ids[index]),
-            )
-            chosen[topic_id] = tuple(publication_ids[index] for index in order[:per_topic])
-        return chosen
+            members.setdefault(assignment.topic_id, {})[assignment.publication_id] = vector
+        return representatives_from_vectors(members, per_topic=per_topic)
 
     def _embed_texts(self, texts: Sequence[str]) -> Any:
         """Embed texts in token windows and average the window vectors (the uncached path)."""

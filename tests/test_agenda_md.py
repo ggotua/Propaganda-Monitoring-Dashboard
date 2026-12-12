@@ -12,6 +12,7 @@ from gtaf.domain.agenda import (
     SINGLE_OUTLET_SHARE,
     CoherenceEntry,
     CoherenceHeadline,
+    HeadlineProvenance,
     OutletDominance,
 )
 from gtaf.presentation.agenda_md import (
@@ -55,6 +56,8 @@ def render(
     n_topics: int = 5,
     verdict: str | None = None,
     dominance: tuple[OutletDominance, ...] | None = None,
+    provenance: HeadlineProvenance | None = None,
+    rebuilt: bool = False,
 ) -> str:
     """Render the sample with the fixed run header."""
     return render_coherence_markdown(
@@ -67,6 +70,8 @@ def render(
         generated_on=date(2026, 11, 2),
         verdict=verdict,
         dominance=dominance,
+        provenance=provenance,
+        rebuilt=rebuilt,
     )
 
 
@@ -236,3 +241,105 @@ def test_writer_creates_the_file_and_reports_g3_pending(tmp_path, capsys) -> Non
     printed = capsys.readouterr().out
     assert "coherence sample: 1 topic(s)" in printed
     assert "G3" in printed and "pending" in printed
+
+
+def test_a_successful_write_leaves_no_temporary_file_behind(tmp_path) -> None:
+    """The atomic write is invisible when it works: one file, no `.tmp` sibling."""
+    from gtaf.cli import _write_coherence_sample
+
+    out = tmp_path / "sample.md"
+    assert _write_coherence_sample(
+        out,
+        (entry(),),
+        run_id="run-7",
+        method_version="m",
+        window_start=WINDOW_START,
+        window_end=WINDOW_END,
+        n_topics=5,
+    )
+    assert out.is_file()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["sample.md"]
+
+
+def test_a_refused_write_keeps_the_previous_sample_and_logs_the_event(
+    tmp_path, monkeypatch, caplog
+) -> None:
+    """A locked destination must not replace a good file with a partial one, and must not be silent."""
+    import logging
+    import os
+
+    import gtaf.cli as cli
+
+    out = tmp_path / "sample.md"
+    out.write_text("an earlier, complete sample", encoding="utf-8")
+
+    def refuse(source, destination):  # type: ignore[no-untyped-def]
+        raise PermissionError(13, "locked by another process")
+
+    monkeypatch.setattr(cli.os, "replace", refuse)
+    logger = logging.getLogger("gtaf.test.coherence")
+    with caplog.at_level(logging.WARNING, logger="gtaf.test.coherence"):
+        written = cli._write_coherence_sample(
+            out,
+            (entry(),),
+            run_id="run-7",
+            method_version="m",
+            window_start=WINDOW_START,
+            window_end=WINDOW_END,
+            n_topics=5,
+            logger=logger,
+        )
+
+    assert written is False
+    assert out.read_text(encoding="utf-8") == "an earlier, complete sample", (
+        "the previous sample survives a refused write"
+    )
+    assert not (tmp_path / "sample.md.tmp").exists(), "the half-written file is cleaned up"
+    assert os.replace is refuse, "the test's refusal is what failed, not the real replace"
+    assert "agenda.coherence_write_failed" in caplog.text
+    record = caplog.records[-1]
+    assert record.fields["run"] == "run-7"
+    assert record.fields["path"] == str(out)
+
+
+# --- representative provenance (FR-A4.6, FR-A4.7) ------------------------------------------------
+
+
+def test_sample_says_which_vectors_judged_the_representatives() -> None:
+    """A rebuild with stored vectors must say which model and chunking judged the sample.
+
+    A reader comparing two samples needs to know they were judged against the same text rule.
+    """
+    text = render(
+        (entry(),),
+        provenance=HeadlineProvenance(
+            model_id="sentence-transformers/mpnet", chunker_version=5, n_judged=20, n_unjudged=0
+        ),
+        rebuilt=True,
+    )
+    assert "stored vectors" in text
+    assert "sentence-transformers/mpnet" in text
+    assert "chunker 5" in text
+    assert "all 20 sampled topic(s)" in text
+    assert "no topic falls back to newest-first" in text
+
+
+def test_sample_says_how_many_topics_fell_back_to_newest() -> None:
+    """FR-A4.7: the fallback is counted and named, never hidden among the judged topics."""
+    text = render(
+        (entry(),),
+        provenance=HeadlineProvenance(
+            model_id="sentence-transformers/mpnet", chunker_version=5, n_judged=18, n_unjudged=2
+        ),
+        rebuilt=True,
+    )
+    assert "18 of 20 sampled topic(s)" in text
+    assert "2 topic(s) hold no stored vector and are marked **newest**" in text
+
+
+def test_sample_never_claims_a_rebuild_has_no_vectors() -> None:
+    """The old blanket claim is gone: a rebuild reads the run's vectors when they are stored."""
+    text = render((entry(),), rebuilt=True)
+    assert "A rebuilt sample has no vectors" not in text
+    assert "no stored vector" in text, "a *newest* headline is still explained as the fallback"
+    assert "Regenerated from the stored run" in text, "the header says it was rebuilt, not refitted"

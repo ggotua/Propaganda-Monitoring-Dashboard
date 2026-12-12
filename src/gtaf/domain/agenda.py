@@ -17,6 +17,7 @@ is imported so the two stages can never disagree (FR-20).
 from __future__ import annotations
 
 import html
+import math
 import random
 import re
 from collections import Counter
@@ -1664,8 +1665,9 @@ class CoherenceHeadline:
         source_id: Outlet that published it.
         title: The headline as published (cleaned of its outlet suffix, A4).
         kind: Why this headline is in the sample: ``representative`` (a typical member, A4), ``random`` (drawn
-            from the topic's whole membership, A4) or ``newest`` (a rebuild from the stored run, which has no
-            vectors — FR-A4.7). A reader must be able to tell a typical document from a recent one.
+            from the topic's whole membership, A4) or ``newest`` (the fallback when a topic's vectors are not
+            stored, so the sample cannot judge it — FR-A4.7). A reader must be able to tell a typical
+            document from a recent one.
     """
 
     published_on: date
@@ -1700,6 +1702,38 @@ class CoherenceEntry:
     headlines: tuple[CoherenceHeadline, ...]
     headline_cap: int
     outlet_mix: tuple[tuple[str, int], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class HeadlineProvenance:
+    """Which vectors judged a rebuilt sample's representative documents (FR-A4.6, FR-A4.7).
+
+    Attributes:
+        model_id: The model whose stored vectors were read.
+        chunker_version: The windowing rule those vectors were computed under (SPEC-022 A3).
+        n_judged: Sampled topics whose representatives came from the stored vectors.
+        n_unjudged: Sampled topics that held no stored vector and show *newest* headlines instead.
+    """
+
+    model_id: str
+    chunker_version: int
+    n_judged: int
+    n_unjudged: int
+
+
+@dataclass(frozen=True, slots=True)
+class StoredVectors:
+    """One generation of stored vectors, read back so a rebuild can judge without a refit (SPEC-022 A3).
+
+    Attributes:
+        model_id: The model that produced them.
+        chunker_version: The windowing rule they were computed under.
+        by_topic: ``topic_id -> {publication_id: vector}`` for the run's assigned publications.
+    """
+
+    model_id: str
+    chunker_version: int
+    by_topic: Mapping[int, Mapping[str, Sequence[float]]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1910,6 +1944,92 @@ def _outlet_mix(members: Sequence[TopicDocument]) -> tuple[tuple[str, int], ...]
     return tuple(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
 
 
+def _unit_vector(vector: Sequence[float]) -> list[float]:
+    """Return ``vector`` scaled to length one; a zero vector stays zero and adds no direction (A4)."""
+    values = [float(value) for value in vector]
+    norm = math.sqrt(sum(value * value for value in values))
+    if norm == 0.0:
+        return values
+    return [value / norm for value in values]
+
+
+def representatives_from_vectors(
+    members: Mapping[int, Mapping[str, Sequence[float]]],
+    *,
+    per_topic: int = REPRESENTATIVE_PER_TOPIC,
+) -> dict[int, tuple[str, ...]]:
+    """Return each topic's members nearest its own centre, most similar first (FR-A4.6).
+
+    Args:
+        members: ``topic_id -> {publication_id: vector}``. A document whose vector the run never stored is
+            absent and so cannot be judged.
+        per_topic: How many documents to return per topic.
+
+    Returns:
+        ``topic_id -> publication ids``, closest to the topic's centroid first, ties broken by id.
+
+    Notes:
+        This is the one definition of *typical*: the clustering engine delegates to it and a rebuild calls it
+        with the run's stored vectors, so a refit and a rebuild cannot print different representatives for one
+        corpus (FR-11). The centroid is the mean of the topic's unit vectors and the similarity is their cosine
+        against it — the documents that sit where the cluster actually is, not the newest ones.
+    """
+    chosen: dict[int, tuple[str, ...]] = {}
+    for topic_id, vectors in members.items():
+        if not vectors:
+            continue
+        ids = sorted(vectors)
+        units = [_unit_vector(vectors[publication_id]) for publication_id in ids]
+        centroid = [0.0] * len(units[0])
+        for unit in units:
+            for index, value in enumerate(unit):
+                centroid[index] += value
+        mean = [value / len(units) for value in centroid]
+        centroid_norm = math.sqrt(sum(value * value for value in mean)) or 1.0
+        direction = [value / centroid_norm for value in mean]
+        similarity = [
+            sum(unit_value * centre for unit_value, centre in zip(unit, direction, strict=True))
+            for unit in units
+        ]
+        order = sorted(range(len(ids)), key=lambda index: (-similarity[index], ids[index]))
+        chosen[topic_id] = tuple(ids[index] for index in order[:per_topic])
+    return chosen
+
+
+def sampled_headlines(
+    members: Mapping[int, Sequence[TopicDocument]],
+    *,
+    representatives: Mapping[int, Sequence[str]] | None = None,
+) -> dict[int, tuple[CoherenceHeadline, ...]]:
+    """Return each topic's two representative documents and five random headlines (FR-A4.6).
+
+    Args:
+        members: ``topic_id -> its publications``; order does not matter, the draw orders them newest first.
+        representatives: ``topic_id -> publication ids``, most typical first, as
+            :func:`representatives_from_vectors` (or the engine, which delegates to it) judged them. A topic
+            absent here has no vectors to judge with.
+
+    Returns:
+        ``topic_id -> headlines``, representative documents first, then the random five.
+
+    Notes:
+        A fresh fit and a rebuild from a stored run both come through here, so the sample a reader compares
+        with an earlier one is assembled by one function in both cases. The random five keep A4's seeded,
+        outlet-stratified draw (:func:`_sample_headlines`), so the rebuild is reproducible.
+    """
+    sampled: dict[int, tuple[CoherenceHeadline, ...]] = {}
+    for topic_id, found in members.items():
+        ordered = sorted(
+            found, key=lambda d: (d.published_on, d.source_id, d.publication_id), reverse=True
+        )
+        sampled[topic_id] = _sample_headlines(
+            ordered,
+            representative_ids=(representatives or {}).get(topic_id, ()),
+            topic_id=topic_id,
+        )
+    return sampled
+
+
 def _sample_headlines(
     members: Sequence[TopicDocument],
     *,
@@ -2011,9 +2131,10 @@ def coherence_entries_from_rows(
 
     Notes:
         This is the single place the sample is assembled, so a rebuilt sample and a fresh fit cannot
-        disagree about ordering or sizing. What they *cannot* agree on is representativeness — a rebuild has no
-        vectors — so the caller marks each headline's :attr:`CoherenceHeadline.kind` and the printer says so
-        (FR-A4.7).
+        disagree about ordering or sizing. A rebuild judges representativeness from the vectors the run
+        stored (:func:`representatives_from_vectors`); only a topic whose vectors are absent falls back to
+        newest-first headlines, and the caller marks each headline's :attr:`CoherenceHeadline.kind` so the
+        printer can say so (FR-A4.7).
     """
     entries: list[CoherenceEntry] = []
     ordered = sorted(topics, key=lambda t: (-t.n_assignments, t.topic_id))[:limit]
@@ -2074,18 +2195,8 @@ def coherence_entries(
         if document is None:
             continue
         members.setdefault(assignment.topic_id, []).append(document)
-    headlines: dict[int, tuple[CoherenceHeadline, ...]] = {}
-    mixes: dict[int, tuple[tuple[str, int], ...]] = {}
-    for topic_id, found in members.items():
-        ordered = sorted(
-            found, key=lambda d: (d.published_on, d.source_id, d.publication_id), reverse=True
-        )
-        headlines[topic_id] = _sample_headlines(
-            ordered,
-            representative_ids=(representatives or {}).get(topic_id, ()),
-            topic_id=topic_id,
-        )
-        mixes[topic_id] = _outlet_mix(found)
+    headlines = sampled_headlines(members, representatives=representatives)
+    mixes = {topic_id: _outlet_mix(found) for topic_id, found in members.items()}
     rows = tuple(
         StoredWebTopic(
             topic_id=summary.topic_id,

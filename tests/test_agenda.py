@@ -7,6 +7,7 @@ mistake or a broken seam rather than a model's mood.
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from datetime import date
 from typing import Any
@@ -59,6 +60,7 @@ from gtaf.domain.agenda import (
     parse_topic_label,
     prevalence_cells,
     reportable_reason,
+    representatives_from_vectors,
     topic_label_prompt,
     validate_fit_sample,
     validate_strategy,
@@ -852,6 +854,61 @@ def test_a_complete_run_stores_topics_assignments_and_metrics() -> None:
     assert all(row.label_ka is None for row in repo.topics), "no labeller means NULL labels (FR-16)"
 
 
+def test_a_fit_records_the_embedding_triple_so_a_rebuild_can_find_its_vectors() -> None:
+    """A3/A4: the run names the model and windowing rule it embedded with — a rebuild reads nothing else."""
+    stored = many_publications(6)
+    repo = FakeRepo()
+    run_agenda(
+        FakeReader(stored),
+        bodies_for(stored),
+        FakeEngine(),
+        repo,
+        start=MONDAY,
+        end=MONDAY,
+        min_publications=3,
+        min_topic_size=6,
+        model_id="sentence-transformers/paraphrase-multilingual-mpnet-base-v2",
+        chunker_version=5,
+    )
+    params = json.loads(repo.started[-1][1])
+    assert params["model_id"] == "sentence-transformers/paraphrase-multilingual-mpnet-base-v2"
+    assert params["chunker_version"] == 5
+
+
+def test_a_stored_run_exits_zero_when_its_sample_cannot_be_written(tmp_path, capsys) -> None:
+    """A5.7: a completed fit must not look failed because the markdown write was refused.
+
+    The pilot's own run hit this: the fit stored 122 topics and the doc write raised `PermissionError`,
+    and the command exited 1. The run id must be printed before the write, so the evidence of success
+    is on screen even when the writer fails.
+    """
+    from gtaf.cli import _finish_agenda
+
+    stored = many_publications(6)
+    repo = FakeRepo()
+    result = run_agenda(
+        FakeReader(stored),
+        bodies_for(stored),
+        FakeEngine(),
+        repo,
+        start=MONDAY,
+        end=MONDAY,
+        min_publications=3,
+        min_topic_size=6,
+    )
+    out = tmp_path / "WEB-TOPIC-COHERENCE.md"
+    out.mkdir()  # a directory where a file is expected: the replace step must fail
+
+    code = _finish_agenda(result, out=out)
+
+    captured = capsys.readouterr()
+    assert code == 0, "a stored run is a success, whatever the writer did"
+    assert f"run {result.run_id}" in captured.out, "the run id is printed before the write"
+    assert "was not written" in captured.err
+    assert result.n_topics == 1
+    assert [(run_id, status) for run_id, status, _ in repo.finished] == [("run-1", "ok")]
+
+
 def test_balanced_fit_runs_on_the_sample_and_assigns_the_whole_corpus() -> None:
     """Only the *fit* differs between samples; every publication is still assigned (§4.3 step 5)."""
     stored = many_publications(4, source_id="imedi") + many_publications(2, source_id="tvpirveli")
@@ -1369,3 +1426,25 @@ def test_shares_print_from_the_stored_gate_and_keep_the_remainder() -> None:
     assert result.unlabelled_topics == ()
     assert [row.label for row in result.rows] == ["topic one", UNCLASSIFIED_LABEL]
     assert result.rows[-1].unclassified == 1
+
+
+def test_representatives_are_the_documents_nearest_the_topics_centre() -> None:
+    """A4: the typical members are the ones closest to the centroid, not the newest (§A4.6).
+
+    With a=(1,0), b≈(0.99,0.11) and c=(0,1) the unit mean points between a and b, and b — closest to
+    that direction — comes first even though a is the extreme.
+    """
+    members = {1: {"a": (1.0, 0.0), "b": (0.9, 0.1), "c": (0.0, 1.0)}}
+    assert representatives_from_vectors(members, per_topic=2) == {1: ("b", "a")}
+
+
+def test_representatives_break_a_tie_by_publication_id() -> None:
+    """FR-11: two runs of one corpus must pick the same two documents, so ties are ordered by id."""
+    members = {7: {"z": (1.0, 0.0), "y": (1.0, 0.0), "x": (1.0, 0.0)}}
+    assert representatives_from_vectors(members, per_topic=2) == {7: ("x", "y")}
+
+
+def test_a_zero_vector_adds_no_direction_to_the_centroid() -> None:
+    """A vector of zero length has no direction; it must not divide by zero or pull the centre."""
+    members = {1: {"zero": (0.0, 0.0), "a": (1.0, 0.0)}}
+    assert representatives_from_vectors(members, per_topic=1) == {1: ("a",)}

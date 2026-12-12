@@ -195,3 +195,34 @@ def test_a_staged_topic_without_labels_still_rebuilds_the_sample(initialized_db:
 
     assert sample.entries[0].n_assignments == 2
     assert sample.entries[0].label is None, "no label was invented for a run that never got one"
+
+
+def test_the_engine_judges_representatives_with_the_shared_domain_function() -> None:
+    """One definition of 'typical': the engine delegates to the function a rebuild calls (FR-A4.6).
+
+    If these two ever disagreed, a refit and a rebuild would print different representatives for the
+    same corpus, which is exactly what the rebuild exists to prevent.
+    """
+    from gtaf.domain.agenda import representatives_from_vectors
+    from gtaf.infrastructure.web_topics import WebTopicsEngine
+
+    engine = WebTopicsEngine(
+        model_name="sentence-transformers/fake", min_topic_size=2, strategy="chunk_mean", cache=None
+    )
+    # The vectors the embedder computed during a fit, injected directly: no model is loaded here.
+    engine._vectors = {
+        "a": (1.0, 0.0),
+        "b": (0.9, 0.1),
+        "c": (0.0, 1.0),
+    }
+    assignments = [
+        WebTopicAssignment(publication_id="a", topic_id=1),
+        WebTopicAssignment(publication_id="b", topic_id=1),
+        WebTopicAssignment(publication_id="c", topic_id=1),
+        WebTopicAssignment(publication_id="z", topic_id=1),
+        WebTopicAssignment(publication_id="a", topic_id=-1),
+    ]
+    expected = representatives_from_vectors(
+        {1: {"a": (1.0, 0.0), "b": (0.9, 0.1), "c": (0.0, 1.0)}}, per_topic=2
+    )
+    assert engine.representatives(assignments, per_topic=2) == expected

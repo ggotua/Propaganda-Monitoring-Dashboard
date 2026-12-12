@@ -8,7 +8,9 @@ transaction so a re-run converges instead of accumulating.
 from __future__ import annotations
 
 import hashlib
+import json
 import uuid
+from array import array
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -23,7 +25,9 @@ from gtaf.domain.agenda import (
     RunMetrics,
     StoredAgendaRun,
     StoredEmbedding,
+    StoredVectors,
     StoredWebTopic,
+    TopicDocument,
     WebPublication,
     WebTopicAssignment,
     WebTopicRow,
@@ -1428,11 +1432,15 @@ class DuckDBRepository:
         Notes:
             The name is content-addressed, so re-running the same window rewrites identical bytes instead of growing
             a new file per attempt, and a run row can never cite a list that a later measurement overwrote.
+
+            The bytes are written as they were hashed. `Path.write_text` would translate ``\\n`` to ``\\r\\n`` on
+            Windows, so the file on disk would not hash to the digest the run records and every outside check
+            of the citation would fail (SPEC-022 A5.7).
         """
         digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
         path = self._boilerplate_root / f"{digest[:16]}.json"
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(payload, encoding="utf-8")
+        path.write_bytes(payload.encode("utf-8"))
         return path.as_posix(), digest
 
     def list_topic_publications(self) -> tuple[TopicPublication, ...]:
@@ -2075,6 +2083,139 @@ class DuckDBRepository:
             " WHERE run_id = ?",
             [agreement, validator_model, run_id],
         )
+
+    def stored_topic_members(self, run_id: str) -> dict[int, tuple[TopicDocument, ...]]:
+        """Return ``topic_id -> its assigned publications`` from a stored run (FR-A4.6).
+
+        Args:
+            run_id: The run whose window and method version the membership is read in.
+
+        Returns:
+            Per topic, the publications its assignments cover inside the run's window; empty when the run
+            is unknown or its assignments are no longer stored.
+
+        Notes:
+            The bodies are not read: a sample prints headlines and dates, and a rebuild must not touch the
+            body cache to do so. ``body`` is empty for that reason, never a substitute for text.
+        """
+        info = self.stored_agenda_run(run_id)
+        if info is None:
+            return {}
+        rows = self._conn.execute(
+            """
+            SELECT p.topic_id, p.publication_id, pub.source_id, pub.title,
+                   CAST(pub.published_at AS DATE)
+              FROM publication_topics p
+              JOIN publications pub ON pub.publication_id = p.publication_id
+             WHERE p.method_version = ?
+               AND pub.status = ?
+               AND pub.published_at IS NOT NULL
+               AND CAST(pub.published_at AS DATE) BETWEEN ? AND ?
+             ORDER BY p.topic_id, p.publication_id
+            """,
+            [info.method_version, PUBLICATION_ACTIVE_STATUS, info.window_start, info.window_end],
+        ).fetchall()
+        members: dict[int, list[TopicDocument]] = {}
+        for row in rows:
+            members.setdefault(_as_int(row[0]), []).append(
+                TopicDocument(
+                    publication_id=str(row[1]),
+                    source_id=str(row[2]),
+                    title=str(row[3]),
+                    body="",
+                    published_on=row[4],
+                )
+            )
+        return {topic_id: tuple(found) for topic_id, found in members.items()}
+
+    def stored_topic_vectors(self, run_id: str) -> StoredVectors | None:
+        """Return the vectors a run was fitted with, per topic, or None when they cannot be attributed (A3).
+
+        Args:
+            run_id: The run whose vectors the sample rebuild judges with.
+
+        Returns:
+            ``topic_id -> {publication_id: vector}`` plus the model and chunking rule they belong to, or
+            None when no generation can be attributed to this run.
+
+        Notes:
+            The generation is named in the run's parameters when it was recorded there (``model_id`` and
+            ``chunker_version``). An older run that recorded neither is resolved by evidence: the generation
+            whose rows were written **inside that run's own hours**. Two generations written inside one run,
+            or none, leaves the answer unknown, and unknown returns None rather than the newest generation:
+            judging a sample with the vectors of another text rule would describe a corpus this run never
+            fitted (never guess, FR-A4.7).
+        """
+        info = self.stored_agenda_run(run_id)
+        if info is None:
+            return None
+        row = self._conn.execute(
+            "SELECT params_json, started_at, finished_at FROM runs WHERE run_id = ?", [run_id]
+        ).fetchone()
+        if row is None or row[2] is None:
+            return None
+        params = json.loads(str(row[0]) or "{}")
+        strategy = params.get("strategy")
+        if not isinstance(strategy, str) or not strategy:
+            return None
+        model_id = params.get("model_id")
+        chunker_version = params.get("chunker_version")
+        if not (isinstance(model_id, str) and isinstance(chunker_version, int)):
+            candidates = self._conn.execute(
+                """
+                SELECT e.model_id, e.chunker_version
+                  FROM publication_embeddings e
+                  JOIN publications pub ON pub.publication_id = e.publication_id
+                 WHERE e.strategy = ?
+                   AND pub.status = ?
+                   AND pub.published_at IS NOT NULL
+                   AND CAST(pub.published_at AS DATE) BETWEEN ? AND ?
+                   AND e.created_at BETWEEN ? AND ?
+                 GROUP BY 1, 2
+                 ORDER BY 1, 2
+                """,
+                [
+                    strategy,
+                    PUBLICATION_ACTIVE_STATUS,
+                    info.window_start,
+                    info.window_end,
+                    row[1],
+                    row[2],
+                ],
+            ).fetchall()
+            if len(candidates) != 1:
+                return None
+            model_id, chunker_version = str(candidates[0][0]), _as_int(candidates[0][1])
+        rows = self._conn.execute(
+            """
+            SELECT p.topic_id, p.publication_id, e.vector
+              FROM publication_topics p
+              JOIN publications pub ON pub.publication_id = p.publication_id
+              JOIN publication_embeddings e ON e.publication_id = p.publication_id
+             WHERE p.method_version = ?
+               AND pub.status = ?
+               AND pub.published_at IS NOT NULL
+               AND CAST(pub.published_at AS DATE) BETWEEN ? AND ?
+               AND e.model_id = ?
+               AND e.strategy = ?
+               AND e.chunker_version = ?
+            """,
+            [
+                info.method_version,
+                PUBLICATION_ACTIVE_STATUS,
+                info.window_start,
+                info.window_end,
+                model_id,
+                strategy,
+                chunker_version,
+            ],
+        ).fetchall()
+        by_topic: dict[int, dict[str, Sequence[float]]] = {}
+        for row in rows:
+            if not row[2]:
+                continue
+            by_topic.setdefault(_as_int(row[0]), {})[str(row[1])] = array("f", row[2])
+        return StoredVectors(model_id=model_id, chunker_version=chunker_version, by_topic=by_topic)
 
     def latest_agenda_run(self) -> AgendaRunInfo | None:
         """Return the newest stored agenda figures, or None when the stage never ran."""

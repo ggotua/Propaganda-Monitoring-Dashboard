@@ -278,11 +278,17 @@ The winning pair was fitted once more under the frozen cleaning (`a5-v3`, `CHUNK
 
 The numeric stamp did not change the measured list's phrase count — a clock-and-date pair is one token, never a 2–4
 token candidate — but it changed the text those phrases are measured over, so the digest and the topic count moved
-(128 → 122). No label was requested: `label_ka` is `NULL` for all 122 topics, which is the reason every heading in the
-sample reads "no label" (FR-16 forbids a keyword guess).
+(128 → 122). The frozen file was re-written with LF endings so that `sha256sum data/boilerplate/01117e3e1e959618.json`
+returns the cited `01117e3e…b35c35` instead of the CRLF hash `70a0…`; the fix is in `freeze_boilerplate`, which now
+writes the exact bytes it hashes (SPEC-022 A5.7). No label was requested: `label_ka` is `NULL` for all 122 topics,
+which is the reason every heading in the sample reads "no label" (FR-16 forbids a keyword guess).
 
 The fit's own write of `docs/WEB-TOPIC-COHERENCE.md` failed with a `PermissionError` after the run had already been
-stored as `ok`; the sample below was therefore rebuilt from the stored run (`gtaf agenda-coherence --run 8585f1fb…`,
-SPEC-022 A1) with no refit. The count and the outlet mixes are the run's own. The one difference from a fit-written
-sample is the headlines' kind: a rebuild has no vectors, so each is marked `newest` instead of `representative`. The
-consequence is that G3 is read on the twenty largest topics' newest documents rather than their most typical ones.
+stored as `ok`, and the command exited 1 — the defect was the exit code, not the fit: `finish_run(status="ok")` had
+committed before the writer ran. The sample was therefore rebuilt from the stored run (`gtaf agenda-coherence --run
+8585f1fb…`, SPEC-022 A1/A5.7) with no refit, and the rebuild judges **representativeness** from the vectors the run
+itself wrote (`publication_embeddings`, chunker version 5, resolved from the rows created inside the run's own
+14:28–15:53 hours): all twenty sampled topics carry two documents nearest their centre and five seeded random ones,
+and the file names the model and chunker version it read. The count, the outlet mixes and the headlines are the run's
+own, so G3 is read on the most typical documents, exactly as a fit would have shown them. The doc write itself is now
+atomic and a failure exits 0 with the run already printed (SPEC-022 A5.7).

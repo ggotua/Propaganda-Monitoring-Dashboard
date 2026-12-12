@@ -1109,7 +1109,7 @@ a stamp glued to a longer number is not half-deleted; both stamp shapes in one t
 second cleaning changes nothing; and the two version values move together (`text_cleaning = "a5-v3"`,
 `CHUNKER_VERSION = 5`).
 
-### A5.7 The single-outlet count in a rebuilt sample (2026-12-12)
+### A5.7 The single-outlet count and the representative sample in a rebuild (2026-12-12)
 
 D-057's count is counted over **every** topic of the run, so a rebuild that covered only the twenty sampled topics
 could not print it: the first version of the G3 file said the rebuild "cannot count" it. It can. The run's
@@ -1117,13 +1117,38 @@ assignments are stored with their outlet (`publication_topics` joined to `public
 and method version), so `agenda-coherence` now counts the per-topic outlet mix and the single-outlet share from them
 — `outlet_dominance_from_mixes` in the domain, `stored_topic_outlets` in the repository, one shared code path with
 the fit. A rebuild therefore reports the same figure the fit would have, the per-topic "Outlet mix" line included,
-and no topic is refitted to find out. What a rebuild still cannot do is judge **representativeness** (no vectors),
-so its headlines stay marked `newest` (A4, FR-A4.7).
+and no topic is refitted to find out.
 
-Acceptance tests, written first (`tests/test_agenda_dominance.py`, `tests/test_agenda_regen.py`): the mix-only form
-returns exactly the rows the assignment form returns; a topic with no assignments is dropped rather than reported at
-0 %; a rebuilt sample names the dominant outlet, counts a split topic as not single-outlet, breaks an outlet tie by
-name, and fills each sampled topic's outlet mix.
+The same holds for **representativeness**. The vectors a fit computed are stored (`publication_embeddings`, A3), and
+the run names the generation it embedded with (`model_id`, `chunker_version` in `params_json`); a run that predates
+that field is resolved by the generation whose rows were written inside its own hours — and when two generations
+fall inside one run, or none does, the answer is *unknown* and every headline is marked `newest` rather than judged
+against another text rule. With the vectors, the rebuild calls `representatives_from_vectors`, the single definition
+the clustering engine delegates to (`WebTopicsEngine.representatives`), then `sampled_headlines`, the function the
+fit uses: two documents nearest each topic's centre, five drawn with seed 42, outlet-stratified. The file names the
+model and chunker version it read and how many sampled topics fell back to `newest`. A rebuild therefore prints the
+sample the fit would have printed, and G3 can be read on a run whose doc write failed.
+
+Because a fit costs hours and its document write must not undo it, `_write_coherence_sample` now renders first,
+writes `<name>.tmp` beside the destination and moves it into place with `os.replace`: a refused or interrupted write
+leaves the previous complete sample untouched. A failed write is **not** an error — the run is stored, so
+`gtaf agenda` prints the run (id included) **before** writing, reports the failure on stderr, logs
+`agenda.coherence_write_failed` with the run id, path and reason (never a caption body or a secret), and exits **0**.
+`agenda-coherence` does the same. Rebuilding later is `gtaf agenda-coherence --run <id>`.
+
+The frozen phrase list is written with `write_bytes` for the payload's own bytes: `Path.write_text` translates `\n`
+to `\r\n` on Windows, so the file no longer hashed to the `boilerplate_sha256` the run cites (A5.5).
+
+Acceptance tests, written first (`tests/test_agenda_dominance.py`, `tests/test_agenda_regen.py`,
+`tests/test_agenda_md.py`, `tests/test_agenda_embeddings.py`, `tests/test_agenda.py`, `tests/test_repository.py`): the
+mix-only form returns exactly the rows the assignment form returns; a topic with no assignments is dropped rather
+than reported at 0 %; a rebuilt sample names the dominant outlet, counts a split topic as not single-outlet, breaks an
+outlet tie by name, and fills each sampled topic's outlet mix; a rebuild with stored vectors picks the two nearest the
+centre and five seeded random headlines, marks `newest` only the topics that hold no vector and counts them, and
+equals `coherence_entries` for the same inputs; the engine returns what `representatives_from_vectors` returns; a
+run that recorded no triple is resolved from the generation written inside its hours, and two generations inside one
+run are refused rather than guessed; a refused document write keeps the previous file, logs the event and exits 0 with
+the run id already printed; and the frozen list's bytes hash to the digest the run records.
 
 
 

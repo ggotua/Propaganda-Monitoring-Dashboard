@@ -15,9 +15,11 @@ the contract and are asserted by tests:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import json
 import logging
+import os
 import platform
 import sys
 from collections.abc import Sequence
@@ -127,6 +129,7 @@ from gtaf.domain.agenda import (
     MIN_TOPIC_SIZE_WEB,
     SINGLE_OUTLET_SHARE,
     CoherenceEntry,
+    HeadlineProvenance,
     OutletDominance,
     recorded_g3_verdict,
 )
@@ -168,7 +171,7 @@ from gtaf.infrastructure.topics_bertopic import BertopicEngine
 from gtaf.infrastructure.web_body_cache import WebBodyCache
 from gtaf.infrastructure.web_fetch import BrowserFetcher
 from gtaf.infrastructure.web_labeller import GatewayTopicLabeller
-from gtaf.infrastructure.web_topics import WebTopicsEngine
+from gtaf.infrastructure.web_topics import CHUNKER_VERSION, WebTopicsEngine
 from gtaf.infrastructure.youtube import YtDlpSource, list_uploads_rss
 from gtaf.presentation.agenda_md import render_coherence_markdown
 from gtaf.presentation.cleaning_md import render_cleaning_markdown
@@ -657,6 +660,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=Path("docs/WEB-TOPIC-COHERENCE.md"),
         help="where to write the G3 coherence sample (FR-18)",
     )
+    agenda.add_argument("--log-dir", type=Path, default=Path("logs"))
 
     agenda_shares = sub.add_parser(
         "agenda-shares", help="print one week's per-outlet topic shares (SPEC-022, read-only)"
@@ -678,6 +682,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=Path("docs/WEB-TOPIC-COHERENCE.md"),
         help="where to write the sample (FR-18)",
     )
+    agenda_coherence.add_argument("--log-dir", type=Path, default=Path("logs"))
 
     agenda_cleaning = sub.add_parser(
         "agenda-cleaning",
@@ -2991,6 +2996,7 @@ def _cmd_agenda(
     env_file: Path,
     budget: float | None,
     coherence_out: Path,
+    log_dir: Path = Path("logs"),
 ) -> int:
     """Fit one web topic model over a window and store the agenda (SPEC-022).
 
@@ -3008,14 +3014,17 @@ def _cmd_agenda(
         env_file: Path to `.env`.
         budget: Monthly cap in USD, or None.
         coherence_out: Where the G3 coherence sample is written (FR-18).
+        log_dir: Directory for the JSON log.
 
     Returns:
         Process exit code.
 
     Notes:
         A `title_only` fit is refused as an agenda: it is a control comparison only (D-042), so the only
-        way to run one is the eval spike, not this command.
+        way to run one is the eval spike, not this command. A completed fit exits 0 even when its markdown
+        sample cannot be written: the run is stored and the failure is reported, not raised (SPEC-022 A5.7).
     """
+    logger = setup_logging(log_dir)
     if strategy == "title_only":
         print(
             "title_only is a control comparison, not an agenda (D-042). Measure it with "
@@ -3071,6 +3080,8 @@ def _cmd_agenda(
             validator=validator,
             min_publications=min_publications,
             min_topic_size=min_topic_size,
+            model_id=model,
+            chunker_version=CHUNKER_VERSION,
         )
     except BudgetExceededError as exc:
         print(f"refused: {exc}", file=sys.stderr)
@@ -3080,17 +3091,7 @@ def _cmd_agenda(
         return EXIT_CONFIG
     finally:
         conn.close()
-    _write_coherence_sample(
-        coherence_out,
-        result.coherence,
-        run_id=result.run_id,
-        method_version=result.method_version,
-        window_start=result.window_start,
-        window_end=result.window_end,
-        n_topics=result.n_topics,
-        dominance=result.dominance,
-    )
-    return _print_agenda_result(result)
+    return _finish_agenda(result, out=coherence_out, logger=logger)
 
 
 def _write_coherence_sample(
@@ -3103,7 +3104,10 @@ def _write_coherence_sample(
     window_end: date,
     n_topics: int,
     dominance: tuple[OutletDominance, ...] | None = None,
-) -> None:
+    provenance: HeadlineProvenance | None = None,
+    rebuilt: bool = False,
+    logger: logging.Logger | None = None,
+) -> bool:
     """Write the G3 coherence sample and say where it went (FR-18).
 
     Args:
@@ -3114,28 +3118,54 @@ def _write_coherence_sample(
         window_start: First day of the fitted window.
         window_end: Last day, inclusive.
         n_topics: Topics the run discovered.
-        dominance: Each topic's largest outlet and its share (D-057), or None for a rebuild that cannot count it.
+        dominance: Each topic's largest outlet and its share (D-057), or None for a caller that cannot count it.
+        provenance: The stored vectors that judged a rebuilt sample, or None (FR-A4.7).
+        rebuilt: Whether the sample came from a stored run, so the header says so.
+        logger: Structured logger for ``agenda.coherence_write_failed``; None silences the event.
+
+    Returns:
+        True when the file was written, False when the destination refused it — which is not a failure of
+        the run, because the run is already stored (SPEC-022 A5.7).
 
     Notes:
-        Writing after the run succeeded means a failed fit leaves the previous sample in place rather than
-        replacing it with a partial one. The file states that G3 is pending until George records a verdict
-        (FR-19), so its presence is never read as an approval.
+        The document is rendered first and written to ``<name>.tmp`` beside it, then moved into place with
+        :func:`os.replace`: a refused or interrupted write can never leave a partial sample where a complete
+        one was. Writing after the run succeeded means a failed fit leaves the previous sample in place too.
+        The file states that G3 is pending until George records a verdict (FR-19), so its presence is never
+        read as an approval.
     """
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        render_coherence_markdown(
-            entries,
-            run_id=run_id,
-            method_version=method_version,
-            window_start=window_start,
-            window_end=window_end,
-            n_topics=n_topics,
-            generated_on=date.today(),
-            verdict=recorded_g3_verdict(run_id),
-            dominance=dominance,
-        ),
-        encoding="utf-8",
+    text = render_coherence_markdown(
+        entries,
+        run_id=run_id,
+        method_version=method_version,
+        window_start=window_start,
+        window_end=window_end,
+        n_topics=n_topics,
+        generated_on=date.today(),
+        verdict=recorded_g3_verdict(run_id),
+        dominance=dominance,
+        provenance=provenance,
+        rebuilt=rebuilt,
     )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f"{path.name}.tmp")
+    try:
+        temporary.write_text(text, encoding="utf-8")
+        os.replace(temporary, path)
+    except OSError as exc:
+        if temporary.exists():
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+        if logger is not None:
+            log_event(
+                logger,
+                logging.WARNING,
+                "agenda.coherence_write_failed",
+                run=run_id,
+                path=str(path),
+                error=str(exc),
+            )
+        return False
     if recorded_g3_verdict(run_id):
         print(
             f"coherence sample: {len(entries)} topic(s) written to {path}; the recorded G3 verdict for this run "
@@ -3146,6 +3176,45 @@ def _write_coherence_sample(
             f"coherence sample: {len(entries)} topic(s) written to {path} for G3 (pending until George "
             f"records a verdict; FR-19 keeps topic figures out of reports until then)"
         )
+    return True
+
+
+def _finish_agenda(result: AgendaResult, *, out: Path, logger: logging.Logger | None = None) -> int:
+    """Report a finished fit, then write its G3 sample; a refused write never fails the command (A5.7).
+
+    Args:
+        result: The run summary — the fit is already stored when this is called.
+        out: Where the coherence sample goes (FR-18).
+        logger: Structured logger for ``agenda.coherence_write_failed``.
+
+    Returns:
+        ``0``, the run's own outcome. A document that could not be written is reported on stderr and does
+        not turn a stored fit into an error: the pilot's 85-minute fit was lost from view by a
+        `PermissionError` on the doc write, and the fix is to say so and keep the run's evidence visible.
+
+    Notes:
+        The run is printed **before** the write, so its id and figures are on screen even when the writer
+        fails. Rebuilding the sample later is `gtaf agenda-coherence --run <id>`.
+    """
+    code = _print_agenda_result(result)
+    written = _write_coherence_sample(
+        out,
+        result.coherence,
+        run_id=result.run_id,
+        method_version=result.method_version,
+        window_start=result.window_start,
+        window_end=result.window_end,
+        n_topics=result.n_topics,
+        dominance=result.dominance,
+        logger=logger,
+    )
+    if not written:
+        print(
+            f"run {result.run_id} is stored, but its G3 sample was not written to {out}; rebuild it with "
+            f"`gtaf agenda-coherence --run {result.run_id}`",
+            file=sys.stderr,
+        )
+    return code
 
 
 def _print_agenda_result(result: AgendaResult) -> int:
@@ -3263,21 +3332,26 @@ def _cmd_agenda_shares(*, db_path: Path, week: str) -> int:
     return EXIT_OK
 
 
-def _cmd_agenda_coherence(*, db_path: Path, run_id: str | None, out: Path) -> int:
+def _cmd_agenda_coherence(
+    *, db_path: Path, run_id: str | None, out: Path, log_dir: Path = Path("logs")
+) -> int:
     """Rebuild the G3 coherence sample from a stored run and write it (SPEC-022 A1, read-only).
 
     Args:
         db_path: Database file, opened read-only: a rebuild never writes the corpus.
         run_id: The run to rebuild, or None for the newest stored run.
         out: Destination file for the sample.
+        log_dir: Directory for the JSON log.
 
     Returns:
-        Process exit code: ``2`` when no such run is stored.
+        Process exit code: ``2`` when no such run is stored, ``0`` otherwise — a document that could not be
+        written is reported on stderr and does not make the rebuild look like a failed read (A5.7).
 
     Notes:
         The command exists so a presentation fix costs nothing: re-running the pilot fit would cost
         two hours and a provider call, and the run already stored everything the sample needs.
     """
+    logger = setup_logging(log_dir)
     conn = open_database(db_path, read_only=True)
     try:
         repo = DuckDBRepository(conn)
@@ -3288,7 +3362,7 @@ def _cmd_agenda_coherence(*, db_path: Path, run_id: str | None, out: Path) -> in
     finally:
         conn.close()
 
-    _write_coherence_sample(
+    written = _write_coherence_sample(
         out,
         sample.entries,
         run_id=sample.run_id,
@@ -3297,7 +3371,17 @@ def _cmd_agenda_coherence(*, db_path: Path, run_id: str | None, out: Path) -> in
         window_end=sample.window_end,
         n_topics=sample.n_topics,
         dominance=sample.dominance,
+        provenance=sample.provenance,
+        rebuilt=True,
+        logger=logger,
     )
+    if not written:
+        print(
+            f"run {sample.run_id} is stored, but its G3 sample was not written to {out}; the rebuild read "
+            f"everything it needed, so re-run this command once the destination is writable",
+            file=sys.stderr,
+        )
+        return EXIT_OK
     counted = sum(entry.n_assignments for entry in sample.entries)
     print(
         f"rebuilt from the stored run, no fit and no label call: {counted} assignment(s) counted "
@@ -3465,11 +3549,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 env_file=args.env_file,
                 budget=args.budget,
                 coherence_out=args.coherence_out,
+                log_dir=args.log_dir,
             )
         if args.command == "agenda-shares":
             return _cmd_agenda_shares(db_path=args.db, week=args.week)
         if args.command == "agenda-coherence":
-            return _cmd_agenda_coherence(db_path=args.db, run_id=args.run, out=args.out)
+            return _cmd_agenda_coherence(
+                db_path=args.db, run_id=args.run, out=args.out, log_dir=args.log_dir
+            )
         if args.command == "agenda-cleaning":
             return _cmd_agenda_cleaning(
                 db_path=args.db,
