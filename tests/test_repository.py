@@ -210,6 +210,29 @@ def test_has_video_reports_presence(initialized_db: Path) -> None:
         conn.close()
 
 
+def test_freeze_boilerplate_is_content_addressed_and_hashes_its_bytes(
+    initialized_db: Path, tmp_path: Path
+) -> None:
+    """§A5.5: the file a run cites is the list it stripped, and the digest is of exactly those bytes."""
+    import hashlib
+
+    conn = connect(initialized_db)
+    try:
+        repo = DuckDBRepository(conn, boilerplate_root=tmp_path)
+        payload = '{"outlets": []}\n'
+        path, digest = repo.freeze_boilerplate(payload)
+        again_path, again_digest = repo.freeze_boilerplate(payload)
+    finally:
+        conn.close()
+
+    assert digest == hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    assert (again_path, again_digest) == (path, digest), "the same list never grows a second file"
+    written = Path(path).read_text(encoding="utf-8")
+    assert written == payload
+    assert Path(path).name == f"{digest[:16]}.json"
+    assert len(list(tmp_path.glob("*.json"))) == 1, "the same list never grows a second file"
+
+
 def test_run_lifecycle(initialized_db: Path) -> None:
     """A run opens as `running` and finalises with status, counts and watermark (INV-8)."""
     conn = connect(initialized_db)

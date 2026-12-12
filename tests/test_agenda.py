@@ -195,11 +195,20 @@ class FakeRepo:
         self.metrics: Any = None
         self.outlet_rows: list[Any] = []
         self.events: list[str] = []
+        self.boilerplate_payload: str = ""
 
     def start_run(self, stage: str, params_json: str) -> str:
         """Record the run opening."""
         self.started.append((stage, params_json))
         return "run-1"
+
+    def freeze_boilerplate(self, payload: str) -> tuple[str, str]:
+        """Accept the frozen phrase list and cite it by digest."""
+        import hashlib
+
+        self.boilerplate_payload = payload
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return f"data/boilerplate/{digest[:16]}.json", digest
 
     def finish_run(
         self, run_id: str, *, status: str, n_items: int, watermark: str | None, error: str | None

@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import html
 import random
+import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
@@ -40,11 +42,58 @@ of the corpus (D-056). An outlet below the ceiling contributes all of its window
 always meant to mean at this corpus size.
 """
 
-TEXT_CLEANING_VERSION = "a4-v1"
-"""Version of the cleaning rule in :func:`clean_web_text`, recorded on every run (SPEC-022 A4, FR-A4.2).
+TEXT_CLEANING_VERSION = "a5-v2"
+"""Version of the text rule in :func:`clean_web_text` and :func:`detect_outlet_boilerplate` (SPEC-022 A4/A5).
 
 `method_version` keeps §5's format, so the text rule — not the model, the strategy or the clustering — is what
-changed; this string and the cache's ``chunker_version`` are how a reader tells an A4 fit from the one it replaced.
+changed; this string and the cache's ``chunker_version`` are how a reader tells an A5 fit from the one it replaced.
+A4 (`a4-v1`) removed the outlet's own furniture by name; A5 (`a5-v1`) also removed the phrases the *window* measures
+as one outlet's furniture, which is the only way a label no one wrote down can be caught. `a5-v2` is George's review
+of that list (§A5.5): a date stamp is removed by its own pattern rather than as a measured single token, so imedi's
+`ნოემბერი 2026,` goes in every window instead of only where the 20 % floor happens to catch it.
+"""
+
+BOILERPLATE_MIN_OUTLET_SHARE = 0.20
+"""Share of one outlet's documents a phrase must appear in to count as its boilerplate (SPEC-022 A5, FR-A5.1).
+
+One document in five is the floor because a section label or a promo strip recurs on most articles of a day; a
+phrase carried by fewer documents is a subject that outlet happens to cover, and stripping it would delete news.
+"""
+
+BOILERPLATE_MAX_OTHER_SHARE = 0.01
+"""Share of *every other* outlet's documents in which the phrase may appear (SPEC-022 A5, FR-A5.1).
+
+One per cent, not zero: a two-word phrase can survive a single syndicated republication in another outlet and still
+describe the first outlet's furniture. A phrase two outlets use on their pages is vocabulary they share, and the
+topic model needs it.
+"""
+
+BOILERPLATE_MAX_NGRAM = 4
+"""Longest phrase considered, in tokens (SPEC-022 A5, FR-A5.1).
+
+Four tokens covers `მთავარი პოლიტიკა` and `1tv სიახლეები`; a longer match is a sentence, and stripping sentences
+would rewrite the article instead of removing furniture from it.
+"""
+
+BOILERPLATE_MIN_NGRAM = 2
+"""Shortest phrase considered, in tokens — and shortest phrase ever stripped (SPEC-022 §A5.5, FR-A5.1).
+
+George's review of the A5 pilot list refused single-token phrases: `2026,` and `ხუთშაბათი` clear both thresholds
+in an outlet that stamps every article, but a single token is equally often a subject, so an automatic rule cannot
+tell furniture from news at that length. A date stamp is furniture and is removed by :data:`DATE_STAMP_PATTERN`
+instead, which works in every window whether or not the phrase happens to repeat. The detector therefore never
+proposes a one-token phrase, and nothing one-token ever reaches :func:`strip_boilerplate_phrases` from a run.
+"""
+
+BOILERPLATE_MIN_OUTLET_DOCUMENTS = 50
+"""Documents an outlet must contribute before any of its phrases are measured (SPEC-022 A5, FR-A5.1).
+
+A share needs a denominator. With one document in the window every word of it is 100 % of that outlet and 0 % of
+the others, so the rule would strip the outlet's whole body — the window measured in run `4b591d54…` had exactly
+that case (`publika`, one document, 1,660 "phrases"). Fifty documents put the 20 % floor at ten documents and the
+1 % ceiling at a meaningful count, so the lengths stay what A5 approved and the denominator is what changes. An
+outlet below the floor is reported as not measured and its texts are not stripped: keeping its furniture costs
+little when it holds one document, deleting its news costs the corpus a publication.
 """
 
 CLEANING_REPORT_EXAMPLES = 20
@@ -477,6 +526,41 @@ CHANNEL_TAG_PREFIXES = ("#", "1tv")
 MAX_ENTITY_PASSES = 3
 """How many times HTML entities are decoded, so a double-encoded `&amp;nbsp;` still becomes a space (A4)."""
 
+GEORGIAN_MONTHS = (
+    "იანვარი",
+    "თებერვალი",
+    "მარტი",
+    "აპრილი",
+    "მაისი",
+    "ივნისი",
+    "ივლისი",
+    "აგვისტო",
+    "სექტემბერი",
+    "ოქტომბერი",
+    "ნოემბერი",
+    "დეკემბერი",
+)
+"""Nominative month names, the form the publication stamps use (SPEC-022 §A5.5).
+
+`ნოემბერი 2026,` is how imedi dates an article: nominative month, then the year. The genitive `ნოემბრის` and the
+`2026 წლის` construction belong to prose and are deliberately not matched — those are dates a story is about.
+"""
+
+DATE_STAMP_PATTERN = re.compile(
+    r"(?<!\w)(?:უკან\s+)?\d{1,2}\s+(?:"
+    + "|".join(GEORGIAN_MONTHS)
+    + r")\s+\d{4}\s*,?\s*\d{1,2}:\d{2}(?!\w)",
+    re.IGNORECASE,
+)
+"""One publication's byline stamp: `უკან 11 დეკემბერი 2026, 23:09` (SPEC-022 §A5.5, FR-A4.1).
+
+Measured on the stored bodies before this rule was written: 4,546 of them carried exactly this shape at the top,
+all 4,546 behind the navigation word `უკან`, and all 4,546 followed by the article's first word. The time is part of
+the pattern on purpose — a bare `4 დეკემბერი 2026` inside a sentence is a date the story is about, while a date
+followed by a clock time at the top of the page is furniture. `უკან` is optional and only consumed when a stamp
+follows it, so the word itself is never deleted from prose.
+"""
+
 
 @dataclass(frozen=True, slots=True)
 class CleanedText:
@@ -575,6 +659,32 @@ def _strip_channel_tags(text: str) -> tuple[str, tuple[str, ...]]:
     return " ".join(kept), tuple(removed)
 
 
+def _strip_date_stamps(text: str) -> tuple[str, tuple[str, ...]]:
+    """Remove byline date stamps — `უკან 11 დეკემბერი 2026, 23:09` — from a text (SPEC-022 §A5.5).
+
+    Args:
+        text: Whitespace-collapsed text.
+
+    Returns:
+        The text without its date stamps, and the stamps removed in the order they were cut.
+
+    Notes:
+        A stamp is furniture on every article of the outlet that prints it, so it is removed by its shape rather than
+        by a measured token list: the list would only catch the month a window happens to cover, while the pattern
+        catches every month of every window. Only the shape in :data:`DATE_STAMP_PATTERN` is cut — a date the story
+        is about carries no clock time and stays.
+    """
+    removed: list[str] = []
+    while True:
+        match = DATE_STAMP_PATTERN.search(text)
+        if match is None:
+            break
+        removed.append(match.group(0))
+        text = f"{text[: match.start()]} {text[match.end() :]}".strip()
+        text = " ".join(text.split())
+    return text, tuple(removed)
+
+
 def clean_web_text(text: str) -> CleanedText:
     """Clean one title or body before it reaches the model (SPEC-022 A4, FR-A4.1).
 
@@ -588,7 +698,8 @@ def clean_web_text(text: str) -> CleanedText:
         The order matters: entities are decoded first, because `&nbsp;` hides the separator a suffix rule looks for;
         then zero-width characters are spaced; then outlet suffixes are cut (they come at the end, and cutting them
         first would leave a tag dangling after them); then channel tags are dropped; then whitespace is collapsed —
-        which the earlier steps may have created.
+        which the earlier steps may have created. Date stamps are cut before the suffix rule, so a stamp written
+        after a title suffix is still found.
 
         The function is idempotent: cleaning already-clean text returns it unchanged. That is asserted by a test
         because the engine embeds the cleaned text and c-TF-IDF counts its terms, and a cleaner that changed its
@@ -596,9 +707,253 @@ def clean_web_text(text: str) -> CleanedText:
     """
     working = _strip_spacing_characters(_strip_entities(text))
     collapsed = " ".join(working.split())
-    without_suffix, suffixes = _strip_outlet_suffix(collapsed)
+    without_dates, stamps = _strip_date_stamps(collapsed)
+    without_suffix, suffixes = _strip_outlet_suffix(without_dates)
     without_tags, tags = _strip_channel_tags(without_suffix)
-    return CleanedText(text=" ".join(without_tags.split()), removed=suffixes + tags)
+    return CleanedText(text=" ".join(without_tags.split()), removed=stamps + suffixes + tags)
+
+
+@dataclass(frozen=True, slots=True)
+class BoilerplatePhrase:
+    """One phrase the window measured as an outlet's furniture (SPEC-022 A5, FR-A5.1).
+
+    Attributes:
+        tokens: The phrase, case-folded, as the window spells it.
+        n_documents: Documents of its outlet that carry it.
+        n_outlet_documents: Documents the outlet contributed to the window.
+        other_max_documents: Highest count among the other outlets.
+        other_max_share: That count divided by that outlet's document count, the figure the ceiling was checked
+            against — the report prints it so a reader can see how far below one per cent the phrase sits.
+    """
+
+    tokens: tuple[str, ...]
+    n_documents: int
+    n_outlet_documents: int
+    other_max_documents: int
+    other_max_share: float
+
+    @property
+    def share(self) -> float:
+        """Return the share of its own outlet's documents that carry the phrase."""
+        return self.n_documents / self.n_outlet_documents if self.n_outlet_documents else 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class OutletBoilerplate:
+    """One outlet's measured furniture (SPEC-022 A5, FR-A5.1).
+
+    Attributes:
+        source_id: Outlet the phrases belong to.
+        n_documents: Documents that outlet contributed to the window.
+        phrases: Phrases that cleared both thresholds, longest first.
+        measured: Whether the outlet had :data:`BOILERPLATE_MIN_OUTLET_DOCUMENTS` documents, so its shares could be
+            read at all. False means the outlet is listed for the review file with no phrases and nothing stripped —
+            "not measured" and "measured, found nothing" are different facts and a reader must not confuse them.
+    """
+
+    source_id: str
+    n_documents: int
+    phrases: tuple[BoilerplatePhrase, ...]
+    measured: bool = True
+
+
+def _phrase_tokens(text: str) -> tuple[str, ...]:
+    """Return a text's tokens, case-folded: the bag of words both the embedder and c-TF-IDF see."""
+    return tuple(token.casefold() for token in text.split())
+
+
+def _token_document_counts(documents: Sequence[tuple[str, ...]]) -> Counter[str]:
+    """Return how many documents carry each token (document frequency, not term frequency)."""
+    counts: Counter[str] = Counter()
+    for tokens in documents:
+        counts.update(set(tokens))
+    return counts
+
+
+def detect_outlet_boilerplate(
+    texts_by_outlet: Mapping[str, Sequence[str]],
+) -> tuple[OutletBoilerplate, ...]:
+    """Find the phrases one outlet uses and no other does, from the window itself (SPEC-022 A5, FR-A5.1).
+
+    Args:
+        texts_by_outlet: Each outlet's documents — the *cleaned* texts a fit would read, one string per
+            publication with a body.
+
+    Returns:
+        One row per outlet, with the phrases of :data:`BOILERPLATE_MIN_NGRAM`-:data:`BOILERPLATE_MAX_NGRAM` tokens
+        that appear in at least :data:`BOILERPLATE_MIN_OUTLET_SHARE` of its documents and at most
+        :data:`BOILERPLATE_MAX_OTHER_SHARE` of every other outlet's, longest first. An outlet with fewer than
+        :data:`BOILERPLATE_MIN_OUTLET_DOCUMENTS` documents is listed with ``measured=False`` and no phrases.
+
+    Notes:
+        The rule is exact, not sampled: a phrase qualifies only when the window's own document counts say so.
+        Candidates are pruned without changing the answer — an n-gram cannot appear in more documents than any
+        of its tokens, so a phrase with a token below the outlet floor cannot clear it, and a phrase with a
+        token below the other-outlet ceiling cannot exceed it. That keeps a 12,769-document window from
+        enumerating every 4-gram it contains.
+
+        A phrase of one token is never a candidate: it is refused by §A5.5, because at that length a rule cannot
+        tell furniture (`2026,`) from a subject (`ხუთშაბათი`). Date stamps are removed by
+        :data:`DATE_STAMP_PATTERN` before this function ever sees the text.
+
+        An outlet below the document floor is not measured *and* is not a comparator: its own share has no
+        denominator worth reading, and counting it as "another outlet" would let a single document veto phrases
+        the rest of the corpus supports.
+
+        Phrases are case-folded, because `GPB` and `gpb` are the same furniture. Nothing is guessed from a
+        phrase's shape: an outlet with no repeated phrase reports none, and a phrase two outlets share is
+        vocabulary they have in common, so it stays.
+    """
+    tokenised = {
+        outlet: [_phrase_tokens(text) for text in texts]
+        for outlet, texts in texts_by_outlet.items()
+    }
+    if not any(tokenised.values()):
+        return ()
+    n_documents = {outlet: len(documents) for outlet, documents in tokenised.items()}
+    measurable = {
+        outlet: documents
+        for outlet, documents in tokenised.items()
+        if len(documents) >= BOILERPLATE_MIN_OUTLET_DOCUMENTS
+    }
+    token_counts = {
+        outlet: _token_document_counts(documents) for outlet, documents in measurable.items()
+    }
+    frequent = {
+        outlet: {
+            token
+            for token, count in token_counts[outlet].items()
+            if count * 5 >= n_documents[outlet]
+        }
+        for outlet in measurable
+    }
+
+    # Candidate n-grams, counted exactly within their own outlet: a phrase can only clear the outlet floor when
+    # every one of its tokens does, so the inner loop walks tokens the outlet already repeats.
+    candidates: dict[str, Counter[tuple[str, ...]]] = {}
+    for outlet, documents in measurable.items():
+        allowed = frequent[outlet]
+        grams: Counter[tuple[str, ...]] = Counter()
+        for tokens in documents:
+            seen: set[tuple[str, ...]] = set()
+            for length in range(BOILERPLATE_MIN_NGRAM, BOILERPLATE_MAX_NGRAM + 1):
+                for start in range(len(tokens) - length + 1):
+                    gram = tokens[start : start + length]
+                    if all(token in allowed for token in gram):
+                        seen.add(gram)
+            grams.update(seen)
+        candidates[outlet] = Counter(
+            {gram: count for gram, count in grams.items() if count * 5 >= len(documents)}
+        )
+
+    # The only candidates whose cross-outlet share is not already decided by their rarest token.
+    needed: dict[str, set[tuple[str, ...]]] = {}
+    for other in measurable:
+        other_token_counts = token_counts[other]
+        other_n = n_documents[other]
+        wanted: set[tuple[str, ...]] = set()
+        for outlet, grams in candidates.items():
+            if outlet == other:
+                continue
+            for gram in grams:
+                rarest = min(other_token_counts.get(token, 0) for token in gram)
+                if rarest * 100 <= other_n:
+                    continue
+                wanted.add(gram)
+        needed[other] = wanted
+
+    other_counts: dict[str, Counter[tuple[str, ...]]] = {}
+    for other, wanted in needed.items():
+        lengths = sorted({len(gram) for gram in wanted})
+        other_counter: Counter[tuple[str, ...]] = Counter()
+        for other_tokens in tokenised[other]:
+            found: set[tuple[str, ...]] = set()
+            for length in lengths:
+                for start in range(len(other_tokens) - length + 1):
+                    gram = other_tokens[start : start + length]
+                    if gram in wanted:
+                        found.add(gram)
+            other_counter.update(found)
+        other_counts[other] = other_counter
+
+    rows: list[OutletBoilerplate] = []
+    for outlet in tokenised:
+        n = n_documents[outlet]
+        if outlet not in measurable:
+            rows.append(
+                OutletBoilerplate(source_id=outlet, n_documents=n, phrases=(), measured=False)
+            )
+            continue
+        phrases: list[BoilerplatePhrase] = []
+        for gram, count in candidates[outlet].items():
+            other_max_documents = 0
+            other_max_share = 0.0
+            for other in measurable:
+                if other == outlet:
+                    continue
+                other_count = other_counts[other].get(gram, 0)
+                if other_count * 100 > n_documents[other]:
+                    break
+                share = other_count / n_documents[other]
+                if share > other_max_share:
+                    other_max_documents = other_count
+                    other_max_share = share
+            else:
+                phrases.append(
+                    BoilerplatePhrase(
+                        tokens=gram,
+                        n_documents=count,
+                        n_outlet_documents=n,
+                        other_max_documents=other_max_documents,
+                        other_max_share=other_max_share,
+                    )
+                )
+        phrases.sort(key=lambda phrase: (-len(phrase.tokens), -phrase.n_documents, phrase.tokens))
+        rows.append(OutletBoilerplate(source_id=outlet, n_documents=n, phrases=tuple(phrases)))
+    return tuple(rows)
+
+
+def strip_boilerplate_phrases(text: str, phrases: Sequence[Sequence[str]]) -> str:
+    """Remove an outlet's boilerplate phrases from a text (SPEC-022 A5, FR-A5.3).
+
+    Args:
+        text: One document's cleaned text.
+        phrases: The phrases measured for that document's outlet, in any order; each a sequence of tokens.
+
+    Returns:
+        The text without the phrases. When nothing matched, the text is returned **unchanged** — the figure a run
+        records as "texts changed" must count removed phrases, not whitespace.
+
+    Notes:
+        Matching is on whole tokens, case-folded, longest phrase first, and non-overlapping: `მთავარი პოლიტიკა`
+        is removed even where `მთავარი` alone also qualifies. A text that is *nothing but* boilerplate keeps its
+        original words — an empty document would be a claim about the publication that this stage cannot make.
+    """
+    if not phrases:
+        return text
+    ordered = sorted({tuple(phrase) for phrase in phrases}, key=len, reverse=True)
+    tokens = text.split()
+    folded = [token.casefold() for token in tokens]
+    kept: list[str] = []
+    index = 0
+    removed = False
+    while index < len(tokens):
+        matched = 0
+        for phrase in ordered:
+            end = index + len(phrase)
+            if tuple(folded[index:end]) == phrase:
+                matched = len(phrase)
+                break
+        if matched:
+            index += matched
+            removed = True
+            continue
+        kept.append(tokens[index])
+        index += 1
+    if not removed:
+        return text
+    stripped = " ".join(kept)
+    return stripped or text
 
 
 def build_topic_text(

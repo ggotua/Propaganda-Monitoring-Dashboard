@@ -67,17 +67,17 @@ def embedder(cache: FakeCache | None, embed: FakeEmbedder) -> CachedChunkEmbedde
     )
 
 
-def test_the_default_key_names_the_a4_chunker_version() -> None:
-    """FR-A4.2: A4 changed the text, so the cache key must not claim compatibility with version 1."""
+def test_the_default_key_names_the_current_chunker_version() -> None:
+    """FR-A4.2/FR-A5.4/§A5.5: the text moved twice under A5, so the key must not claim compatibility."""
     cache = FakeCache()
     wrapper = embedder(cache, FakeEmbedder())
     wrapper.vectors(["p1"], ["text"])
     (keys,) = cache.loaded
-    assert keys[0].chunker_version == CHUNKER_VERSION == 2
+    assert keys[0].chunker_version == CHUNKER_VERSION == 4
 
 
 def test_a_vector_cached_under_the_old_chunker_version_is_not_returned() -> None:
-    """FR-A4.2: text that still carried `| Rustavi2` describes a document this method no longer reads."""
+    """FR-A5.4: a vector of a text that still carried GPB's section label describes another document."""
 
     class VersionAwareCache(FakeCache):
         """Cache that, like the real table, only answers for the key it was asked about."""
@@ -96,7 +96,7 @@ def test_a_vector_cached_under_the_old_chunker_version_is_not_returned() -> None
                 if key.publication_id in self._stored and key.chunker_version == self._version
             }
 
-    stale = VersionAwareCache({"p1": (1.0, 0.0)}, version=1)
+    stale = VersionAwareCache({"p1": (1.0, 0.0)}, version=2)
     wrapper = CachedChunkEmbedder(
         FakeEmbedder(),
         cache=stale,
@@ -106,8 +106,8 @@ def test_a_vector_cached_under_the_old_chunker_version_is_not_returned() -> None
     )
     vector = wrapper.vectors(["p1"], ["text"])
     assert np.allclose(vector, np.array([[4.0, 1.0]])), "the stale vector is not reused"
-    assert [row.key.chunker_version for row in stale.saved] == [2], (
-        "the new vector is stored under 2"
+    assert [row.key.chunker_version for row in stale.saved] == [4], (
+        "the new vector is stored under 4"
     )
 
 
@@ -122,7 +122,7 @@ def test_a_first_fit_embeds_everything_and_stores_what_it_embedded() -> None:
     assert [row.key.publication_id for row in cache.saved] == ["p1", "p2"]
     assert cache.saved[0].key.model_id == "fake-model"
     assert cache.saved[0].key.strategy == "chunk_mean"
-    assert cache.saved[0].key.chunker_version == CHUNKER_VERSION == 2
+    assert cache.saved[0].key.chunker_version == CHUNKER_VERSION == 4
     assert cache.saved[0].vector == (3.0, 1.0), "the length-coded vector, as the embedder built it"
 
 

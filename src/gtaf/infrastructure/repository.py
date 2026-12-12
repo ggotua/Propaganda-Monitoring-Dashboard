@@ -7,9 +7,11 @@ transaction so a re-run converges instead of accumulating.
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
+from pathlib import Path
 
 import duckdb
 
@@ -39,6 +41,15 @@ def _utc_now() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
 
 
+BOILERPLATE_ROOT = Path("data/boilerplate")
+"""Where an agenda run's frozen phrase list is kept (SPEC-022 §A5.5).
+
+Git-ignored runtime evidence, like the body cache: the list a run stripped is data about a window, not code. The
+file name is the first 16 hex characters of its sha256, so two runs that measured the same list share one file and
+a run whose file is missing is noticed by hashing it again against ``params_json``.
+"""
+
+
 def _as_int(value: object) -> int:
     """Coerce a driver value (int or numeric string) to int.
 
@@ -54,13 +65,21 @@ def _as_int(value: object) -> int:
 class DuckDBRepository:
     """Repository implementation backed by an open DuckDB connection."""
 
-    def __init__(self, conn: duckdb.DuckDBPyConnection) -> None:
+    def __init__(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        *,
+        boilerplate_root: Path = BOILERPLATE_ROOT,
+    ) -> None:
         """Initialise the repository.
 
         Args:
             conn: An open read-write connection (D-005: exactly one writer).
+            boilerplate_root: Where a run's frozen phrase list is written (SPEC-022 §A5.5); overridable so a
+                test can freeze into a temporary directory instead of the workspace's ``data/``.
         """
         self._conn = conn
+        self._boilerplate_root = boilerplate_root
 
     def upsert_channel(self, channel: Channel) -> None:
         """Insert or update one channel.
@@ -1396,6 +1415,25 @@ class DuckDBRepository:
             """,
             [status, _utc_now(), n_items, watermark, error, run_id],
         )
+
+    def freeze_boilerplate(self, payload: str) -> tuple[str, str]:
+        """Write one window's phrase list and return ``(path, sha256)`` of the file (SPEC-022 §A5.5).
+
+        Args:
+            payload: The deterministic JSON :func:`gtaf.application.agenda.boilerplate_payload` produced.
+
+        Returns:
+            The path written, as a POSIX-style string for the run parameters, and the digest of the bytes.
+
+        Notes:
+            The name is content-addressed, so re-running the same window rewrites identical bytes instead of growing
+            a new file per attempt, and a run row can never cite a list that a later measurement overwrote.
+        """
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        path = self._boilerplate_root / f"{digest[:16]}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(payload, encoding="utf-8")
+        return path.as_posix(), digest
 
     def list_topic_publications(self) -> tuple[TopicPublication, ...]:
         """Return every publication that carries a topic, oldest first (SPEC-014 FR-1).

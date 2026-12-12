@@ -19,6 +19,11 @@ data/web-body/
 # runtime state, not source, and a cursor copied to another machine would resume in the wrong id space.
 data/backfill/
 
+# --- Frozen boilerplate lists (SPEC-022 §A5.5, D-058) --------------------
+# The phrase list one agenda run measured and stripped, content-addressed by its sha256; its digest is in
+# runs.params_json. Runtime evidence about a window, not source: a copy committed here would freeze a window.
+data/boilerplate/
+
 # --- Daily collection health (SPEC-024 FR-10) -----------------------------
 # Runtime state: counters and instants from the scheduled run, plus the marker a standing alert leaves
 # behind. ALERTS.md at the repository root is the history and IS committed; these two are the state.

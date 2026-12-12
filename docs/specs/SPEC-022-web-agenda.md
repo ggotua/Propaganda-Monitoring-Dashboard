@@ -977,6 +977,117 @@ the corpus. Four defects were visible in the delivered sample:
 - It does not change the duplicate *rate* (§9, FR-10), which stays cross-outlet: collapsing is a fit-time device, not
   a definition change.
 
+## 23. Amendment A5 (2026-12-12, George's decision) — strip the furniture the window measures
+
+Approved by George on 2026-12-12 with the verdict that produced it (D-058: G3 **not passed** on run `4b591d54…`).
+
+### A5.1 The finding
+
+The A4 refit fixed most of what A4 named: 15-16 of the 20 sampled topics were coherent (~80 % of sampled
+assignments). The defect that survived is narrower and visible in the top terms: **GPB section labels survive
+cleaning** — `მთავარი პოლიტიკა`, `მთავარი მსოფლიო` — so topics 1, 5 and 14 are 95-100 % GPB and GPB's coverage of a
+subject splits from the same subject in the other outlets (topic 14 against topic 11). Topic 12 is a condolence
+genre carrying a wrong label. A4 removed the boilerplate it *named* (title suffixes, hashtags, channel tags); a
+section label GPB prints on its own pages was never named, and a named list cannot keep up with an outlet that
+invents another one.
+
+### A5.2 The rule (FR-A5.1 … FR-A5.4)
+
+- **FR-A5.1 (measure the phrases, do not guess them).** For each outlet, consider every token n-gram of **2-4**
+  tokens present in the window's documents. A phrase is that outlet's boilerplate when it appears in at least
+  **20 %** of the outlet's documents and in at most **1 %** of *every other* outlet's
+  (`BOILERPLATE_MIN_OUTLET_SHARE`, `BOILERPLATE_MAX_OTHER_SHARE`, `BOILERPLATE_MIN_NGRAM`,
+  `BOILERPLATE_MAX_NGRAM`). Counting is exact
+  document frequency over case-folded tokens, pruned only by bounds that cannot change the answer (an n-gram is no
+  more frequent than its rarest token, and a phrase whose token is below the ceiling cannot exceed it). Nothing is
+  guessed from a phrase's shape: an outlet with no repeated phrase reports none, a phrase two outlets share is
+  vocabulary they have in common and stays, and an outlet with no documents contributes nothing. A **single token is
+  never a candidate**, however often it recurs (§A5.5): at that length the rule cannot tell furniture (`2026,`) from
+  a subject (`ხუთშაბათი`), and a date stamp is removed by its own pattern instead.
+  An outlet with fewer than **50** documents in the window (`BOILERPLATE_MIN_OUTLET_DOCUMENTS`) is **not
+  measured**: at n = 1 every word of the one article is 100 % of that outlet, so the rule would strip the article
+  itself (publika, first run). Such an outlet is listed with `measured = False`, no phrases and its text left intact,
+  and it is **not a comparator** for the other outlets — 1 % of one document is a fraction of a document, not
+  evidence that a phrase is shared vocabulary. The floor is a property of the measurement, not of the outlet: the
+  same outlet is measured in any window where it clears 50 documents.
+- **FR-A5.2 (the list goes to George first).** The phrases are written per outlet, longest first, with the evidence
+  they were selected on — documents carrying the phrase, share of the outlet, and the highest share in any other
+  outlet — into `docs/WEB-TEXT-CLEANING.md` (`gtaf agenda-cleaning`), beside A4's before/after pairs. The file is the
+  review artefact: the list is shown before it is trusted, and an outlet with no phrase is stated as such rather than
+  omitted. The list that a fit actually used is **frozen with the run** (§A5.5): written under `data/boilerplate/`
+  as `<sha256[:16]>.json` and cited by `boilerplate_file` and `boilerplate_sha256` in `runs.params_json`.
+- **FR-A5.3 (strip before embedding and before c-TF-IDF).** Each publication's text loses its **own** outlet's
+  phrases — whole tokens, case-folded, longest match first, non-overlapping — before the embedder and the c-TF-IDF
+  terms see it. The strip happens after A4's cleaning and before deduplication, so the duplicate rule
+  (FR-A4.3) is unchanged. A text that is nothing but boilerplate keeps its words: an empty document would be a claim
+  the pipeline cannot make. The run records how many texts changed (`boilerplate_texts_changed`) beside the phrase
+  count per outlet (`boilerplate_phrases`), because a rule that matched nothing must not look like a rule that worked.
+- **FR-A5.4 (the cache and the provenance see the change).** `CHUNKER_VERSION` becomes **4** and
+  `text_cleaning = "a5-v2"` (§A5.5 moved the text a second time). Every vector keyed 3 describes text this method no
+  longer reads and must not be used again. `method_version` keeps §5's format: this is the same method with a
+  corrected input.
+
+### A5.3 Acceptance tests (written before implementation)
+
+- `tests/test_agenda_boilerplate.py` — a phrase in a fifth of one outlet's documents (10 of 50) and none of another
+  is boilerplate; just under a fifth (9 of 50) is not; a single token is never a candidate even at 100 % of an
+  outlet's documents; a phrase another outlet also uses is not; an outlet with no records is not an error; an outlet
+  below the 50-document floor is listed with `measured = False`, no phrases and
+  an untouched text, and cannot veto another outlet's phrase; 2-4-token phrases are found and a five-token phrase's
+  own length-5 form is not; the list is longest first; each phrase carries its document count, outlet share and the
+  highest other share; stripping removes every occurrence and nothing else; the longest match wins; stripping is
+  case-folded; stripping can never empty the text; a text without the phrases is returned unchanged; the thresholds
+  are 20 %, 1 %, 2-4 tokens and 50 documents; a date stamp is removed in every one of the twelve months, a date
+  without a clock time stays, `უკან` alone stays and a second cleaning changes nothing; the fit hands the model the
+  stripped text and records `a5-v2`, the phrase counts, the number of changed texts and the frozen file with its
+  digest, while an under-floor outlet keeps its whole text; the frozen payload reproduces the phrases, the
+  thresholds and the window, and the same window freezes the same bytes; the review file lists each outlet's
+  phrases with their evidence, states an outlet with none, and states an outlet that was too small to measure.
+- `tests/test_agenda_cache.py` — the chunker version in the key is 4, so a vector cached under 3 is never returned.
+- `tests/test_agenda_dedup.py` — the run records `text_cleaning = "a5-v2"`.
+- `tests/test_repository.py` — the frozen list is written content-addressed, re-freezing the same bytes writes one
+  file, and the returned digest is the sha256 of exactly the file's content.
+
+### A5.4 What this amendment does NOT do
+
+- It does not change the model, the strategy, UMAP, HDBSCAN, the seed or the sample rule. A4's settings stand; the
+  text they see loses one more layer of furniture.
+- It does not replace A4's named patterns: both rules run, and the phrase measurement is what catches what no list
+  names.
+- It does not decide the D-057 comparison. A5 repeat-runs `chunk_mean + balanced` against `title_lead + balanced`
+  under identical settings and reports them side by side; the choice between them, and G3 itself, remain George's.
+- It does not publish a topic figure. FR-19 stands: nothing from run `4b591d54…` or from the A5 fits appears as a
+  finding until George records a G3 verdict.
+
+### A5.5 George's review of the phrase list (2026-12-12)
+
+The FR-A5.2 gate was exercised on the 13,105 stored publications. The list is in `docs/WEB-TEXT-CLEANING.md`; George
+answered it with four rulings, which are binding on every A5 fit:
+
+1. **Furniture is stripped.** GPB's TV-schedule blocks and its section labels (`მთავარი მსოფლიო`,
+   `მთავარი პოლიტიკა`) are approved as boilerplate, as is POSTV's tagline. The rule is unchanged; the approval is of
+   the measurement it produced.
+2. **A single token is never stripped automatically — only n-grams of two or more.** At one token the rule cannot
+   tell furniture from a subject: imedi's `2026,` and GPB's `ხუთშაბათი` clear both thresholds because they are
+   stamped on every article, but `ხუთშაბათი` is also a weekday a story can be about. `BOILERPLATE_MIN_NGRAM = 2`
+   makes one-token phrases non-candidates, and the detector's guaranteed-property test pins it.
+3. **The date stamp is removed by a pattern, not by the list** — Georgian `DD month YYYY, HH:MM`, with the leading
+   navigation word `უკან` consumed only when a stamp follows it (`DATE_STAMP_PATTERN`). A measured token only covers
+   the month a window happened to contain; the pattern works in every window. Measured before the rule was written:
+   4,546 stored bodies carry exactly this shape, all behind `უკან` and all followed by the article's first word.
+   A date without a clock time is prose and stays. Because the embedded text changes, `CHUNKER_VERSION` becomes 4
+   and `text_cleaning` becomes `"a5-v2"`.
+4. **The list is frozen per run.** The JSON the fit measured is written under `data/boilerplate/` (content-addressed,
+   `<sha256[:16]>.json`) before the run row opens, and `runs.params_json` carries `boilerplate_file` and
+   `boilerplate_sha256`; the pilot report cites both. A later window cannot move what a run says it stripped.
+
+Reproducibility is therefore a property of the artefacts, not of a re-run: the window, the thresholds, the cleaning
+version, each phrase with its evidence and the digest of the whole are all in one file whose hash is on the run.
+
+The list is regenerated (`gtaf agenda-cleaning`) under `a5-v2` before the A5 fits; step 2 of the A5 programme is the
+D-057 side-by-side under this rule, and G3 remains pending until George reads it.
+
+
 
 
 

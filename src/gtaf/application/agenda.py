@@ -30,6 +30,11 @@ from datetime import date, timedelta
 from typing import Protocol
 
 from gtaf.domain.agenda import (
+    BOILERPLATE_MAX_NGRAM,
+    BOILERPLATE_MAX_OTHER_SHARE,
+    BOILERPLATE_MIN_NGRAM,
+    BOILERPLATE_MIN_OUTLET_DOCUMENTS,
+    BOILERPLATE_MIN_OUTLET_SHARE,
     CLEANING_REPORT_EXAMPLES,
     COHERENCE_HEADLINES_PER_TOPIC,
     COHERENCE_SAMPLE_TOPICS,
@@ -45,6 +50,7 @@ from gtaf.domain.agenda import (
     CoherenceEntry,
     CoherenceHeadline,
     EmbeddingKey,
+    OutletBoilerplate,
     OutletCounts,
     RunMetrics,
     ShareRow,
@@ -65,6 +71,7 @@ from gtaf.domain.agenda import (
     coherence_entries,
     coherence_entries_from_rows,
     collapse_within_outlet_duplicates,
+    detect_outlet_boilerplate,
     duplicate_rate,
     fit_sample,
     is_reportable,
@@ -74,6 +81,7 @@ from gtaf.domain.agenda import (
     outlet_week_cells,
     parse_topic_label,
     reportable_reason,
+    strip_boilerplate_phrases,
     topic_label_prompt,
     validate_fit_sample,
     validate_strategy,
@@ -264,6 +272,14 @@ class AgendaRepository(Protocol):
         """Return ``(publication_id, topic_id)`` for the current assignment generation."""
         ...
 
+    def freeze_boilerplate(self, payload: str) -> tuple[str, str]:
+        """Store one run's frozen phrase list, returning ``(path, sha256)`` of the stored file.
+
+        The list is what the run stripped, so it must survive the run exactly as measured: a later window that
+        measures a different list must not rewrite this one (SPEC-022 §A5.5, D-058).
+        """
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class AgendaResult:
@@ -291,6 +307,8 @@ class AgendaResult:
         fit_sample: ``pooled`` or ``balanced``.
         n_fit_sample: Publications the fit itself ran on.
         embedding_window: The model's input window in tokens.
+        boilerplate_file: Path of the frozen phrase list the run stripped (§A5.5).
+        boilerplate_sha256: Digest of that file, also recorded in the run's parameters.
         outlet_rows: Each outlet's row (FR-6).
         coherence: The G3 sample — the largest topics with their example headlines (FR-18).
         label_agreement: Cross-vendor agreement, or None when the sample was too small (§10).
@@ -316,6 +334,8 @@ class AgendaResult:
     fit_sample: str
     n_fit_sample: int
     embedding_window: int
+    boilerplate_file: str
+    boilerplate_sha256: str
     outlet_rows: tuple[OutletCounts, ...]
     coherence: tuple[CoherenceEntry, ...]
     label_agreement: float | None
@@ -364,6 +384,73 @@ def _texts(documents: Sequence[TopicDocument], *, strategy: str) -> tuple[dict[s
         if rendered.truncated:
             truncated += 1
     return texts, truncated
+
+
+def strip_outlet_boilerplate(
+    texts: Mapping[str, str], documents: Sequence[TopicDocument]
+) -> tuple[dict[str, str], tuple[OutletBoilerplate, ...], int]:
+    """Remove each outlet's measured boilerplate before the model sees the text (SPEC-022 A5, FR-A5.3).
+
+    Args:
+        texts: Rendered text per publication, as :func:`_texts` returned it.
+        documents: Every publication with a body, so each text knows its outlet.
+
+    Returns:
+        The stripped texts, the measurement per outlet, and how many texts changed. The last figure is what the
+        run records: a rule that quietly matched nothing would otherwise look like a rule that worked.
+
+    Notes:
+        The phrases are measured on the *whole window*, then applied per outlet: GPB's section label is stripped
+        from GPB's text, never from a phrase another outlet also uses — such a phrase never qualifies (FR-A5.1).
+        Measurement happens before deduplication, so the duplicate rule (FR-A4.3) is unchanged by A5. An outlet
+        below :data:`~gtaf.domain.agenda.BOILERPLATE_MIN_OUTLET_DOCUMENTS` comes back unmeasured with no phrases,
+        so its texts pass through whole: the floor is what stops a one-document outlet from being stripped blank.
+    """
+    by_outlet: dict[str, list[str]] = {}
+    outlet_of: dict[str, str] = {}
+    for document in documents:
+        by_outlet.setdefault(document.source_id, []).append(texts[document.publication_id])
+        outlet_of[document.publication_id] = document.source_id
+    boilerplate = detect_outlet_boilerplate(by_outlet)
+    phrases_by_outlet = {
+        row.source_id: [phrase.tokens for phrase in row.phrases] for row in boilerplate
+    }
+    stripped: dict[str, str] = {}
+    changed = 0
+    for publication_id, text in texts.items():
+        phrases = phrases_by_outlet.get(outlet_of.get(publication_id, ""), [])
+        without = strip_boilerplate_phrases(text, phrases)
+        stripped[publication_id] = without
+        if without != text:
+            changed += 1
+    return stripped, boilerplate, changed
+
+
+def measure_outlet_boilerplate(
+    publications: Sequence[WebPublication], bodies: BodyReader
+) -> tuple[OutletBoilerplate, ...]:
+    """Measure each outlet's boilerplate over the window's cleaned text (SPEC-022 A5, FR-A5.1).
+
+    Args:
+        publications: Stored publications in the window.
+        bodies: Body cache, read-only.
+
+    Returns:
+        One row per outlet that has a publication with a body, with the phrases the window measured.
+
+    Notes:
+        The text measured is the cleaned title plus the whole cleaned body — the ``chunk_mean`` rendering, which is
+        the fullest text a fit reads. A ``title_lead`` fit cuts the body at 1,200 characters first and measures on
+        what it kept; the run records the phrases it actually stripped, so the two are never confused.
+    """
+    by_outlet: dict[str, list[str]] = {}
+    for publication in publications:
+        body = bodies.read(publication.publication_id)
+        if not body:
+            continue
+        rendered = build_topic_text(publication.title, body, strategy="chunk_mean")
+        by_outlet.setdefault(publication.source_id, []).append(rendered.text)
+    return detect_outlet_boilerplate(by_outlet)
 
 
 def _headlines_by_topic(
@@ -518,6 +605,60 @@ def cleaning_examples(
     return tuple(examples)
 
 
+def boilerplate_payload(
+    boilerplate: Sequence[OutletBoilerplate], *, window_start: date, window_end: date
+) -> str:
+    """Render one window's phrase list as the JSON frozen with its run (SPEC-022 §A5.5, FR-A5.2).
+
+    Args:
+        boilerplate: The measurement the fit is about to strip.
+        window_start: First day of the window.
+        window_end: Last day, inclusive.
+
+    Returns:
+        Deterministic JSON — outlets in ``source_id`` order, sorted keys, no floats rounded — so the same window
+        measured twice produces the same bytes and therefore the same sha256.
+
+    Notes:
+        The payload carries the thresholds it was measured under, not just the phrases: a list read a year from now
+        must say which rule selected it, or the only honest answer to \"why is this phrase gone\" is a guess. The
+        hash of these bytes is what ``runs.params_json`` records, so the file a run cites can be checked against
+        the run that cites it.
+    """
+    payload = {
+        "text_cleaning": TEXT_CLEANING_VERSION,
+        "window_start": window_start.isoformat(),
+        "window_end": window_end.isoformat(),
+        "thresholds": {
+            "min_outlet_share": BOILERPLATE_MIN_OUTLET_SHARE,
+            "max_other_share": BOILERPLATE_MAX_OTHER_SHARE,
+            "min_outlet_documents": BOILERPLATE_MIN_OUTLET_DOCUMENTS,
+            "min_ngram": BOILERPLATE_MIN_NGRAM,
+            "max_ngram": BOILERPLATE_MAX_NGRAM,
+        },
+        "outlets": [
+            {
+                "source_id": row.source_id,
+                "n_documents": row.n_documents,
+                "measured": row.measured,
+                "phrases": [
+                    {
+                        "tokens": list(phrase.tokens),
+                        "n_documents": phrase.n_documents,
+                        "n_outlet_documents": phrase.n_outlet_documents,
+                        "share": phrase.share,
+                        "other_max_documents": phrase.other_max_documents,
+                        "other_max_share": phrase.other_max_share,
+                    }
+                    for phrase in row.phrases
+                ],
+            }
+            for row in sorted(boilerplate, key=lambda item: item.source_id)
+        ],
+    }
+    return json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
+
+
 def run_agenda(
     reader: AgendaReader,
     bodies: BodyReader,
@@ -599,6 +740,14 @@ def run_agenda(
         unique_by_outlet[document.source_id] = unique_by_outlet.get(document.source_id, 0) + 1
     balanced = balanced_cap(unique_by_outlet) if fit_sample_kind == "balanced" else None
 
+    texts, n_truncated = _texts(documents, strategy=strategy)
+    texts, boilerplate, boilerplate_changed = strip_outlet_boilerplate(texts, documents)
+    # The list this run strips is frozen before the run opens, so the file exists for every run row that cites it
+    # (§A5.5, D-058): a phrase list measured by a later window must never be read as this run's.
+    boilerplate_file, boilerplate_sha256 = repo.freeze_boilerplate(
+        boilerplate_payload(boilerplate, window_start=start, window_end=end)
+    )
+
     params = json.dumps(
         {
             "window_start": start.isoformat(),
@@ -608,6 +757,12 @@ def run_agenda(
             "balanced_cap": balanced,
             "method_version": version,
             "text_cleaning": TEXT_CLEANING_VERSION,
+            "boilerplate_file": boilerplate_file,
+            "boilerplate_sha256": boilerplate_sha256,
+            "boilerplate_phrases": {
+                row.source_id: len(row.phrases) for row in boilerplate if row.phrases
+            },
+            "boilerplate_texts_changed": boilerplate_changed,
             "n_stored": n_stored,
             "n_with_body": len(documents),
             "n_unique_documents": len(unique),
@@ -620,7 +775,6 @@ def run_agenda(
     run_id = repo.start_run(STAGE, params)
 
     try:
-        texts, n_truncated = _texts(documents, strategy=strategy)
         sample = fit_sample(unique, fit_sample_kind=fit_sample_kind, cap=balanced)
         fitted, summaries = engine.fit(
             [document.publication_id for document in sample],
@@ -764,6 +918,8 @@ def run_agenda(
         fit_sample=fit_sample_kind,
         n_fit_sample=len(sample),
         embedding_window=engine.embedding_window,
+        boilerplate_file=boilerplate_file,
+        boilerplate_sha256=boilerplate_sha256,
         outlet_rows=outlet_rows,
         coherence=entries,
         label_agreement=agreement,

@@ -146,6 +146,13 @@ class FakeRepo:
         self.params = params_json
         return "run-1"
 
+    def freeze_boilerplate(self, payload: str) -> tuple[str, str]:
+        """Accept the frozen phrase list and cite it by digest."""
+        import hashlib
+
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return f"data/boilerplate/{digest[:16]}.json", digest
+
     def finish_run(
         self, run_id: str, *, status: str, n_items: int, watermark: str | None, error: str | None
     ) -> None:
@@ -235,7 +242,7 @@ def test_the_collapsed_count_is_reported_and_recorded() -> None:
     assert params["n_within_outlet_duplicates"] == 1
     assert params["n_unique_documents"] == 2
     assert params["n_with_body"] == 3
-    assert params["text_cleaning"] == "a4-v1"
+    assert params["text_cleaning"] == "a5-v2"
 
 
 def test_a_duplicate_of_an_outlier_is_an_outlier() -> None:

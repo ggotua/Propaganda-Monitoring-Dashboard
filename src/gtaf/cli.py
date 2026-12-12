@@ -39,6 +39,7 @@ from gtaf.application.agenda import (
     agenda_shares,
     cleaning_examples,
     coherence_from_store,
+    measure_outlet_boilerplate,
     run_agenda,
 )
 from gtaf.application.backfill import (
@@ -119,6 +120,7 @@ from gtaf.application.topics import InsufficientDataError, run_topics
 from gtaf.application.validation import cumulative_agreement, validate_stance
 from gtaf.domain.actors import MATCHER_VERSION, Actor
 from gtaf.domain.agenda import (
+    BOILERPLATE_MIN_OUTLET_DOCUMENTS,
     CLEANING_REPORT_EXAMPLES,
     EMBED_STRATEGIES,
     FIT_SAMPLES,
@@ -3176,6 +3178,9 @@ def _print_agenda_result(result: AgendaResult) -> int:
             f"{result.n_duplicates_collapsed} publication(s) repeated another publication's text inside their "
             f"outlet and were fitted once (A4); each still carries its topic."
         )
+    print(
+        f"boilerplate list frozen: {result.boilerplate_file} (sha256 {result.boilerplate_sha256})"
+    )
     if result.label_agreement is not None:
         print(
             f"label agreement between vendors: {result.label_agreement:.0%} over "
@@ -3323,7 +3328,9 @@ def _cmd_agenda_cleaning(*, db_path: Path, start: str, end: str, limit: int, out
     try:
         repo = DuckDBRepository(conn)
         publications = repo.list_window_publications(start=window_start, end=window_end)
-        examples = cleaning_examples(publications, WebBodyCache(BODY_CACHE_ROOT), limit=limit)
+        bodies = WebBodyCache(BODY_CACHE_ROOT)
+        examples = cleaning_examples(publications, bodies, limit=limit)
+        boilerplate = measure_outlet_boilerplate(publications, bodies)
     finally:
         conn.close()
 
@@ -3342,12 +3349,22 @@ def _cmd_agenda_cleaning(*, db_path: Path, start: str, end: str, limit: int, out
             window_end=window_end,
             generated_on=date.today(),
             requested=limit,
+            boilerplate=boilerplate,
         ),
         encoding="utf-8",
     )
+    with_phrases = [row for row in boilerplate if row.phrases]
+    not_measured = [row.source_id for row in boilerplate if not row.measured]
+    printable = sum(len(row.phrases) for row in with_phrases)
     print(
-        f"cleaning report: {len(examples)} changed publication(s) of {len(publications)} stored written to {out}"
+        f"cleaning report: showing {len(examples)} A4-cleaned publication(s) of {len(publications)} stored, "
+        f"{printable} boilerplate phrase(s) across {len(with_phrases)} outlet(s), written to {out}"
     )
+    if not_measured:
+        print(
+            f"not measured (fewer than {BOILERPLATE_MIN_OUTLET_DOCUMENTS} documents in the window): "
+            f"{', '.join(not_measured)}"
+        )
     return EXIT_OK
 
 

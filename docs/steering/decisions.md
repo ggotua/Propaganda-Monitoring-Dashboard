@@ -2386,4 +2386,55 @@ Consequences: FR-19 stays in force — no topic figure from run `9997e97f…` ma
 G3 verdict, recorded as its own entry. The A4 changes are method changes, so the refit's `method_version` and
 `chunker_version` differ from this run's and the two fits are never compared as if they were the same method.
 
+## D-058: G3 on the A4 refit — NOT PASSED YET, and the defect is GPB's section labels
+
+Status: **Recorded by George, 2026-12-12.** The verdict on run `4b591d54…` (window 2026-11-01 … 2026-11-30,
+`chunk_mean` + `balanced` under A4, 127 topics, 12,769 distinct documents). It replaces the *pending* state of that
+run and says nothing about any later fit.
+
+Verdict: **not passed yet.** 15-16 of the 20 sampled topics are coherent subjects — about **80 %** of sampled
+assignments, against 8 of 16 (~22 %) for the fit A4 replaced.
+
+The defect that survives: **GPB section labels survive cleaning.** `მთავარი პოლიტიკა` and `მთავარი მსოფლიო` appear
+among the top terms of topics 1, 5 and 14, which are 95-100 % GPB. The label is what the cluster matched on, so GPB's
+coverage of a subject splits away from the same subject in the other outlets — topic 14 against topic 11. Topic 12 is
+a condolence genre carrying a wrong label.
+
+Diagnosed cause: A4 removed the boilerplate it *named* (title suffixes, hashtags, channel tags, entities). GPB's
+section label is printed inside its own page text and was never named, and no hand-written list keeps up with an
+outlet that prints another one. The rule has to come from the window.
+
+Decision: the fit is re-run under **SPEC-022 Amendment A5** (approved by George, 2026-12-12), which measures
+per-outlet boilerplate from the window itself — n-grams of 1-4 tokens present in at least 20 % of one outlet's
+documents and at most 1 % of every other outlet's — strips them before embedding and c-TF-IDF, shows the list per
+outlet in `docs/WEB-TEXT-CLEANING.md` for review, and bumps `CHUNKER_VERSION` to 3 and `text_cleaning` to `a5-v1`.
+The amendment was implemented tests first.
+
+Amended the same day, after the first measurement run: an outlet with fewer than **50** documents in the window
+(`BOILERPLATE_MIN_OUTLET_DOCUMENTS`) is not measured and not used as a comparator, and its text is left intact. At
+n = 1 the rule degenerates — publika's single article made every word of it 100 % of that outlet, 1,660 "phrases"
+were listed, and stripping reduced the body to one token. The floor is a property of the measurement: an outlet
+below it is reported as *not measured* with its document count, never as *measured and clean*.
+
+Amended again after George's review of the measured list (**SPEC-022 §A5.5**): the rule considers n-grams of **2-4**
+tokens — a single token is never stripped automatically, however often it recurs — the byline date stamp
+(`უკან 11 დეკემბერი 2026, 23:09`) is removed by a pattern in every window rather than by a measured token, and the
+phrase list a fit strips is frozen under `data/boilerplate/` with its `sha256` in `runs.params_json`, so a pilot
+report cites a list no later window can move. `CHUNKER_VERSION` becomes **4** and `text_cleaning` becomes `a5-v2`.
+
+Rejected:
+
+- **Naming GPB's labels in the cleaner** — the same fix as A4 that just failed: a list of strings cannot cover an
+  outlet's whole vocabulary of furniture, and the next label is invisible until G3 catches it again.
+- **Dropping GPB's body text, or fitting GPB separately** — the comparison across outlets is the deliverable
+  (FR-1); the defect is the text, not the outlet.
+- **Accepting the fit at 80 %** — three of twenty topics are still one outlet's furniture, and the two that split a
+  shared subject (14, 11) misstate the agenda even where each half is internally coherent.
+
+Consequences: `docs/WEB-TOPIC-COHERENCE.md` is regenerated for the lower-outlier strategy and the count of topics
+that are ≥ 90 % one outlet is reported beside it, so the next G3 reads the same arithmetic as this one. FR-19 stays
+in force — no topic figure from run `4b591d54…` or from the A5 fits is published while G3 is open. The verdict on the
+A5 fit is recorded as its own entry.
+
+
 
