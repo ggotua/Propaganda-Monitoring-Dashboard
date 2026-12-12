@@ -80,6 +80,7 @@ from gtaf.domain.agenda import (
     method_version,
     outlet_counts,
     outlet_dominance,
+    outlet_dominance_from_mixes,
     outlet_week_cells,
     parse_topic_label,
     reportable_reason,
@@ -1045,6 +1046,10 @@ class CoherenceStore(Protocol):
         """Return ``topic_id -> headlines``, newest first, at most ``limit_per_topic`` each."""
         ...
 
+    def stored_topic_outlets(self, run_id: str) -> dict[int, dict[str, int]]:
+        """Return ``topic_id -> {source_id: publications}`` from the run's stored assignments (D-057)."""
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class StoredCoherence:
@@ -1057,6 +1062,8 @@ class StoredCoherence:
         window_end: Last day, inclusive.
         n_topics: Topics the run stored, so a short sample is visible as a shortfall.
         entries: The sample, largest topic first.
+        dominance: Each topic's largest outlet and its share, counted from the stored assignments (D-057) —
+            the single-outlet count the G3 review reads, available without a refit.
     """
 
     run_id: str
@@ -1065,6 +1072,7 @@ class StoredCoherence:
     window_end: date
     n_topics: int
     entries: tuple[CoherenceEntry, ...]
+    dominance: tuple[OutletDominance, ...] = ()
 
 
 def coherence_from_store(
@@ -1090,7 +1098,9 @@ def coherence_from_store(
         Exists because a fit costs hours and its labels cost a provider call: correcting how a figure
         is presented must not require re-running the model (the pilot fit took 114 minutes). The
         sizes come from the stored assignments, so a run whose ``n_publications`` was written from
-        the fit sample still prints the window's real counts.
+        the fit sample still prints the window's real counts. The outlet mix and the single-outlet count
+        (D-057) are counted from the same stored assignments, so a rebuilt sample reports them exactly as
+        the fit that produced the run would have — the count is presentation, not a new fit (A1).
     """
     info = store.stored_agenda_run(run_id)
     if info is None:
@@ -1103,11 +1113,21 @@ def coherence_from_store(
     headlines = store.stored_topic_headlines(
         info.run_id, limit_per_topic=COHERENCE_HEADLINES_PER_TOPIC
     )
+    outlet_mixes = store.stored_topic_outlets(info.run_id)
     return StoredCoherence(
         run_id=info.run_id,
         method_version=info.method_version,
         window_start=info.window_start,
         window_end=info.window_end,
         n_topics=info.n_topics,
-        entries=coherence_entries_from_rows(topics, headlines, limit=limit),
+        entries=coherence_entries_from_rows(
+            topics,
+            headlines,
+            outlet_mix={
+                topic_id: tuple(sorted(counts.items(), key=lambda item: (-item[1], item[0])))
+                for topic_id, counts in outlet_mixes.items()
+            },
+            limit=limit,
+        ),
+        dominance=outlet_dominance_from_mixes(outlet_mixes),
     )

@@ -9,6 +9,7 @@ from gtaf.domain.agenda import (
     TopicDocument,
     WebTopicAssignment,
     outlet_dominance,
+    outlet_dominance_from_mixes,
 )
 
 PUBLISHED_ON = date(2026, 11, 4)
@@ -61,6 +62,38 @@ def test_dominance_skips_outliers_and_unknown_documents() -> None:
     (row,) = outlet_dominance(assignments, documents)
     assert row.n_assigned == 2, "the unknown document must not be guessed into the topic"
     assert row.n_outlet == 2
+
+
+def test_the_mix_only_form_agrees_with_the_assignment_form() -> None:
+    """A rebuild counts outlets it never modelled, so both entry points must give identical rows."""
+    documents = (
+        document("e1", "gpb"),
+        document("e2", "gpb"),
+        document("e3", "gpb"),
+        document("e4", "imedi"),
+        document("e5", "imedi"),
+    )
+    assignments = (
+        WebTopicAssignment("e1", topic_id=3),
+        WebTopicAssignment("e2", topic_id=3),
+        WebTopicAssignment("e3", topic_id=3),
+        WebTopicAssignment("e4", topic_id=3),
+        WebTopicAssignment("e5", topic_id=5),
+    )
+    mixes = {
+        3: {"gpb": 3, "imedi": 1},
+        5: {"imedi": 1},
+    }
+    assert outlet_dominance_from_mixes(mixes) == outlet_dominance(assignments, documents), (
+        "the same counts must not produce a different diagnostic because of how they were read"
+    )
+
+
+def test_the_mix_only_form_drops_a_topic_with_no_assignments() -> None:
+    """A topic nothing was assigned to has no largest outlet and is not invented as a 0 % row."""
+    rows = outlet_dominance_from_mixes({7: {}, 8: {"postv": 2}})
+    assert [(row.topic_id, row.outlet, row.n_assigned) for row in rows] == [(8, "postv", 2)]
+    assert rows[0].single_outlet, "2 of 2 postv is the single-outlet case this diagnostic names"
 
 
 def test_dominance_orders_by_share_then_size_then_topic() -> None:

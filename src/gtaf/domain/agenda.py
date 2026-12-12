@@ -1616,15 +1616,39 @@ def outlet_dominance(
             continue
         counts = mixes.setdefault(assignment.topic_id, {})
         counts[source_id] = counts.get(source_id, 0) + 1
+    return outlet_dominance_from_mixes(mixes)
+
+
+def outlet_dominance_from_mixes(
+    mixes: Mapping[int, Mapping[str, int]],
+) -> tuple[OutletDominance, ...]:
+    """Return each topic's largest outlet from per-topic outlet counts (D-057, SPEC-022 A1).
+
+    Args:
+        mixes: ``topic_id -> {source_id: publications}``, as a fit builds them or a rebuild reads them
+            from the stored assignments.
+
+    Returns:
+        One row per topic with at least one counted publication, ordered by share descending, then size,
+        then topic id — the same rows :func:`outlet_dominance` returns.
+
+    Notes:
+        Split from :func:`outlet_dominance` so a rebuild can count what the stored run already wrote: the
+        G3 sample's single-outlet count must not require re-fitting the model (A1). A topic whose mix is
+        empty is dropped rather than reported as a 0 % row — nothing was assigned, so nothing dominates.
+    """
     rows: list[OutletDominance] = []
     for topic_id, counts in mixes.items():
-        outlet, n_outlet = min(counts.items(), key=lambda item: (-item[1], item[0]))
+        counted = {outlet: n for outlet, n in counts.items() if n > 0}
+        if not counted:
+            continue
+        outlet, n_outlet = min(counted.items(), key=lambda item: (-item[1], item[0]))
         rows.append(
             OutletDominance(
                 topic_id=topic_id,
                 outlet=outlet,
                 n_outlet=n_outlet,
-                n_assigned=sum(counts.values()),
+                n_assigned=sum(counted.values()),
             )
         )
     rows.sort(key=lambda row: (-row.share, -row.n_assigned, row.topic_id))

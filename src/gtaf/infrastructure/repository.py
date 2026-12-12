@@ -2253,6 +2253,48 @@ class DuckDBRepository:
             )
         return {topic_id: tuple(found) for topic_id, found in headlines.items()}
 
+    def stored_topic_outlets(self, run_id: str) -> dict[int, dict[str, int]]:
+        """Return ``topic_id -> {source_id: publications}`` from a run's stored assignments (D-057).
+
+        Args:
+            run_id: The run whose window and method version the counts are read in.
+
+        Returns:
+            Per topic, how many of its window assignments each outlet contributed; empty when the run
+            is unknown or its assignments are no longer stored.
+
+        Notes:
+            ``publication_topics`` holds one generation at a time, keyed by ``method_version`` — the same
+            figure the run's topics were written with. Reading it through the run's own window keeps a
+            rebuild inside the corpus the run described, so the G3 single-outlet count costs no refit.
+        """
+        info = self.stored_agenda_run(run_id)
+        if info is None:
+            return {}
+        rows = self._conn.execute(
+            """
+            SELECT p.topic_id, pub.source_id, count(*)
+              FROM publication_topics p
+              JOIN publications pub ON pub.publication_id = p.publication_id
+             WHERE p.method_version = ?
+               AND pub.status = ?
+               AND pub.published_at IS NOT NULL
+               AND CAST(pub.published_at AS DATE) BETWEEN ? AND ?
+             GROUP BY p.topic_id, pub.source_id
+             ORDER BY p.topic_id, count(*) DESC, pub.source_id
+            """,
+            [
+                info.method_version,
+                PUBLICATION_ACTIVE_STATUS,
+                info.window_start,
+                info.window_end,
+            ],
+        ).fetchall()
+        mixes: dict[int, dict[str, int]] = {}
+        for row in rows:
+            mixes.setdefault(_as_int(row[0]), {})[str(row[1])] = _as_int(row[2])
+        return mixes
+
     def list_publication_topics(self) -> tuple[tuple[str, int], ...]:
         """Return ``(publication_id, topic_id)`` for every publication that carries a topic."""
         rows = self._conn.execute(

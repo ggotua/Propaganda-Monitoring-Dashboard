@@ -259,3 +259,30 @@ fit is paid for in the text it never reads.
 required the `title_lead` + `balanced` number if the outlier rate exceeded 27.5 %, and that number is 36.2 % against
 `chunk_mean`'s 33.1 %. The A5 cleaning is **frozen for the pilot and every later window** (SPEC-022 §A5.6, `a5-v3`);
 any further change to it needs a new decision.
+
+## 10. The pilot fit itself — 2026-12-12 (a5-v3)
+
+The winning pair was fitted once more under the frozen cleaning (`a5-v3`, `CHUNKER_VERSION` 5): run
+**`8585f1fb18ae44a5b64c442bdea3a0e7`**, window **2026-11-01 … 2026-11-30**, `balanced`, no provider, **122** topics.
+
+| | value |
+|---|---|
+| stored / with body | 13,105 / 12,829 |
+| modelled | 12,829 |
+| outliers | 4,329 (**33.7 %**) |
+| texts cut at the 128-token window | **0.0 %** |
+| duplicate rate / body coverage | 0.63 % / 97.9 % |
+| reportable (FR-13) | yes |
+| topics ≥ 90 % one outlet | **0 of 122** |
+| frozen list | `data/boilerplate/01117e3e1e959618.json`, sha256 `01117e3e…b35c35` (gpb 433, postv 21) |
+
+The numeric stamp did not change the measured list's phrase count — a clock-and-date pair is one token, never a 2–4
+token candidate — but it changed the text those phrases are measured over, so the digest and the topic count moved
+(128 → 122). No label was requested: `label_ka` is `NULL` for all 122 topics, which is the reason every heading in the
+sample reads "no label" (FR-16 forbids a keyword guess).
+
+The fit's own write of `docs/WEB-TOPIC-COHERENCE.md` failed with a `PermissionError` after the run had already been
+stored as `ok`; the sample below was therefore rebuilt from the stored run (`gtaf agenda-coherence --run 8585f1fb…`,
+SPEC-022 A1) with no refit. The count and the outlet mixes are the run's own. The one difference from a fit-written
+sample is the headlines' kind: a rebuild has no vectors, so each is marked `newest` instead of `representative`. The
+consequence is that G3 is read on the twenty largest topics' newest documents rather than their most typical ones.

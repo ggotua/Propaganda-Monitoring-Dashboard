@@ -204,7 +204,7 @@ def test_single_outlet_section_says_when_no_topic_is_single_outlet() -> None:
 
 
 def test_single_outlet_section_says_when_it_was_not_counted() -> None:
-    """An A1 rebuild stores no per-topic outlet counts and says so (never guess)."""
+    """A caller that passes no counts gets a stated omission, never a guessed 0 of 0."""
     text = render((entry(),))
     assert NO_DOMINANCE in text
 

@@ -46,10 +46,10 @@ KIND_LABELS = {"representative": "representative", "random": "random", "newest":
 
 
 NO_DOMINANCE = (
-    "_(not counted: a sample rebuilt from the stored run has no per-topic outlet counts — the fresh fit's file "
-    "carries this section)_"
+    "_(not counted: the caller supplied no per-topic outlet counts, so no share is claimed — a rebuild "
+    "from a stored run does count them)_"
 )
-"""What the section says when the caller could not count the topics' outlets (an A1 rebuild)."""
+"""What the section says when the caller passed no counts at all (``None``), never a guessed zero."""
 
 
 def _dominance_lines(

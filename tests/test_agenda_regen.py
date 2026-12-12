@@ -22,12 +22,14 @@ METHOD_VERSION = "webtopic-fake-chunk_mean-1"
 RUN_ID = "run-stored"
 
 
-def _publication(repo: DuckDBRepository, publication_id: str, published_on: date) -> None:
+def _publication(
+    repo: DuckDBRepository, publication_id: str, published_on: date, source_id: str = "imedi"
+) -> None:
     """Store one dated publication with a title, as `ingest-web` would have."""
     repo.upsert_publication(
         (
             publication_id,
-            "imedi",
+            source_id,
             f"https://imedi.ge/{publication_id}",
             f"headline {publication_id}",
             datetime.combine(published_on, datetime.min.time()),
@@ -136,7 +138,9 @@ def test_rebuilt_sample_caps_every_topic_at_seven_and_marks_newest(
     assert big.headlines[0].published_on == WINDOW_START + timedelta(days=11), "newest first"
     assert big.headlines[0].source_id == "imedi"
     assert big.headlines[0].title == "headline big-11"
-    assert big.outlet_mix == (), "no per-outlet counts from a rebuild, and the file says so"
+    assert big.outlet_mix == (("imedi", 12),), (
+        "the rebuilt sample counts the outlet mix it can read, not leave it blank"
+    )
     assert small.headline_cap == COHERENCE_HEADLINES_PER_TOPIC
     assert [h.title for h in small.headlines] == [
         "headline small-03",
@@ -181,6 +185,51 @@ def test_rebuilt_sample_can_name_an_older_run(initialized_db: Path) -> None:
     )
     assert older.entries[0].n_fit_sample == 3
     assert latest.run_id == RUN_ID
+
+
+def test_a_rebuilt_sample_carries_the_single_outlet_count(initialized_db: Path) -> None:
+    """D-057: the count the G3 review reads must not need a refit, so a rebuild counts it too.
+
+    The big topic stays inside one outlet; the small one is split, so it is not counted as single-outlet
+    however much its headlines look alike.
+    """
+    conn = connect(initialized_db)
+    try:
+        repo = DuckDBRepository(conn)
+        _stored_run(conn)
+        for index in range(12):
+            _publication(repo, f"big-{index:02d}", WINDOW_START + timedelta(days=index % 28))
+        for index in range(4):
+            _publication(
+                repo,
+                f"small-{index:02d}",
+                WINDOW_START + timedelta(days=index),
+                source_id="imedi" if index < 2 else "rustavi2",
+            )
+        assigned = [f"big-{index:02d}" for index in range(12)] + [
+            f"small-{index:02d}" for index in range(4)
+        ]
+        repo.replace_publication_topics(
+            [_assignment(publication_id) for publication_id in assigned],
+            method_version=METHOD_VERSION,
+            labels={1: "დიდი თემა"},
+        )
+        sample = coherence_from_store(repo)
+    finally:
+        conn.close()
+
+    big, small = sample.entries
+    assert big.outlet_mix == (("imedi", 12),)
+    assert small.outlet_mix == (("imedi", 2), ("rustavi2", 2)), (
+        "a tie is broken by outlet name, so the file is deterministic"
+    )
+    (dominant,) = [row for row in sample.dominance if row.topic_id == 1]
+    assert (dominant.outlet, dominant.n_outlet, dominant.n_assigned) == ("imedi", 12, 12)
+    assert dominant.single_outlet, "12 of 12 imedi is the case D-057 asks the sample to show"
+    (split,) = [row for row in sample.dominance if row.topic_id == 2]
+    assert split.share == 0.5
+    assert not split.single_outlet
+    assert [row.topic_id for row in sample.dominance] == [1, 2], "largest share first"
 
 
 def test_rebuilding_a_run_that_does_not_exist_is_refused(initialized_db: Path) -> None:

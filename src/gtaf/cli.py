@@ -3296,6 +3296,7 @@ def _cmd_agenda_coherence(*, db_path: Path, run_id: str | None, out: Path) -> in
         window_start=sample.window_start,
         window_end=sample.window_end,
         n_topics=sample.n_topics,
+        dominance=sample.dominance,
     )
     counted = sum(entry.n_assignments for entry in sample.entries)
     print(

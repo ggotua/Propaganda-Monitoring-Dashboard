@@ -1109,6 +1109,22 @@ a stamp glued to a longer number is not half-deleted; both stamp shapes in one t
 second cleaning changes nothing; and the two version values move together (`text_cleaning = "a5-v3"`,
 `CHUNKER_VERSION = 5`).
 
+### A5.7 The single-outlet count in a rebuilt sample (2026-12-12)
+
+D-057's count is counted over **every** topic of the run, so a rebuild that covered only the twenty sampled topics
+could not print it: the first version of the G3 file said the rebuild "cannot count" it. It can. The run's
+assignments are stored with their outlet (`publication_topics` joined to `publications`, inside the run's own window
+and method version), so `agenda-coherence` now counts the per-topic outlet mix and the single-outlet share from them
+— `outlet_dominance_from_mixes` in the domain, `stored_topic_outlets` in the repository, one shared code path with
+the fit. A rebuild therefore reports the same figure the fit would have, the per-topic "Outlet mix" line included,
+and no topic is refitted to find out. What a rebuild still cannot do is judge **representativeness** (no vectors),
+so its headlines stay marked `newest` (A4, FR-A4.7).
+
+Acceptance tests, written first (`tests/test_agenda_dominance.py`, `tests/test_agenda_regen.py`): the mix-only form
+returns exactly the rows the assignment form returns; a topic with no assignments is dropped rather than reported at
+0 %; a rebuilt sample names the dominant outlet, counts a split topic as not single-outlet, breaks an outlet tie by
+name, and fills each sampled topic's outlet mix.
+
 
 
 
