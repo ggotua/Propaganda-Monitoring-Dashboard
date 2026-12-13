@@ -204,3 +204,56 @@ writes no empty file, so the file's presence is prose. Nothing here reads captio
   measurement date**; the figures above stand as the 2026-12-09 baseline.
 
 
+## 8. Formula's November ids: 432 of 445, and why that is the outlet's own output
+
+Measured **2026-12-12**, read-only, schema 22, no request to any outlet: the question was whether Formula's
+**432** publications (**429** with a cached body, §1) in the pilot window are the outlet's real output or the visible
+part of a collection gap. Formula publishes one URL shape, `https://formulanews.ge/News/<id>`, over a single integer
+counter, so the ids answer it directly.
+
+| Measure | November 2026 | October 2026 (shape only) |
+|---|---:|---:|
+| Stored publications (`active`) | 432 | 465 |
+| Distinct ids | 432 | 465 |
+| Min id / max id | 135107 / 135551 | 134620 / 135106 |
+| Id span (`max − min + 1`) | 445 | 487 |
+| **Share of the span held** | **97.08 %** | **95.48 %** |
+| Median / mean gap between consecutive held ids | 1 / 1.03 | 1 / 1.05 |
+| Largest gap between consecutive held ids | **3** | 4 |
+| Gaps over 100 ids | **0** | 0 |
+| Days in the window with at least one row | 30 / 30 | — |
+| Counter advance / held ids per day | 15.3 / 14.4 | 15.7 / 15.0 |
+
+The counter moved 444 ids over 29 days (15.3 a day) and the record holds 14.4 a day, in **near-contiguous runs**: 419
+of the 431 consecutive pairs are adjacent ids, the median gap is one, the largest is three. A collection gap cannot
+look like this — it would show as blocks of consecutive missing ids and as days with no rows at all, and there are
+neither.
+
+Thirteen ids in the span were never stored, each one bracketed by two publications minutes apart:
+
+| Missing id(s) | Between |
+|---|---|
+| 135176, 135177 | 135175 (11-05 08:19) and 135178 (11-05 10:18) |
+| 135196 | 135195 (11-06 08:26) and 135197 (11-06 09:57) |
+| 135241 | 135240 (11-10 07:25) and 135242 (11-10 07:52) |
+| 135271 | 135270 (11-12 09:16) and 135272 (11-12 10:22) |
+| 135357 | 135356 (11-17 11:02) and 135358 (11-17 12:20) |
+| 135374 | 135373 (11-18 08:09) and 135375 (11-18 09:04) |
+| 135389 | 135388 (11-19 06:04) and 135390 (11-19 08:38) |
+| 135409 | 135408 (11-20 08:02) and 135410 (11-20 09:10) |
+| 135427 | 135426 (11-22 07:08) and 135428 (11-22 06:16) |
+| 135486 | 135485 (11-26 09:32) and 135487 (11-26 10:00) |
+| 135490 | 135489 (11-26 10:44) and 135491 (11-26 14:15) |
+| 135498 | 135497 (11-26 21:48) and 135499 (11-27 06:08) |
+
+An id allocated and then not served as a `/News/` page — a deleted draft, a story moved to another section, a video —
+is what that pattern is, not an id the walk passed over: a listing that skipped thirteen scattered articles while
+carrying everything between them is not a mechanism this project has.
+
+**Verdict: 432 is Formula's real output, and 429 is its body count, not a collection gap.** The three rows without a
+cached body are individual pages, not a run of them — `News/135185` (2026-11-05 16:50), `News/135442` (11-23 09:47)
+and `News/135468` (11-24 13:03), all fetched 2026-12-04 — so they are three failed fetches rather than a systematic
+hole, and re-fetching them is a three-request job if wanted. One limit stands: this proves the record holds
+essentially all of Formula's `/News/<id>` output; it cannot prove the outlet published nothing in a page type this
+project never lists.
+

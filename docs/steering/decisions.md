@@ -2721,3 +2721,61 @@ that proved the review was worth doing. The debt is one schema change: until Geo
 database cannot tell a reviewed label from a proposed one, so the report's headings and the stored run disagree for
 eleven topics — visibly, here, rather than silently.
 
+## D-063: an unreadable `robots.txt` is not a changed one — four rulings, one measurement, one draft amendment
+
+Status: **Recorded by George, 2026-12-12.** Four rulings given after the 2026-12-11 run refused Formula (D-061 §3), and
+one read-only measurement he asked for in the same breath. **Nothing is implemented**: the amendment is drafted and its
+`.status` file says `draft`.
+
+**1. The four rulings, as given.**
+
+- **Unreadable is its own state.** A `robots.txt` that cannot be read (network error or 5xx) is retried **once** after
+  the politeness delay; if it is still unreadable, that outlet is **skipped for this run** and recorded as
+  `robots_unreadable` — **not** `changed`. The run's outcome is `partial`: **exit 0**, with a warning in `docs/STATUS.md`
+  and `ALERTS.md`.
+- **Three consecutive runs, same outlet, unreadable → alarm**, by FR-10's logic (marker file, `ALERTS.md` block,
+  STATUS banner, non-zero exit).
+- **4xx follows RFC 9309**: treat the file as imposing no restrictions, but **record it and raise an alert** — all six
+  outlets served a `robots.txt`, so one answering 4xx is news.
+- **A real hash change keeps today's behaviour** — block the outlet (Formula halts and asks George) — and **alarms
+  immediately** rather than waiting for a streak.
+
+**2. What that changes in the record.** "Could not read" and "changed" stop sharing one branch: the first is a skip,
+a `partial` run and a delivered warning; the second is a halt. A failed read no longer writes `absent` over a stored
+hash, so a file's later return cannot read as a second change. The per-outlet unreadable streak lives in
+`data/collection-health.json` — FR-10's own file — so no migration and no new table (SPEC-024 §1's non-goal stands).
+A `partial` run does not count as a failure and does not clear a standing alert, and a readable change on any outlet
+alarms at once while the halt stays Formula's.
+
+**3. The amendment is drafted and gated.** [`SPEC-024-A1-robots-gate.md`](../specs/SPEC-024-A1-robots-gate.md), with
+`SPEC-024-A1.status` = `draft`. It amends SPEC-024's §2 boundaries, FR-6 exit codes, FR-10 failure states and FR-10.1
+delivery, and — as implemented — the shared gate behind SPEC-020 FR-12 and every SPEC-023 walk. FR-A1.1 … FR-A1.9 are
+the rule; **seventeen tests are named (E19 … E35) and are to be written first and watched fail before any code
+exists**; the implementation plan names one new module (`application/robots_gate.py`), a typed read in
+`domain/web.py` and `infrastructure/web_fetch.py`, and the daily/health/CLI wiring. Three readings his rulings did not
+cover are listed in §A1.5 for confirmation — a 429/503 counts as `unreadable`; a 4xx alerts only when a file was
+previously held; "alarm immediately" applies to every outlet while the halt stays Formula's. Until the status file says
+`approved`: no code, no test, no request.
+
+**4. The measurement: 429 is Formula's real output, not a collection gap.** Read-only, database only, no request to
+`formulanews.ge`, window 2026-11-01 … 11-30: **432** stored publications, **432** distinct `/News/<id>` ids, min id
+**135107**, max id **135551**, span **445**, **97.08 %** of the span held. The counter advanced 15.3 ids a day and the
+record holds 14.4 a day, in near-contiguous runs — 419 of 431 consecutive pairs are adjacent ids, the median gap is one,
+the largest three, and no gap exceeds 100. Thirteen ids in the span were never published, each bracketed by two stored
+publications minutes apart. October has the same shape (465 held of a 487 span, 95.48 %). The **429** is the cached-body
+count of the same 432 rows (§1 of the coverage report): the three rows without a cached body are three individual pages
+— `News/135185`, `News/135442`, `News/135468` — not a run of them. The full table is
+[`COVERAGE-REPORT-PILOT.md` §8](../COVERAGE-REPORT-PILOT.md); the one limit it carries is that it proves `/News/<id>`
+coverage, not the absence of a page type this project never lists.
+
+Rejected: **recording an unreadable file as `unchanged` and proceeding** (it would crawl under a document we did not
+read, and "I could not read it" is not "the rules are the same"); **writing `absent` on a failed read**, which is
+today's behaviour and makes the file's return a second false change; **a schema for the streak**, when FR-10's health
+file already holds run state and the spec's non-goal forbids a new table; **alarming on the first unreadable run**,
+which George's own second ruling sets at three.
+
+Consequences: the daily job can no longer invent a rule change, and a transient failure costs one retry, one skipped
+outlet and one delivered warning instead of a halt and a human decision. The debt is the draft's approval: until
+George flips `SPEC-024-A1.status`, the false "changed" verdict stays reachable, and the 2026-12-11 Formula refusal
+stands in the record as an unreadable read reported as a change.
+

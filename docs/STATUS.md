@@ -64,6 +64,18 @@ framing. DeepSeek was factually wrong on two of twenty (topic 8, a Beşiktaş v 
 game; topic 17, fraud and theft arrests named organised crime), which is why no model label is published unreviewed.
 The reviewed names are **not in the database**: `web_topics` holds one label pair per topic and no history, so storing
 them needs a new append-only table, proposed in D-062 §4 and awaiting George's approval.
+**D-063 (2026-12-12) rules on the robots gate, and Formula's 429 is the outlet's own output.** George's four rulings: an
+unreadable `robots.txt` (network error or 5xx) is retried once, then that outlet is skipped for the run and recorded as
+`robots_unreadable` — never as `changed` — with the run reported `partial`, exit 0 and a warning in this file and
+`ALERTS.md`; the same outlet unreadable on three consecutive runs raises FR-10's alarm; a 4xx follows RFC 9309
+(allow-all) but is recorded and alerts, since all six outlets served a `robots.txt`; a real hash change keeps today's
+behaviour and now alarms immediately. The amendment is **drafted, not approved** —
+[`SPEC-024-A1-robots-gate.md`](specs/SPEC-024-A1-robots-gate.md), `SPEC-024-A1.status` = `draft`, nine requirements and
+seventeen named tests to be written before any code; **nothing was implemented and no request was made**. The
+measurement he asked for (read-only, database only, 2026-11-01 … 11-30) closes the Formula question: **432** stored
+publications cover **432 of the 445 ids** between 135107 and 135551 — **97.08 %**, in near-contiguous runs, 13 ids never
+published, October the same shape — so the **429** cached bodies are the outlet's real output, not a collection gap
+([`COVERAGE-REPORT-PILOT.md` §8](COVERAGE-REPORT-PILOT.md)).
 
 
 
