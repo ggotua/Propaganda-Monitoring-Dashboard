@@ -2546,3 +2546,44 @@ the exclusion list is empty because the verdict is a pass and not a conditional.
 prints the verdict in place of the pending notice, quoted from `G3_VERDICTS_BY_RUN_PREFIX`
 (`src/gtaf/domain/agenda.py`), so a regeneration cannot silently drop it. The next steps are DeepSeek labels for
 the 122 topics and the hierarchy merge to roughly 20-30 themes; both are proposed to George, neither is run.
+
+## D-060: labels for the pilot run, and the theme level deferred to A6
+
+Status: **Recorded by George, 2026-12-12.** Two answers about what happens between the G3 pass (D-059) and the
+pilot report.
+
+**1. Labels are produced by a new command, DeepSeek first.** `gtaf agenda-labels --run <id> [--provider
+deepseek] [--validator-provider gemini] [--relabel]` labels an already-stored run: it reads the run's own
+`web_topics` rows and stored headlines, renders the fit's own prompt (`webtopic-label-v1`), and writes
+`label_ka`/`label_en` plus the matching `publication_topics` labels through the existing gateway — `llm_calls`
+cache, budget pre-flight before the first call, and `NULL` on an unparsable reply (FR-15, FR-16). It is a
+labelling pass, not a method change: no assignment, vector or metric of the run is touched. All 122 topics of
+run `8585f1fb18ae44a5b64c442bdea3a0e7` are labelled with **DeepSeek** (deepseek-chat), the vendor SPEC-022 §10
+already names as the validator; measured cost for 122 prompts of ten terms and three headlines is
+≈ USD 0.0157, worst case under USD 0.05.
+
+**2. Cross-vendor validation is attempted once, on the 20 G3 topics.** Gemini re-labels the twenty largest
+topics (FR-17's different vendor, D-010). **No retry**: if Gemini's free-tier quota is unavailable the run
+records the agreement as `NULL` — *not measured*, never *zero* — and the check moves to a human instead.
+`docs/WEB-TOPIC-LABELS-REVIEW.md` then lists, for each of those twenty topics, the proposed `label_ka` /
+`label_en`, its top terms and its two representative headlines, with an empty verdict line (`ok` / `rename
+to: …`). **A human-validated label is what the pilot report may publish**; an unread label is not published as
+a topic's name (FR-16's rule, applied to a model that can be wrong in a fluent way).
+
+**3. The theme level (hierarchy to ~20-30 themes) is deferred until after the pilot report.** No theme level
+exists in SPEC-022; it is new scope that needs an amendment — *A6* — and three method choices that are
+George's, not the agent's: the cut (fixed `k` versus a distance threshold), whether the two known must-links
+are hard or soft, and whether a theme assignment is exclusive and whether themes are stored. Until he decides,
+the pilot reports **the 20 G3-judged topics plus an "other topics" line** and the **33.7 % outlier line**, and
+the merge candidates he noted — topics **1 + 4** (Ponichala and the condolences that followed) and **10 + 17**
+(police/crime) — stay recorded as candidates handed to A6, not merges performed.
+
+Rejected: labelling during a refit (the fit costs hours and the labels $0.016; re-fitting to get names would
+confuse a labelling change with a method change); retrying an exhausted Gemini quota (SPEC-005 FR-5: a 429 is
+not retried); publishing DeepSeek labels straight into the report (two vendors that never met, or a human who
+did, must see the name first).
+
+Consequences: the pilot run stops being "LABEL_KA NULL for all 122 topics" (D-059's third limit) and carries
+names a person has read or an agreement figure, whichever the quota allows. A6 — not this entry — authorises
+any theme level, and the 33.7 % outlier share stays visible in the pilot report either way.
+
