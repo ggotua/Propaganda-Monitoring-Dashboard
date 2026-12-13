@@ -2587,3 +2587,55 @@ Consequences: the pilot run stops being "LABEL_KA NULL for all 122 topics" (D-05
 names a person has read or an agreement figure, whichever the quota allows. A6 — not this entry — authorises
 any theme level, and the 33.7 % outlier share stays visible in the pilot report either way.
 
+---
+
+## D-061: a report names its run, the validator reads JSON, and the Formula halt was not a rule change
+
+Status: **Recorded by George, 2026-12-12.** Three answers and one read-only investigation, given after the pilot run
+was labelled (D-060).
+
+**1. A share figure names the fit it came from.** `gtaf agenda-shares` gains an optional `--run <id>`; without it the
+command still reads the newest stored run, so nothing that already works changes. The pilot report must cite
+`8585f1fb18ae44a5b64c442bdea3a0e7`, and "the newest run" stops being that run the moment a later fit is stored — a
+number whose denominator is chosen by *when it was printed* is not reproducible (G-6). Selecting by id reads that
+run's own window and its own `reportable` gate, so a named run that is not stored is a config error (exit 2) rather
+than a silent fall back to a different fit. Built test-first: three use-case tests (named run, unknown id, the named
+run's window) and two CLI tests (forwarded, and the flag omitted).
+
+**2. The label validator accepts a JSON reply.** `parse_topic_label` keeps the `KA:` / `EN:` two-line format as
+primary — it is what the prompt asks for — and, when neither line is present, reads a JSON object with a string
+`label_ka` (and optional `label_en`), fences and surrounding prose tolerated. A non-string or blank `label_ka` is
+**not** coerced: the label stays `NULL`, exactly as before (FR-16, "never guess"). Reason: every Gemini reply measured
+on 2026-12-11 was `{"label_ka": …}`, so a line-only parser read all six as empty; had the sample reached ten, FR-17
+would have reported a **0 % agreement built from a parsing failure**, which is the worst kind of wrong number — a
+defensible-looking one. No new provider calls were made for this change; FR-17 stays `NULL` (six of twenty prompts
+answered, no retry, SPEC-005 FR-5) and the human review of `docs/WEB-TOPIC-LABELS-REVIEW.md` remains the gate.
+
+**3. Formula's "robots changed" was investigated read-only, and no rule had changed.** The 2026-12-11 daily run
+refused Formula and exited 1. One `robots.txt` request (the project's own `GTAF-web-monitor/1.0` User-Agent, no other
+Formula page fetched, no header or code change) returned a 156-byte file whose normalised sha256 is
+`7584eb05d61aad5429d2a06af1e9a5311a81cb1bb1728d0e6f7f39b8e07ae924` — identical to `sources.robots_hash`, i.e. the file
+we last accepted. Its rules are D-050's rules unchanged: `User-agent: *` disallows `/?m=46&kw`,
+`/index.php?m=46&kw`, `/tag`, `/news/%`, `/video/%`, plus an `Allow: /` group for `facebookexternalhit` that does not
+apply to us; `/News/<id>` and `/Category/All` are not disallowed under either reading. The refused read's body was
+never stored, so a failed read and a file that changed and reverted cannot be told apart; a failed read is the
+plausible one, because `robots_text()` maps any `FetchError` to `None` and the gate hashes that as
+`ROBOTS_ABSENT_HASH`, making **unreadable** indistinguishable from **changed**. Evidence recorded in SPEC-024's
+Implementation Status. **Nothing was changed**: whether that gate should separate the two states is George's
+decision, and the refusal stands until he makes it.
+
+**4. The judged documents stay as judged.** `docs/WEB-TOPIC-COHERENCE.md` is **not** regenerated: it is the evidence
+D-059 passed G3 on, and a later fit's sample would describe a different run. `docs/STATUS.md`'s stale SPEC-024 row
+(`planning`) is corrected to `approved` and merged, with the manual run's figures and the Formula finding.
+
+Rejected: making `--run` required (breaks the existing read of the newest run for no gain); rewriting the label
+prompt to refuse JSON (the vendor's reply format is not ours to fix, and the parse is the honest place to accept it);
+treating the Formula halt as a parser problem and retrying the robots read until it succeeds (that is a workaround for
+a refusal, and a refusal is a signal, not an error to paper over); regenerating the coherence sample to "keep it
+current" (it would silently replace judged evidence).
+
+Consequences: a report can cite its run and be reproduced; a JSON-answering validator can no longer be read as
+disagreement; and one known conflation in the daily gate is documented and waiting on George rather than being fixed
+quietly. The cost is that `agenda_shares` now has two ways to choose a run, so every caller that means "this run"
+must say so — the pilot report does.
+

@@ -301,7 +301,28 @@ Deviations, recorded rather than hidden:
    fourth state the spec does not classify. It is treated as an error so three days of it raise the alert instead of
    leaving the outlet silently uncollected.
 
-Nothing has been scheduled: no Windows task was created, modified, enabled or triggered, and `gtaf ingest-web --daily`
-has not been run against the live database.
+Nothing has been scheduled: no Windows task was created, modified, enabled or triggered.
+
+**First manual run (2026-12-11 23:39–23:46), `gtaf ingest-web --daily --delay 2 --max-requests 800` against the live
+database (schema 22):** 196 of the 800-request budget spent, **180 publications stored with 180 bodies cached** —
+GPB 69, Rustavi 2 52, TV Pirveli 26, Imedi 20, POSTV 13 — Formula `refused` (`robots changed - ask George`), and
+civil, netgazeti and publika stored nothing with a recorded shortfall (netgazeti from 2026-11-28, publika from
+2026-11-27; both also `ingest.refused: no backfill mechanism`). Exit 1; `data/collection-health.json` holds
+`last_outcome = error`, `consecutive_failures = 1`, `last_success_at = null`, so **no alert was delivered** (FR-10
+needs three consecutive failures).
+
+**The Formula refusal was not a rule change (checked read-only 2026-12-12).** One `robots.txt` request, sent with the
+project's own `GTAF-web-monitor/1.0` User-Agent, returned the same 156-byte file the last accepted read stored:
+`sha256(normalised) = 7584eb05d61aad5429d2a06af1e9a5311a81cb1bb1728d0e6f7f39b8e07ae924`, identical to
+`sources.robots_hash` for `formula`. The rules are unchanged — `User-agent: *` with `Disallow:` on `/?m=46&kw`,
+`/index.php?m=46&kw`, `/tag`, `/news/%`, `/video/%` (none of which covers `/News/<id>` or `/Category/All`), plus an
+`Allow: /` group for `facebookexternalhit` that does not apply to us. So the file held on 2026-12-12 is the one the last
+accepted read stored: the run's "changed" verdict came either from a **failed read** at 23:40 on 2026-12-11 or from a
+file that differed that night and has since reverted — and the two cannot be told apart, because the refused read's
+body was never stored. A failed read is the plausible one, because `robots_text()` returns `None` on any `FetchError`
+and the gate then hashes that as `ROBOTS_ABSENT_HASH`, which differs from every stored hash: an unreadable
+`robots.txt` is therefore reported as a change, and a transient 403/timeout during a catch-up walk is enough to halt
+Formula. No code was changed: whether the gate should distinguish *unreadable* from *changed* is George's decision
+(reported 2026-12-12).
 
 
