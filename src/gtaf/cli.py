@@ -41,9 +41,11 @@ from gtaf.application.agenda import (
     agenda_shares,
     cleaning_examples,
     coherence_from_store,
+    label_stored_topics,
     measure_outlet_boilerplate,
     run_agenda,
 )
+from gtaf.application.agenda import BudgetExceededError as AgendaBudgetExceededError
 from gtaf.application.backfill import (
     DEFAULT_COVERAGE_START,
     DEFAULT_GRACE_STOP,
@@ -683,6 +685,32 @@ def _build_parser() -> argparse.ArgumentParser:
         help="where to write the sample (FR-18)",
     )
     agenda_coherence.add_argument("--log-dir", type=Path, default=Path("logs"))
+
+    agenda_labels = sub.add_parser(
+        "agenda-labels",
+        help="name a stored run's topics through the gateway, without a refit (SPEC-022 §10)",
+    )
+    agenda_labels.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
+    agenda_labels.add_argument(
+        "--run", default=None, help="the stored agenda run to label (default: the newest)"
+    )
+    agenda_labels.add_argument(
+        "--provider", default="deepseek", help="provider key to call (default: deepseek)"
+    )
+    agenda_labels.add_argument(
+        "--validator-provider",
+        default=None,
+        help="second vendor re-labelling the largest topics (FR-17)",
+    )
+    agenda_labels.add_argument(
+        "--relabel",
+        action="store_true",
+        help="ask again for topics that already carry a label",
+    )
+    agenda_labels.add_argument("--env-file", type=Path, default=Path(".env"))
+    agenda_labels.add_argument(
+        "--budget", type=float, default=None, help="monthly cap in USD, overriding .env"
+    )
 
     agenda_cleaning = sub.add_parser(
         "agenda-cleaning",
@@ -3332,6 +3360,104 @@ def _cmd_agenda_shares(*, db_path: Path, week: str) -> int:
     return EXIT_OK
 
 
+def _cmd_agenda_labels(
+    *,
+    db_path: Path,
+    env_file: Path,
+    run_id: str | None,
+    provider: str,
+    validator_provider: str | None,
+    relabel: bool,
+    budget: float | None,
+) -> int:
+    """Name a stored run's topics through the gateway, without refitting it (SPEC-022 §10).
+
+    Args:
+        db_path: Database file, opened read-write: the labels are written to the stored run.
+        env_file: Path to `.env`.
+        run_id: The run to label, or None for the newest stored run.
+        provider: Provider key for the primary labels.
+        validator_provider: Second vendor for the FR-17 check, or None.
+        relabel: Ask again for topics that already carry a label.
+        budget: Monthly cap in USD, or None for the default.
+
+    Returns:
+        Process exit code: ``2`` for a config refusal (unknown run, budget, bad provider), ``5`` when a
+        provider's quota is exhausted, ``0`` otherwise.
+
+    Notes:
+        The pilot run stored ``label_ka`` NULL for all 122 topics; the labels were produced inside the fit
+        and that fit ran without a provider. This command is the missing step — it spends money, so the
+        estimate is printed with the refusal and the `llm_calls` cache makes a repeat pass free.
+    """
+    if validator_provider and validator_provider == provider:
+        print(
+            "--validator-provider must be a different vendor: agreement with itself measures nothing",
+            file=sys.stderr,
+        )
+        return EXIT_CONFIG
+
+    conn = connect(db_path, read_only=False)
+    try:
+        repo = DuckDBRepository(conn)
+        gateway = _gateway(conn, env_file, budget)
+        try:
+            labeller = GatewayTopicLabeller(gateway, provider=provider)
+            validator = (
+                GatewayTopicLabeller(gateway, provider=validator_provider)
+                if validator_provider
+                else None
+            )
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return EXIT_CONFIG
+        try:
+            result = label_stored_topics(
+                repo,
+                labeller,
+                validator=validator,
+                run_id=run_id,
+                relabel=relabel,
+            )
+        except LookupError as exc:
+            print(str(exc), file=sys.stderr)
+            return EXIT_CONFIG
+        except AgendaBudgetExceededError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return EXIT_CONFIG
+        except QuotaExceededError as exc:
+            print(
+                f"blocked: {exc}. The labels written before the quota ran out are stored.",
+                file=sys.stderr,
+            )
+            return EXIT_BLOCKED
+        topics = repo.stored_web_topics(result.run_id)
+    finally:
+        conn.close()
+
+    print(
+        f"run {result.run_id}: {result.labelled} topic(s) named, {result.skipped} unusable reply(ies), "
+        f"{result.n_topics} stored in total"
+    )
+    if result.validator_model is None:
+        print("  cross-vendor agreement: not asked (no --validator-provider)")
+    elif result.agreement is None:
+        print(
+            f"  cross-vendor agreement: not measured ({result.validator_model}, "
+            f"{result.n_validated} topic(s) compared)"
+        )
+    else:
+        print(
+            f"  cross-vendor agreement: {result.agreement:.0%} over {result.n_validated} topic(s) "
+            f"({result.validator_model})"
+        )
+    print("\n  topic  size  label")
+    for topic in sorted(topics, key=lambda t: (-t.n_assignments, t.topic_id))[:20]:
+        label = topic.label or "(unlabelled)"
+        print(f"  {topic.topic_id:>5} {topic.n_assignments:>5}  {label}")
+    return EXIT_OK
+
+
 def _cmd_agenda_coherence(
     *, db_path: Path, run_id: str | None, out: Path, log_dir: Path = Path("logs")
 ) -> int:
@@ -3556,6 +3682,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "agenda-coherence":
             return _cmd_agenda_coherence(
                 db_path=args.db, run_id=args.run, out=args.out, log_dir=args.log_dir
+            )
+        if args.command == "agenda-labels":
+            return _cmd_agenda_labels(
+                db_path=args.db,
+                env_file=args.env_file,
+                run_id=args.run,
+                provider=args.provider,
+                validator_provider=args.validator_provider,
+                relabel=args.relabel,
+                budget=args.budget,
             )
         if args.command == "agenda-cleaning":
             return _cmd_agenda_cleaning(

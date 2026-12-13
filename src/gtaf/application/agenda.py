@@ -95,6 +95,7 @@ from gtaf.domain.agenda import (
     weekly_shares,
 )
 from gtaf.domain.framing import week_start
+from gtaf.domain.llm import QuotaExceededError
 
 STAGE = "web_topics"
 """``runs.stage`` of an agenda run (FR-2)."""
@@ -1188,4 +1189,196 @@ def coherence_from_store(
             if vectors is not None
             else None
         ),
+    )
+
+
+class StoredLabelStore(Protocol):
+    """The persistence relabelling a stored run needs (SPEC-022 §10)."""
+
+    def stored_agenda_run(self, run_id: str | None = None) -> StoredAgendaRun | None:
+        """Return the named run (or the newest), or None when no agenda run is stored."""
+        ...
+
+    def stored_web_topics(self, run_id: str) -> tuple[StoredWebTopic, ...]:
+        """Return the run's topics with their stored keywords and sizes."""
+        ...
+
+    def stored_topic_headlines(
+        self, run_id: str, *, limit_per_topic: int
+    ) -> dict[int, tuple[CoherenceHeadline, ...]]:
+        """Return ``topic_id -> headlines``, newest first, at most ``limit_per_topic`` each."""
+        ...
+
+    def update_web_topic_labels(
+        self, run_id: str, labels: Mapping[int, tuple[str | None, str | None]]
+    ) -> int:
+        """Write the labels onto the run's topics."""
+        ...
+
+    def update_publication_topic_labels(
+        self, method_version: str, labels: Mapping[int, str | None]
+    ) -> int:
+        """Write the labels the stored assignments carry."""
+        ...
+
+    def update_web_topic_label_validation(
+        self, run_id: str, *, agreement: float | None, validator_model: str | None
+    ) -> None:
+        """Record the cross-vendor agreement on the run (FR-17)."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class StoredLabelResult:
+    """Outcome of labelling a stored run without refitting it (SPEC-022 §10).
+
+    Attributes:
+        run_id: The run that was labelled.
+        labelled: Topics that received a label in this pass.
+        skipped: Topics that were asked about but whose reply was unusable; they stay NULL (FR-16).
+        n_topics: Topics the run stores, so the unlabelled remainder is visible without arithmetic.
+        agreement: Cross-vendor agreement over the re-labelled sample, or None when not measured.
+        validator_model: Model that answered the validation calls, or None when no vendor was asked.
+        n_validated: Topics the second vendor actually re-labelled.
+    """
+
+    run_id: str
+    labelled: int
+    skipped: int
+    n_topics: int
+    agreement: float | None = None
+    validator_model: str | None = None
+    n_validated: int = 0
+
+
+def _label_prompt_for(
+    topic: StoredWebTopic, headlines: Mapping[int, tuple[CoherenceHeadline, ...]]
+) -> str:
+    """Render the fit's own labelling prompt from a stored topic and its stored headlines (§10)."""
+    return topic_label_prompt(
+        topic.keywords[:MAX_LABEL_TERMS],
+        [headline.title for headline in headlines.get(topic.topic_id, ())],
+    )
+
+
+def label_stored_topics(
+    store: StoredLabelStore,
+    labeller: TopicLabeller,
+    *,
+    validator: TopicLabeller | None = None,
+    run_id: str | None = None,
+    relabel: bool = False,
+    validation_topics: int = COHERENCE_SAMPLE_TOPICS,
+) -> StoredLabelResult:
+    """Name a stored run's topics through the gateway, without fitting anything (SPEC-022 §10).
+
+    Args:
+        store: The stored run, its topics and its assignments.
+        labeller: Primary labeller (the fit's :class:`TopicLabeller` slice).
+        validator: Second-vendor labeller for the cross-vendor check (FR-17), or None.
+        run_id: The run to label; None labels the newest stored agenda run.
+        relabel: Ask again for topics that already carry a label; by default a stored label is kept.
+        validation_topics: Largest topics the second vendor re-labels (FR-18's twenty).
+
+    Returns:
+        What was labelled, what was skipped, and the agreement when it could be measured.
+
+    Raises:
+        LookupError: When the named run is not stored, or stores no topics.
+        BudgetExceededError: When the worst-case price of this pass exceeds the remaining budget
+            (FR-15). Raised before the first call, so a refusal spends nothing.
+
+    Notes:
+        The pilot fit wrote ``label_ka`` NULL for all 122 topics: labels are produced inside a fit and
+        nothing could label the stored rows afterwards. This is that missing step, and it is a
+        labelling pass, not a method change — it rewrites two columns of an existing run and never
+        touches its assignments, vectors or metrics (A1).
+
+        The prompt is the fit's own (:func:`gtaf.domain.agenda.topic_label_prompt`) fed from the stored
+        top terms and the run's own newest headlines, so a label produced here answers the same question
+        the fit would have asked. An unusable reply stores nothing: the column stays NULL rather than
+        carrying a guess (FR-16).
+
+        A second vendor that runs out of quota stops the check instead of failing the pass — the primary
+        labels are already stored and the agreement is reported as not measured, not as zero (FR-17).
+    """
+    info = store.stored_agenda_run(run_id)
+    if info is None:
+        raise LookupError(
+            f"run {run_id} is not a stored agenda run"
+            if run_id
+            else "no agenda run is stored; run `gtaf agenda` first"
+        )
+    topics = store.stored_web_topics(info.run_id)
+    if not topics:
+        raise LookupError(f"run {info.run_id} stores no topics to label")
+
+    pending = [topic for topic in topics if relabel or not topic.label]
+    planned = len(pending) + (min(validation_topics, len(topics)) if validator is not None else 0)
+    estimate_usd = planned * labeller.cost_per_call_usd
+    remaining = labeller.remaining_budget_usd()
+    if estimate_usd > remaining:
+        raise BudgetExceededError(
+            f"labelling {len(pending)} topic(s) of run {info.run_id} would cost at most "
+            f"USD {estimate_usd:.4f} ({planned} calls at USD {labeller.cost_per_call_usd:.5f}); "
+            f"remaining budget is USD {remaining:.4f}. Refused before the first call (FR-15)."
+        )
+
+    headlines = (
+        store.stored_topic_headlines(info.run_id, limit_per_topic=HEADLINES_PER_TOPIC)
+        if pending
+        else {}
+    )
+    labels: dict[int, tuple[str | None, str | None]] = {}
+    skipped = 0
+    for topic in pending:
+        label_ka, label_en = parse_topic_label(labeller.label(_label_prompt_for(topic, headlines)))
+        if label_ka is None:
+            skipped += 1
+            continue
+        labels[topic.topic_id] = (label_ka, label_en)
+    if labels:
+        store.update_web_topic_labels(info.run_id, labels)
+        store.update_publication_topic_labels(
+            info.method_version, {topic_id: pair[0] for topic_id, pair in labels.items()}
+        )
+
+    primary: dict[int, str | None] = {
+        topic.topic_id: topic.label for topic in topics if topic.label
+    }
+    primary.update({topic_id: pair[0] for topic_id, pair in labels.items()})
+
+    agreement: float | None = None
+    validator_model: str | None = None
+    validated: list[int] = []
+    if validator is not None and primary:
+        by_id = {topic.topic_id: topic for topic in topics}
+        sampled = [
+            topic.topic_id
+            for topic in sorted(topics, key=lambda t: (-t.n_assignments, t.topic_id))
+            if topic.topic_id in primary
+        ][:validation_topics]
+        validator_labels: dict[int, str | None] = {}
+        validator_model = validator.model_name
+        for topic_id in sampled:
+            try:
+                reply = validator.label(_label_prompt_for(by_id[topic_id], headlines))
+            except QuotaExceededError:
+                break
+            validator_labels[topic_id] = parse_topic_label(reply)[0]
+            validated.append(topic_id)
+        if validated:
+            agreement = label_agreement(primary, validator_labels, sampled=tuple(validated))
+            store.update_web_topic_label_validation(
+                info.run_id, agreement=agreement, validator_model=validator_model
+            )
+
+    return StoredLabelResult(
+        run_id=info.run_id,
+        labelled=len(labels),
+        skipped=skipped,
+        n_topics=len(topics),
+        agreement=agreement,
+        validator_model=validator_model,
+        n_validated=len(validated),
     )

@@ -424,6 +424,14 @@ promoted to a name (FR-16). The call is cached by prompt hash, so a re-run of th
 (gemini proposes, deepseek validates — D-010). Agreement is recorded on the run; a label whose two
 vendors disagree is not published as the topic's name, and the topic appears with its keywords instead.
 
+**Labelling a stored run.** Labels are normally written during a fit, which leaves a run that was
+fitted without a provider unlabelled forever. `gtaf agenda-labels --run <id> [--provider deepseek]
+[--validator-provider gemini] [--relabel]` closes that gap: it reads the run's own `web_topics` rows and
+its stored headlines, renders the same prompt the fit renders, and writes `label_ka`/`label_en` (and the
+matching `publication_topics` labels) with the same gateway, cache, budget pre-flight and NULL-on-unusable
+rules. It is a labelling pass over an existing run — it never refits, and `--validator-provider` records
+the FR-17 check for the largest topics exactly as a fit would.
+
 **G3 — George's coherence check (FR-18, FR-19).**
 
 G3 here is the project owner's human coherence gate: *a sample of topics, each with example headlines, so
