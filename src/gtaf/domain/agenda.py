@@ -17,6 +17,7 @@ is imported so the two stages can never disagree (FR-20).
 from __future__ import annotations
 
 import html
+import json
 import math
 import random
 import re
@@ -1880,9 +1881,24 @@ def parse_topic_label(reply: str | None) -> tuple[str | None, str | None]:
     Notes:
         Both lines are required for a usable label, so a reply carrying only ``KA:`` yields
         ``(label, None)`` rather than an English guess.
+
+        The fixed two-line format is what the prompt asks for and keeps priority. A reply that carries
+        neither line is read as JSON when it holds a ``label_ka`` string, because a vendor that answers
+        the same prompt with ``{"label_ka": …}`` has still named the topic: measured 2026-12-11, every
+        Gemini reply was JSON, so a line-only parser read them all as empty and would have reported a
+        cross-vendor agreement of 0 % from a parsing failure rather than a disagreement (D-060). A
+        non-string or blank ``label_ka`` is not coerced or repaired — it stays NULL.
     """
     if not reply:
         return (None, None)
+    ka, en = _parse_labelled_lines(reply)
+    if ka is None and en is None:
+        return _parse_label_json(reply)
+    return (ka, en)
+
+
+def _parse_labelled_lines(reply: str) -> tuple[str | None, str | None]:
+    """Read the ``KA:`` / ``EN:`` lines the prompt fixes, returning whatever is present."""
     ka: str | None = None
     en: str | None = None
     for line in reply.splitlines():
@@ -1893,6 +1909,31 @@ def parse_topic_label(reply: str | None) -> tuple[str | None, str | None]:
         elif upper.startswith("EN:"):
             en = stripped[3:].strip() or None
     return (ka, en)
+
+
+def _parse_label_json(reply: str) -> tuple[str | None, str | None]:
+    """Read ``{"label_ka": …, "label_en": …}`` from a reply, or ``(None, None)`` when unusable.
+
+    The JSON may be wrapped in a markdown fence or surrounded by prose; the outermost braces bound it.
+    Only string fields count: a number or a list is not a label, and nothing is invented from it.
+    """
+    start = reply.find("{")
+    end = reply.rfind("}")
+    if start == -1 or end <= start:
+        return (None, None)
+    try:
+        data = json.loads(reply[start : end + 1])
+    except json.JSONDecodeError:
+        return (None, None)
+    if not isinstance(data, dict):
+        return (None, None)
+    raw_ka = data.get("label_ka")
+    raw_en = data.get("label_en")
+    ka = raw_ka.strip() if isinstance(raw_ka, str) else ""
+    en = raw_en.strip() if isinstance(raw_en, str) else ""
+    if not ka:
+        return (None, None)
+    return (ka, en or None)
 
 
 def _normalise_label(label: str | None) -> str:

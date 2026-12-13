@@ -634,6 +634,35 @@ def test_a_half_parsed_label_does_not_invent_the_other_half() -> None:
     assert parse_topic_label("KA: თემა\nEN: topic") == ("თემა", "topic")
 
 
+def test_a_json_reply_is_read_as_a_label() -> None:
+    """Gemini answers the two-line prompt with a JSON blob; that is a label, not an empty reply.
+
+    Measured 2026-12-11: six of six Gemini replies were ``{"label_ka": …}``, so the two-line parser
+    read every one as no label and the cross-vendor figure would have been a false 0 % (D-060).
+    """
+    assert parse_topic_label('{"label_ka": "თემა", "label_en": "topic"}') == ("თემა", "topic")
+    assert parse_topic_label('```json\n{"label_ka": "თემა"}\n```') == ("თემა", None)
+    assert parse_topic_label('Here you go:\n{"label_ka": "თემა", "label_en": "topic"}\n') == (
+        "თემა",
+        "topic",
+    )
+
+
+def test_the_two_line_reply_keeps_priority_over_json() -> None:
+    """``KA:``/``EN:`` is the format the prompt asks for; a JSON blob beside it does not override it."""
+    reply = 'KA: პირველი\nEN: first\n{"label_ka": "მეორე", "label_en": "second"}'
+    assert parse_topic_label(reply) == ("პირველი", "first")
+
+
+def test_a_json_reply_without_a_georgian_string_label_stays_null() -> None:
+    """A number, a blank string or an English-only blob is not a label; nothing is invented."""
+    assert parse_topic_label('{"label_en": "topic"}') == (None, None)
+    assert parse_topic_label('{"label_ka": "   "}') == (None, None)
+    assert parse_topic_label('{"label_ka": 5}') == (None, None)
+    assert parse_topic_label('{"label_ka": ["a"]}') == (None, None)
+    assert parse_topic_label('["label_ka"]') == (None, None)
+
+
 def test_validation_sample_floor_is_ten_topics() -> None:
     """E26-E27: nine re-labelled topics record nothing; ten record an agreement."""
     primary = {topic: f"label{topic}" for topic in range(MIN_LABEL_VALIDATION_SAMPLE + 1)}
