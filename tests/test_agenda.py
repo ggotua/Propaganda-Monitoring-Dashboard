@@ -187,6 +187,7 @@ class FakeRepo:
     def __init__(self, *, info: AgendaRunInfo | None = None) -> None:
         """Configure the stored state the reader half answers with."""
         self.info = info
+        self.runs: dict[str, AgendaRunInfo] = {}
         self.started: list[tuple[str, str]] = []
         self.finished: list[tuple[str, str, str | None]] = []
         self.topics: list[Any] = []
@@ -276,6 +277,10 @@ class FakeRepo:
     def latest_agenda_run(self) -> AgendaRunInfo | None:
         """Return the stored run, when one was configured."""
         return self.info
+
+    def agenda_run(self, run_id: str) -> AgendaRunInfo | None:
+        """Return the named stored run, when the test configured one (D-061)."""
+        return self.runs.get(run_id)
 
     def agenda_topic_labels(self, run_id: str) -> dict[int, str | None]:
         """Return a single label, so the printer has something to print."""
@@ -1455,6 +1460,44 @@ def test_shares_print_from_the_stored_gate_and_keep_the_remainder() -> None:
     assert result.unlabelled_topics == ()
     assert [row.label for row in result.rows] == ["topic one", UNCLASSIFIED_LABEL]
     assert result.rows[-1].unclassified == 1
+
+
+def test_shares_read_the_named_run_when_it_is_not_the_newest() -> None:
+    """The pilot report reads its own fit, not whatever run finished last (D-061).
+
+    The newest stored run here is not reportable, so reading it would refuse the week; the named run
+    is reportable and covers it. Selecting by id is what makes the pilot figure reproducible.
+    """
+    repo = FakeRepo(info=replace(run_info(reportable=False), run_id="run-newest"))
+    repo.runs["run-pilot"] = replace(run_info(reportable=True), run_id="run-pilot")
+    repo.assignments = [WebTopicAssignment(publication_id="p1", topic_id=1)]
+
+    result = agenda_shares(FakeReader([publication("p1")]), repo, week=MONDAY, run_id="run-pilot")
+
+    assert result.run_id == "run-pilot"
+    assert result.reportable is True
+    assert result.rows[0].label == "topic one"
+    assert result.rows[0].n == 1
+
+
+def test_shares_refuse_a_run_id_that_is_not_stored() -> None:
+    """An id that names no run is a config error, never a silent fall back to the newest fit."""
+    repo = FakeRepo(info=run_info(reportable=True))
+    with pytest.raises(LookupError, match="run-missing"):
+        agenda_shares(FakeReader([]), repo, week=MONDAY, run_id="run-missing")
+
+
+def test_the_named_runs_window_is_the_one_checked() -> None:
+    """The week must lie inside the *named* run's window, not the newest run's (FR-12)."""
+    repo = FakeRepo(info=run_info(reportable=True))
+    repo.runs["run-old"] = replace(
+        run_info(reportable=True),
+        run_id="run-old",
+        window_start=date(2026, 9, 1),
+        window_end=date(2026, 9, 30),
+    )
+    with pytest.raises(LookupError, match="run-old"):
+        agenda_shares(FakeReader([]), repo, week=MONDAY, run_id="run-old")
 
 
 def test_representatives_are_the_documents_nearest_the_topics_centre() -> None:

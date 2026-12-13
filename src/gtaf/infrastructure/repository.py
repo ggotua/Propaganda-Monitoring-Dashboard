@@ -2219,19 +2219,32 @@ class DuckDBRepository:
 
     def latest_agenda_run(self) -> AgendaRunInfo | None:
         """Return the newest stored agenda figures, or None when the stage never ran."""
-        rows = self._conn.execute(
-            """
-            SELECT m.run_id, t.method_version, m.window_start, m.window_end, m.n_stored,
-                   m.n_with_body, m.n_modelled, m.n_outliers, m.outlier_rate, m.body_coverage,
-                   m.reportable
-              FROM web_topic_metrics m
-              JOIN (SELECT run_id, min(method_version) AS method_version
-                      FROM web_topics GROUP BY run_id) t
-                ON t.run_id = m.run_id
-             ORDER BY m.window_end DESC, m.run_id DESC
-             LIMIT 1
-            """
-        ).fetchall()
+        return self.agenda_run(None)
+
+    def agenda_run(self, run_id: str | None) -> AgendaRunInfo | None:
+        """Return one stored agenda run's figures, or None when that run (or any) is absent (D-061).
+
+        Args:
+            run_id: The run to read; None reads the newest stored run.
+
+        Returns:
+            The run's figures, or None.
+        """
+        query = (
+            "SELECT m.run_id, t.method_version, m.window_start, m.window_end, m.n_stored,"
+            " m.n_with_body, m.n_modelled, m.n_outliers, m.outlier_rate, m.body_coverage,"
+            " m.reportable"
+            "  FROM web_topic_metrics m"
+            "  JOIN (SELECT run_id, min(method_version) AS method_version"
+            "          FROM web_topics GROUP BY run_id) t"
+            "    ON t.run_id = m.run_id"
+        )
+        parameters: list[object] = []
+        if run_id is not None:
+            query += " WHERE m.run_id = ?"
+            parameters.append(run_id)
+        query += " ORDER BY m.window_end DESC, m.run_id DESC LIMIT 1"
+        rows = self._conn.execute(query, parameters).fetchall()
         if not rows:
             return None
         row = rows[0]

@@ -272,6 +272,14 @@ class AgendaRepository(Protocol):
         """Return the newest agenda run's stored figures, or None when there is none."""
         ...
 
+    def agenda_run(self, run_id: str) -> AgendaRunInfo | None:
+        """Return one named agenda run's stored figures, or None when that run is not stored.
+
+        A report must be able to name the fit it reads: the newest run is not the run a past report
+        was written from once a later fit is stored (D-061).
+        """
+        ...
+
     def agenda_topic_labels(self, run_id: str) -> Mapping[int, str | None]:
         """Return ``topic_id -> label_ka`` for one run, ``None`` where the label is missing."""
         ...
@@ -981,35 +989,43 @@ def agenda_shares(
     repo: AgendaRepository,
     *,
     week: date,
+    run_id: str | None = None,
 ) -> SharesResult:
-    """Compute one week's per-outlet topic shares from the latest stored agenda (FR-12…FR-14).
+    """Compute one week's per-outlet topic shares from a stored agenda (FR-12…FR-14).
 
     Args:
         reader: Stored-publication source.
-        repo: Persistence, for the latest run, its labels and the current assignments.
+        repo: Persistence, for the run, its labels and the current assignments.
         week: Any day of the week to print; the Monday is derived from it.
+        run_id: The run to read, or None for the newest stored run. A report names the fit it reads,
+            so a later fit cannot silently change a figure that was already written (D-061).
 
     Returns:
         The week's share rows for every outlet that stored a publication in it.
 
     Raises:
-        NotReportableError: When the latest run stored ``reportable = false`` (FR-13). A run whose body
+        NotReportableError: When the run stored ``reportable = false`` (FR-13). A run whose body
             coverage or outlier rate failed its own gates describes coverage, not shares, and printing
             the percentages anyway is exactly what §3 forbids.
-        LookupError: When no agenda run has been stored yet.
+        LookupError: When no agenda run is stored, or the named run is not.
 
     Notes:
         The denominator is the outlet-week stored count, not the period total and not the modelled count
         (G-7): the unclassified remainder appears as its own row so the shares of an outlet-week
         add up to 1 and the body-coverage gap stays visible instead of being divided away.
     """
-    info = repo.latest_agenda_run()
-    if info is None:
-        raise LookupError("no agenda run is stored; run `gtaf agenda` first")
+    if run_id is None:
+        info = repo.latest_agenda_run()
+        if info is None:
+            raise LookupError("no agenda run is stored; run `gtaf agenda` first")
+    else:
+        info = repo.agenda_run(run_id)
+        if info is None:
+            raise LookupError(f"run {run_id} is not a stored agenda run")
     if week < info.window_start or week > info.window_end:
         raise LookupError(
-            f"{week} is outside the latest agenda window {info.window_start}..{info.window_end}; "
-            f"agenda-shares reads the stored fit, and that fit does not cover this week"
+            f"{week} is outside run {info.run_id}'s window {info.window_start}..{info.window_end}; "
+            f"agenda-shares reads a stored fit, and that fit does not cover this week"
         )
     if not info.reportable:
         raise NotReportableError(

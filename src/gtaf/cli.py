@@ -669,6 +669,9 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     agenda_shares.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
     agenda_shares.add_argument("--week", required=True, help="any day of the week (ISO date)")
+    agenda_shares.add_argument(
+        "--run", default=None, help="the stored agenda run to read (default: the newest)"
+    )
 
     agenda_coherence = sub.add_parser(
         "agenda-coherence",
@@ -3305,15 +3308,18 @@ def _print_agenda_result(result: AgendaResult) -> int:
     return EXIT_OK
 
 
-def _cmd_agenda_shares(*, db_path: Path, week: str) -> int:
-    """Print one week's per-outlet topic shares from the stored agenda (SPEC-022, read-only).
+def _cmd_agenda_shares(*, db_path: Path, week: str, run_id: str | None = None) -> int:
+    """Print one week's per-outlet topic shares from a stored agenda (SPEC-022, read-only).
 
     Args:
         db_path: Database file, opened read-only.
         week: Any day of the week to print (ISO date).
+        run_id: The agenda run to read, or None for the newest stored run. Naming the run keeps a
+            report's figures tied to the fit they were written from (D-061).
 
     Returns:
-        Process exit code: ``2`` when the stored run's own gates refuse it (FR-13).
+        Process exit code: ``2`` when the stored run's own gates refuse it, or when the named run is
+        not stored (FR-13).
     """
     try:
         day = date.fromisoformat(week)
@@ -3324,7 +3330,7 @@ def _cmd_agenda_shares(*, db_path: Path, week: str) -> int:
     conn = open_database(db_path, read_only=True)
     try:
         repo = DuckDBRepository(conn)
-        result = agenda_shares(repo, repo, week=day)
+        result = agenda_shares(repo, repo, week=day, run_id=run_id)
     except LookupError as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_CONFIG
@@ -3678,7 +3684,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 log_dir=args.log_dir,
             )
         if args.command == "agenda-shares":
-            return _cmd_agenda_shares(db_path=args.db, week=args.week)
+            return _cmd_agenda_shares(db_path=args.db, week=args.week, run_id=args.run)
         if args.command == "agenda-coherence":
             return _cmd_agenda_coherence(
                 db_path=args.db, run_id=args.run, out=args.out, log_dir=args.log_dir
