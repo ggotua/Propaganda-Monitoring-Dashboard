@@ -2842,3 +2842,49 @@ schema bump (23) and one command that must be run against a database the code ha
 same topics is a new row with a new date, and the readers pick the newest without any code change.
 
 
+
+---
+
+## D-065: SPEC-024 A1 is implemented — one robots.txt read, four states, and a warning instead of a false halt
+
+Status: **Approved by George** when he set `SPEC-024-A1.status` to `approved` (2026-12-13), together with the
+three readings of §A1.5 accepted as drafted. Implemented 2026-12-13, tests first.
+
+**1. The readings George kept.** (a) A **429/503 counts as `unreadable`**, not as a 4xx: allow-all on the
+strength of a rate block would read a refusal as permission, so it costs one retry and, if it persists, a skip.
+(b) A **4xx alerts only when a file was previously held**: a lost file is news, a 404 on an outlet that never had
+one is ordinary first contact — recorded, not alerted. (c) **"Alarm immediately" on a readable change applies to
+every outlet; the halt stays Formula's** — the other five honour the new file and record its hash, as before.
+
+**2. The code, in the order the spec's §A1.6 named.** `domain/web.py` gains `RobotsRead` (body, status, failure
+class) and `classify_robots_read()` — pure, four states, and a failure never yields `ROBOTS_ABSENT_HASH`.
+`BrowserFetcher.robots_read()` makes exactly one attempt and caches only an answer (a failure is not cached, so
+one timeout cannot answer every later question in the process). `application/robots_gate.py` is the single gate:
+read → one retry → classify → record, used by `ingest_source`, the daily loop and `backfill._robots_gate`. The
+retry goes through the same fetcher, so the ≥ 2 s floor applies and `BudgetedFetcher` charges it to the run's
+budget. `sources.robots_hash` is written only from a body.
+
+**3. The record.** `robots_unreadable` is its own outlet status and `partial` its own run outcome (exit 0,
+`daily_exit_code("partial", None) == 0`). FR-10's counter and `last_success_at` are untouched by a partial run,
+and a partial run clears no standing alert. The health file gains `robots_unreadable_streak`,
+`robots_unreadable_since` and `robots_no_rules_lost` — no migration, no new table (FR-A1.9). Three consecutive
+unreadable runs raise FR-10's alarm with reason `robots_unreadable_3runs` (marker, ALERTS block, banner, exit 1);
+a readable change raises `robots_changed` at once. `docs/STATUS.md` carries a `> **COLLECTION WARNING**` banner
+that is rebuilt from the record every run and removed by the first run in which the file reads.
+
+**4. Tests.** `tests/test_spec024_a1_robots_gate.py` holds E19–E35, written and watched failing (the module
+import failed on `WARNING_LINE_PREFIX`) before the code existed. One pre-existing assertion was widened because
+the approved spec extends the record: `test_fr10_health_record_holds_counters_and_instants_only` now names the
+three new keys — still counters and instants only, still no headline, body or URL.
+
+Rejected: **a second application gate for the walks** (two paths is how the record came to disagree with itself);
+**caching a failed read** (the 2026-12-11 failure would then answer every later question in the same process);
+**writing `absent` for a 4xx** (it makes the file's return a second change and halts Formula for nothing);
+**counting `robots_unreadable` as a failure or a `blocked` outlet** (it is neither a real error nor a refusal —
+FR-A1.8); **retrying a 4xx** (an answer is not a failure, and three attempts is a crawl).
+
+Consequences: the 2026-12-11 refusal can no longer be produced by an unreadable read, and a real Formula change
+still halts exactly as it did. The cost is at most six extra requests per run (6 outlets × 1 retry) against the
+budget's ~10 % headroom, and a run can now end `partial` — a state every reader of the summary and the health file
+has to know about.
+

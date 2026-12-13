@@ -909,7 +909,134 @@ def robots_content_hash(text: str) -> str:
 # Browsers treat a bare `robots.txt` as a 404; the two share one outcome (allow-all) so a missing file is not
 # mistaken for a block. This sentinel is the hash stored for an absent file, so its later appearance reads as a
 # change.
+#
+# SPEC-024 A1: it is no longer written by the change detector. A failed read is not an absent file, and writing
+# this sentinel over a stored hash made the file's return look like a second change (D-061 §3, D-063).
 ROBOTS_ABSENT_HASH = "absent"
+
+# ------------------------------------------------ SPEC-024 A1: one robots.txt read, four states (FR-A1.1)
+
+ROBOTS_UNCHANGED = "unchanged"
+"""A body was read and its hash equals the stored hash (or nothing was stored yet: first contact)."""
+
+ROBOTS_CHANGED = "changed"
+"""A body was read and its hash differs from the stored hash."""
+
+ROBOTS_NO_RULES = "no_rules"
+"""The origin answered 4xx: RFC 9309 §2.3.1 treats that as no restrictions."""
+
+ROBOTS_UNREADABLE = "unreadable"
+"""No usable body: a transport failure, a timeout, a 5xx, or a 429/503 rate block."""
+
+# The failure classes a read may carry. Strings rather than an enum so the same value can be logged, stored
+# in the health file and printed without a conversion at each boundary.
+FAILURE_TIMEOUT = "timeout"
+FAILURE_UNREACHABLE = "unreachable"
+FAILURE_RATE_LIMIT = "rate_limit"
+FAILURE_SERVER_ERROR = "server_error"
+FAILURE_TRANSPORT = "transport"
+
+
+@dataclass(frozen=True, slots=True)
+class RobotsRead:
+    """What one attempt to read an origin's ``robots.txt`` produced (FR-A1.1).
+
+    Attributes:
+        body: The document, when one was read.
+        status: The HTTP status the origin answered, or None when there was no HTTP response at all.
+        failure: The failure class from the constants above, or None when the attempt produced an answer.
+        retry_after: Seconds a rate block asked us to wait, or None.
+    """
+
+    body: str | None = None
+    status: int | None = None
+    failure: str | None = None
+    retry_after: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RobotsOutcome:
+    """The classified result of reading ``robots.txt`` once (FR-A1.1).
+
+    Attributes:
+        state: :data:`ROBOTS_UNCHANGED`, :data:`ROBOTS_CHANGED`, :data:`ROBOTS_NO_RULES` or
+            :data:`ROBOTS_UNREADABLE`.
+        status: The HTTP status, when the origin answered with one.
+        failure: The failure class, when the read was ``unreadable``.
+        hash: The hash of a body that was actually read; None for every other state. A failure never
+            yields :data:`ROBOTS_ABSENT_HASH`.
+        body: The document that was read, or None.
+        first_contact: True when no hash was stored before this read.
+    """
+
+    state: str
+    status: int | None = None
+    failure: str | None = None
+    hash: str | None = None
+    body: str | None = None
+    first_contact: bool = False
+
+    @property
+    def unreadable(self) -> bool:
+        """Return True when no usable body was read."""
+        return self.state == ROBOTS_UNREADABLE
+
+    @property
+    def changed(self) -> bool:
+        """Return True when a body was read whose hash differs from the stored one."""
+        return self.state == ROBOTS_CHANGED
+
+    @property
+    def no_rules(self) -> bool:
+        """Return True when the origin answered 4xx."""
+        return self.state == ROBOTS_NO_RULES
+
+
+def classify_robots_read(read: RobotsRead, *, stored_hash: str | None) -> RobotsOutcome:
+    """Classify one ``robots.txt`` read as exactly one of four states (FR-A1.1).
+
+    Args:
+        read: What the attempt produced.
+        stored_hash: ``sources.robots_hash`` as stored, or None when nothing has been read yet.
+
+    Returns:
+        The classified outcome. A failed read is ``unreadable`` and carries no hash, so it can never be
+        mistaken for an absent or changed file.
+
+    Notes:
+        A body-less answer with a 4xx status is ``no_rules`` (RFC 9309 §2.3.1). A 429/503 is not read as
+        permission: the adapter reports it as :data:`FAILURE_RATE_LIMIT`, so it lands in ``unreadable``
+        (A1.5 reading 1, accepted by George).
+    """
+    if read.failure is not None:
+        return RobotsOutcome(
+            state=ROBOTS_UNREADABLE,
+            status=read.status,
+            failure=read.failure,
+            first_contact=stored_hash is None,
+        )
+    if read.body is not None:
+        current = robots_content_hash(read.body)
+        changed = stored_hash is not None and stored_hash != current
+        return RobotsOutcome(
+            state=ROBOTS_CHANGED if changed else ROBOTS_UNCHANGED,
+            status=read.status,
+            hash=current,
+            body=read.body,
+            first_contact=stored_hash is None,
+        )
+    if read.status is not None and 400 <= read.status < 500 and read.status not in RATE_LIMIT_HTTP:
+        return RobotsOutcome(
+            state=ROBOTS_NO_RULES,
+            status=read.status,
+            first_contact=stored_hash is None,
+        )
+    return RobotsOutcome(
+        state=ROBOTS_UNREADABLE,
+        status=read.status,
+        failure=FAILURE_TRANSPORT if read.status is None else FAILURE_SERVER_ERROR,
+        first_contact=stored_hash is None,
+    )
 
 
 def _parse_iso_datetime(raw: str) -> datetime | None:

@@ -20,11 +20,13 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from gtaf.application.robots_gate import RobotsState
+from gtaf.domain.web import ROBOTS_CHANGED, ROBOTS_NO_RULES, ROBOTS_UNCHANGED, ROBOTS_UNREADABLE
 from gtaf.infrastructure.logging_setup import log_event
 
 # Three real errors in a row, or three days of runs without one success (FR-10).
@@ -35,15 +37,27 @@ OUTCOME_SUCCESS = "success"
 OUTCOME_ERROR = "error"
 OUTCOME_LOCKED = "locked"
 OUTCOME_BLOCKED = "blocked"
+OUTCOME_PARTIAL = "partial"
+"""SPEC-024 A1 FR-A1.4: an outlet was skipped because its robots.txt could not be read twice."""
 
 # Outcomes that may not touch the failure counter: both are expected (FR-2, D-052, FR-10).
-EXPECTED_OUTCOMES = frozenset({OUTCOME_LOCKED, OUTCOME_BLOCKED})
+EXPECTED_OUTCOMES = frozenset({OUTCOME_LOCKED, OUTCOME_BLOCKED, OUTCOME_PARTIAL})
 
 ALERT_LINE_PREFIX = "> **COLLECTION ALERT**"
 """First characters of the banner FR-10.1 puts at the top of ``docs/STATUS.md``."""
 
+WARNING_LINE_PREFIX = "> **COLLECTION WARNING**"
+"""First characters of the banner FR-A1.4 puts at the top of ``docs/STATUS.md`` for a robots.txt state."""
+
+BANNER_PREFIXES = (ALERT_LINE_PREFIX, WARNING_LINE_PREFIX)
+
 REASON_CONSECUTIVE_FAILURES = "consecutive_failures"
 REASON_NO_SUCCESS = "no_success_3d"
+REASON_ROBOTS_UNREADABLE = "robots_unreadable_3runs"
+"""FR-A1.5: one outlet's robots.txt unreadable on three consecutive runs is no longer transient."""
+
+REASON_ROBOTS_CHANGED = "robots_changed"
+"""FR-A1.7: a readable robots.txt changed — a decision point, delivered at once."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +76,12 @@ class HealthRecord:
             what makes an alert raised once instead of once per run.
         first_run_at: When this record's first run fired; the reference for the no-success threshold
             while no run has ever succeeded.
+        robots_unreadable_streak: Per-outlet count of consecutive runs in which that outlet's robots.txt
+            could not be read twice (FR-A1.5). Reset to 0 by any run in which the file reads.
+        robots_unreadable_since: When the current unreadable warning began, or None when none stands.
+            Its presence is what makes the ALERTS block written once instead of once per run (FR-A1.4).
+        robots_no_rules_lost: Per outlet whose stored robots.txt stopped answering with a 4xx, the instant
+            the loss began (FR-A1.6). Empty when every held file still answers.
     """
 
     last_run_at: datetime | None = None
@@ -71,6 +91,9 @@ class HealthRecord:
     zero_stored_streak: dict[str, int] = field(default_factory=dict)
     alerted_since: datetime | None = None
     first_run_at: datetime | None = None
+    robots_unreadable_streak: dict[str, int] = field(default_factory=dict)
+    robots_unreadable_since: datetime | None = None
+    robots_no_rules_lost: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +152,8 @@ def read_health(path: Path) -> HealthRecord:
     if not isinstance(payload, dict):
         return HealthRecord()
     streaks = payload.get("zero_stored_streak")
+    robots_streaks = payload.get("robots_unreadable_streak")
+    robots_lost = payload.get("robots_no_rules_lost")
     return HealthRecord(
         last_run_at=_parse_instant(payload.get("last_run_at")),
         last_success_at=_parse_instant(payload.get("last_success_at")),
@@ -141,6 +166,17 @@ def read_health(path: Path) -> HealthRecord:
         ),
         alerted_since=_parse_instant(payload.get("alerted_since")),
         first_run_at=_parse_instant(payload.get("first_run_at")),
+        robots_unreadable_streak=(
+            {str(key): int(value) for key, value in robots_streaks.items()}
+            if isinstance(robots_streaks, dict)
+            else {}
+        ),
+        robots_unreadable_since=_parse_instant(payload.get("robots_unreadable_since")),
+        robots_no_rules_lost=(
+            {str(key): str(value) for key, value in robots_lost.items()}
+            if isinstance(robots_lost, dict)
+            else {}
+        ),
     )
 
 
@@ -160,6 +196,11 @@ def write_health(path: Path, record: HealthRecord) -> None:
         "zero_stored_streak": record.zero_stored_streak,
         "alerted_since": record.alerted_since.isoformat() if record.alerted_since else None,
         "first_run_at": record.first_run_at.isoformat() if record.first_run_at else None,
+        "robots_unreadable_streak": record.robots_unreadable_streak,
+        "robots_unreadable_since": record.robots_unreadable_since.isoformat()
+        if record.robots_unreadable_since
+        else None,
+        "robots_no_rules_lost": record.robots_no_rules_lost,
     }
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
@@ -170,24 +211,29 @@ def update_health(
     outcome: str,
     now: datetime,
     zero_stored: Mapping[str, bool] | None = None,
+    robots: Sequence[RobotsState] = (),
 ) -> HealthRecord:
-    """Fold one run's outcome into the health record (FR-10).
+    """Fold one run's outcome into the health record (FR-10, SPEC-024 A1 FR-A1.4 to FR-A1.8).
 
     Args:
         previous: The record as read before the run.
-        outcome: ``success``, ``error``, ``locked`` or ``blocked``.
+        outcome: ``success``, ``partial``, ``error``, ``locked`` or ``blocked``.
         now: When the run fired (naive UTC).
         zero_stored: For each outlet that answered with a readable listing, whether it stored nothing
             this run. Two consecutive zero-stored runs are a fact; the third is FR-10's real error.
+        robots: What this run learned about each outlet's robots.txt.
 
     Returns:
         The updated record, with the outcome escalated to ``error`` when a zero-stored streak reaches
         the threshold.
 
     Notes:
-        ``locked`` and ``blocked`` leave ``consecutive_failures`` exactly as it was: they neither
-        increment nor reset it, because a lock and a resting outlet are not measurements of the job's
-        health. Only a clean run resets the counter.
+        ``locked``, ``blocked`` and ``partial`` leave ``consecutive_failures`` exactly as it was: they
+        neither increment nor reset it, because a lock, a resting outlet and a robots.txt we could not
+        read are not measurements of the job's health (FR-A1.8). Only a clean run resets the counter.
+
+        A ``partial`` run still records ``last_outcome = partial`` and resets nothing — including a
+        standing alert, which only a clean run clears.
     """
     streaks = dict(previous.zero_stored_streak)
     for source_id, stored_nothing in (zero_stored or {}).items():
@@ -210,6 +256,8 @@ def update_health(
         failures = 0
         last_success = now
 
+    unreadable, since, held_lost = _fold_robots(previous, robots=robots, now=now)
+
     return replace(
         previous,
         last_run_at=now,
@@ -218,7 +266,47 @@ def update_health(
         last_outcome=effective,
         zero_stored_streak=streaks,
         first_run_at=previous.first_run_at or now,
+        robots_unreadable_streak=unreadable,
+        robots_unreadable_since=since,
+        robots_no_rules_lost=held_lost,
     )
+
+
+def _fold_robots(
+    previous: HealthRecord, *, robots: Sequence[RobotsState], now: datetime
+) -> tuple[dict[str, int], datetime | None, dict[str, str]]:
+    """Fold this run's robots.txt states into the three per-outlet counters (FR-A1.4 to FR-A1.6).
+
+    Args:
+        previous: The record as read before the run.
+        robots: What this run learned about each outlet's robots.txt.
+        now: When the run fired.
+
+    Returns:
+        ``(unreadable_streak, unreadable_since, no_rules_lost)``.
+
+    Notes:
+        An outlet that did not run this time (a spent budget, a refused verdict) keeps its streak: the
+        absence of a measurement is not evidence the file reads.
+    """
+    streak = dict(previous.robots_unreadable_streak)
+    lost = dict(previous.robots_no_rules_lost)
+    for state in robots:
+        if state.state == ROBOTS_UNREADABLE:
+            streak[state.source_id] = streak.get(state.source_id, 0) + 1
+        elif state.state in {ROBOTS_UNCHANGED, ROBOTS_CHANGED}:
+            streak[state.source_id] = 0
+            # The file answers again: whatever a 4xx had to say is over.
+            lost.pop(state.source_id, None)
+        elif state.state == ROBOTS_NO_RULES:
+            streak[state.source_id] = 0
+            if state.held_file:
+                lost.setdefault(state.source_id, now.isoformat())
+            else:
+                lost.pop(state.source_id, None)
+    since = previous.robots_unreadable_since
+    since = (since or now) if max(streak.values(), default=0) > 0 else None
+    return streak, since, lost
 
 
 def alert_reason_for(record: HealthRecord, *, now: datetime) -> str | None:
@@ -238,6 +326,8 @@ def alert_reason_for(record: HealthRecord, *, now: datetime) -> str | None:
     """
     if record.alerted_since is not None:
         return None
+    if max(record.robots_unreadable_streak.values(), default=0) >= ALERT_FAILURE_THRESHOLD:
+        return REASON_ROBOTS_UNREADABLE
     if record.consecutive_failures >= ALERT_FAILURE_THRESHOLD:
         return REASON_CONSECUTIVE_FAILURES
     reference = record.last_success_at or record.first_run_at
@@ -302,6 +392,41 @@ def _banner_line(reason: str, record: HealthRecord, now: datetime) -> str:
     )
 
 
+def _read_status_head(status_doc: Path) -> tuple[list[str], list[str]]:
+    """Split the status document into its leading banner block and everything after it.
+
+    Args:
+        status_doc: ``docs/STATUS.md``.
+
+    Returns:
+        ``(head, rest)``: the leading banner lines (and blank lines between them) and the document's own
+        content. An absent file is an empty head and an empty rest.
+    """
+    if not status_doc.is_file():
+        return [], []
+    lines = status_doc.read_text(encoding="utf-8").splitlines()
+    index = 0
+    while index < len(lines) and (
+        lines[index].startswith(BANNER_PREFIXES) or not lines[index].strip()
+    ):
+        index += 1
+    return lines[:index], lines[index:]
+
+
+def _write_status_head(status_doc: Path, head: Sequence[str], rest: Sequence[str]) -> None:
+    """Write the status document back with this banner block on top.
+
+    Args:
+        status_doc: ``docs/STATUS.md``.
+        head: Banner lines to keep, in order.
+        rest: The document's own content.
+    """
+    body = [line for line in head if line.strip()]
+    lines = body + ([""] if body and rest else []) + list(rest)
+    status_doc.parent.mkdir(parents=True, exist_ok=True)
+    status_doc.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+
 def _prepend_status_banner(status_doc: Path, line: str) -> None:
     """Put the alert banner at the top of the status document, once.
 
@@ -309,11 +434,10 @@ def _prepend_status_banner(status_doc: Path, line: str) -> None:
         status_doc: ``docs/STATUS.md``.
         line: Banner line from :func:`_banner_line`.
     """
-    existing = status_doc.read_text(encoding="utf-8") if status_doc.is_file() else ""
-    if any(existing_line.startswith(ALERT_LINE_PREFIX) for existing_line in existing.splitlines()):
+    head, rest = _read_status_head(status_doc)
+    if any(existing.startswith(ALERT_LINE_PREFIX) for existing in head):
         return
-    status_doc.parent.mkdir(parents=True, exist_ok=True)
-    status_doc.write_text(f"{line}\n\n{existing}", encoding="utf-8")
+    _write_status_head(status_doc, [line, *head], rest)
 
 
 def _remove_status_banner(status_doc: Path) -> None:
@@ -321,16 +445,177 @@ def _remove_status_banner(status_doc: Path) -> None:
 
     Args:
         status_doc: ``docs/STATUS.md``.
+
+    Notes:
+        Only the ALERT line is dropped: a standing robots.txt warning is a different fact and stays until
+        its own state ends (FR-A1.4).
     """
-    if not status_doc.is_file():
+    head, rest = _read_status_head(status_doc)
+    if not any(existing.startswith(ALERT_LINE_PREFIX) for existing in head):
         return
-    lines = status_doc.read_text(encoding="utf-8").splitlines()
-    if not lines or not lines[0].startswith(ALERT_LINE_PREFIX):
-        return
-    lines = lines[1:]
-    while lines and not lines[0].strip():
-        lines = lines[1:]
-    status_doc.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    kept = [line for line in head if not line.startswith(ALERT_LINE_PREFIX)]
+    _write_status_head(status_doc, kept, rest)
+
+
+def _sync_warning_banners(status_doc: Path, warnings: Sequence[str]) -> None:
+    """Replace the robots.txt warning block at the top of the status document.
+
+    Args:
+        status_doc: ``docs/STATUS.md``.
+        warnings: One :data:`WARNING_LINE_PREFIX` line per standing state, in the order to show them.
+
+    Notes:
+        Rebuilt rather than added to, so a state that ended cannot leave a stale line behind while another
+        still stands — and the block cannot grow one duplicate per run.
+    """
+    head, rest = _read_status_head(status_doc)
+    alert_lines = [line for line in head if line.startswith(ALERT_LINE_PREFIX)]
+    _write_status_head(status_doc, [*alert_lines, *warnings], rest)
+
+
+def _attempts_text(attempts: int) -> str:
+    """Return "1 attempt" / "2 attempts" for a banner or an ALERTS block (FR-A1.4's wording)."""
+    noun = "attempt" if attempts == 1 else "attempts"
+    return f"{attempts} {noun}"
+
+
+def _robots_warning_lines(record: HealthRecord, robots: Sequence[RobotsState]) -> tuple[str, ...]:
+    """Return the COLLECTION WARNING lines for every robots.txt state that still stands.
+
+    Args:
+        record: The health record after this run.
+        robots: What this run learned about each outlet's robots.txt (the source of the failure class and
+            the attempt count the banner must name, FR-A1.4).
+
+    Returns:
+        One line per standing state, ``robots_unreadable`` first, then a lost file.
+    """
+    by_source = {state.source_id: state for state in robots}
+    lines: list[str] = []
+    for source_id, streak in sorted(record.robots_unreadable_streak.items()):
+        if streak <= 0:
+            continue
+        state = by_source.get(source_id)
+        detail = ""
+        if state is not None:
+            reason = state.reason or "unreadable"
+            if state.status is not None:
+                reason = f"{reason} (HTTP {state.status})"
+            detail = f"; {reason}, {_attempts_text(state.attempts or 1)}"
+        since = (
+            record.robots_unreadable_since.isoformat() if record.robots_unreadable_since else "this run"
+        )
+        lines.append(
+            f"{WARNING_LINE_PREFIX} - robots_unreadable: {source_id}{detail}; streak {streak}, "
+            f"since {since}; the outlet is skipped and its stored robots.txt hash is left as it was."
+        )
+    for source_id, since in sorted(record.robots_no_rules_lost.items()):
+        lines.append(
+            f"{WARNING_LINE_PREFIX} - robots_no_rules: {source_id}; answered 4xx although a robots.txt "
+            f"was held (since {since}); treated as no restrictions under RFC 9309."
+        )
+    return tuple(lines)
+
+
+def _deliver_robots(
+    *,
+    previous: HealthRecord,
+    record: HealthRecord,
+    robots: Sequence[RobotsState],
+    now: datetime,
+    alerts_md: Path,
+    status_doc: Path,
+    logger: logging.Logger | None,
+) -> bool:
+    """Deliver this run's robots.txt facts: the warning banner, the ALERTS blocks and a change alarm.
+
+    Args:
+        previous: The record as it stood before the run.
+        record: The record after the run.
+        robots: What this run learned about each outlet's robots.txt.
+        now: When the run fired.
+        alerts_md: ``ALERTS.md`` at the repository root.
+        status_doc: ``docs/STATUS.md``.
+        logger: Structured logger; None logs nothing.
+
+    Returns:
+        True when a readable robots.txt changed this run — a decision point FR-A1.7 delivers at once.
+
+    Notes:
+        A block is appended when a state *begins* (streak 0 → 1, or a held file's first 4xx), never once
+        per run while it stands (FR-A1.4, FR-10.1's rule). A state that ends appends a ``cleared:`` block.
+        The banner is rebuilt from the record every run, so it cannot go stale while another state stands.
+    """
+    for source_id, streak in sorted(record.robots_unreadable_streak.items()):
+        began = streak == 1 and previous.robots_unreadable_streak.get(source_id, 0) == 0
+        ended = streak == 0 and previous.robots_unreadable_streak.get(source_id, 0) > 0
+        if began:
+            state = _state_for(robots, source_id)
+            _append_alerts_block(
+                alerts_md,
+                f"{now.isoformat()} - robots_unreadable: {source_id}",
+                (
+                    f"reason: {state.reason if state and state.reason else 'unreadable'}",
+                    f"status: {state.status if state and state.status is not None else 'none'}",
+                    f"attempts: {_attempts_text(state.attempts if state else 1)}",
+                    "stored_robots_hash: unchanged (a failed read is not evidence about the file)",
+                ),
+            )
+        elif ended:
+            _append_alerts_block(
+                alerts_md,
+                f"{now.isoformat()} - robots_unreadable: cleared",
+                (
+                    f"source_id: {source_id}",
+                    f"previous_streak: {previous.robots_unreadable_streak.get(source_id, 0)}",
+                    f"cleared: robots.txt read again at {now.isoformat()}",
+                ),
+            )
+
+    lost_before = set(previous.robots_no_rules_lost)
+    lost_now = set(record.robots_no_rules_lost)
+    for source_id in sorted(lost_before - lost_now):
+        _append_alerts_block(
+            alerts_md,
+            f"{now.isoformat()} - robots_no_rules: cleared",
+            (f"source_id: {source_id}", "cleared: the outlet answers robots.txt again"),
+        )
+    for source_id in sorted(lost_now - lost_before):
+        state = _state_for(robots, source_id)
+        _append_alerts_block(
+            alerts_md,
+            f"{now.isoformat()} - robots_no_rules: {source_id}",
+            (
+                "reason: a robots.txt we held has stopped answering",
+                f"status: {state.status if state and state.status is not None else '4xx'}",
+                "stored_robots_hash: unchanged (no body was read)",
+            ),
+        )
+
+    changed = False
+    for state in robots:
+        if state.state != ROBOTS_CHANGED:
+            continue
+        changed = True
+        action = "halt" if state.source_id == "formula" else "honour"
+        _append_alerts_block(
+            alerts_md,
+            f"{now.isoformat()} - robots_changed: {state.source_id}",
+            (
+                "reason: a readable robots.txt differs from the stored one",
+                f"action: {action}",
+                "stored_robots_hash: "
+                + ("not written (halted for George)" if action == "halt" else "updated"),
+            ),
+        )
+
+    _sync_warning_banners(status_doc, _robots_warning_lines(record, robots))
+    return changed
+
+
+def _state_for(robots: Sequence[RobotsState], source_id: str) -> RobotsState | None:
+    """Return this run's robots state for one outlet, or None when it has none."""
+    return next((state for state in robots if state.source_id == source_id), None)
 
 
 def conclude_run(
@@ -342,33 +627,37 @@ def conclude_run(
     alerts_md: Path,
     status_doc: Path,
     zero_stored: Mapping[str, bool] | None = None,
+    robots: Sequence[RobotsState] = (),
     logger: logging.Logger | None = None,
 ) -> Conclusion:
-    """Record one run's health, raise or clear the alert, and return the conclusion (FR-10, FR-10.1).
+    """Record one run's health, raise or clear the alert, and return the conclusion (FR-10, FR-10.1, A1).
 
     Args:
-        outcome: ``success``, ``error``, ``locked`` or ``blocked``.
+        outcome: ``success``, ``partial``, ``error``, ``locked`` or ``blocked``.
         now: When the run fired (naive UTC).
         health_path: ``data/collection-health.json``.
         marker_path: ``data/COLLECTION-ALERT.txt``.
         alerts_md: ``ALERTS.md`` at the repository root.
         status_doc: ``docs/STATUS.md``.
         zero_stored: Per outlet, whether this run answered with a readable listing and stored nothing.
+        robots: What this run learned about each outlet's robots.txt (SPEC-024 A1).
         logger: Structured logger; None logs nothing.
 
     Returns:
-        The state written, the reason when this run raised an alert, and whether it cleared one.
+        The state written, the reason when this run raised an alert (or changed a robots.txt, FR-A1.7), and
+        whether it cleared one.
 
     Notes:
-        Clearing happens only on a clean run: a locked run after an alert leaves the alert standing,
-        because "the database was busy" is not evidence that the failure is over.
+        Clearing happens only on a clean run: a locked or partial run after an alert leaves the alert
+        standing, because neither "the database was busy" nor "one robots.txt was unreadable" is evidence
+        that the failure is over.
 
         The health file is written even when the alert is raised: the next run reads this record to
         decide whether the alert still stands, and a file that stopped updating would make a three-day
         streak of locks invisible.
     """
     previous = read_health(health_path)
-    record = update_health(previous, outcome=outcome, now=now, zero_stored=zero_stored)
+    record = update_health(previous, outcome=outcome, now=now, zero_stored=zero_stored, robots=robots)
 
     reason: str | None = None
     cleared = False
@@ -425,6 +714,19 @@ def conclude_run(
                     if record.last_success_at
                     else None,
                 )
+
+    changed = _deliver_robots(
+        previous=previous,
+        record=record,
+        robots=robots,
+        now=now,
+        alerts_md=alerts_md,
+        status_doc=status_doc,
+        logger=logger,
+    )
+    if reason is None and changed:
+        # FR-A1.7: a readable change is a decision point, delivered at once, not averaged over three days.
+        reason = REASON_ROBOTS_CHANGED
 
     write_health(health_path, record)
     return Conclusion(record=record, alert_reason=reason, cleared=cleared)

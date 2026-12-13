@@ -28,8 +28,9 @@ from typing import Protocol
 
 from gtaf.application.backfill import BackfillResult, backfill_source, cursor_file, cursor_name
 from gtaf.application.ingest_web import BodyCache, Fetcher, IngestResult, ingest_source
+from gtaf.application.robots_gate import RobotsState, read_robots_once
 from gtaf.domain.invariants import local_date_of
-from gtaf.domain.web import WebSource
+from gtaf.domain.web import ROBOTS_UNREADABLE, RobotsRead, WebSource
 from gtaf.infrastructure.logging_setup import log_event
 
 DEFAULT_MAX_REQUESTS_PER_RUN = 800
@@ -53,6 +54,8 @@ OUTCOME_REFUSED = "refused"
 OUTCOME_ERROR = "error"
 OUTCOME_PAUSED = "paused"
 OUTCOME_NOT_RUN = "not_run"
+OUTCOME_ROBOTS_UNREADABLE = "robots_unreadable"
+"""SPEC-024 A1 FR-A1.3: the outlet was skipped because its robots.txt could not be read twice."""
 
 
 class RequestBudgetExhausted(RuntimeError):
@@ -132,6 +135,22 @@ class BudgetedFetcher:
         self._budget.spend()
         return self._fetcher.robots_text(url)
 
+    def robots_read(self, url: str) -> RobotsRead:
+        """Read robots.txt as a typed outcome, charging each attempt to the budget (FR-A1.1, FR-A1.2).
+
+        Args:
+            url: Any URL on the outlet's origin.
+
+        Returns:
+            The typed read from the wrapped fetcher.
+
+        Notes:
+            A retry is a second read through this method, so it spends a second request: FR-A1.2 charges
+            the retry to the run's budget, at most six extra requests against its ~10 % headroom.
+        """
+        self._budget.spend()
+        return read_robots_once(self._fetcher, url)
+
 
 class DailyStore(Protocol):
     """The store the daily run reads: publication writes plus one date question (FR-3)."""
@@ -191,8 +210,11 @@ class SourceRun:
         coverage_from: Earliest publication day this outlet reached this run, or None.
         shortfall: True when ``newest_after`` never reached ``wanted_from`` (FR-3).
         paused: True when this outlet stopped because the run's budget was spent (FR-4).
-        status: ``ok``, ``blocked``, ``refused``, ``error``, ``paused`` or ``not_run``.
+        status: ``ok``, ``blocked``, ``refused``, ``robots_unreadable``, ``error``, ``paused`` or
+            ``not_run``.
         detail: The one-line reason for a non-ok status.
+        robots: What this run learned about the outlet's robots.txt, or None when the gate never ran
+            (SPEC-024 A1 FR-A1.2 to FR-A1.8).
     """
 
     source_id: str
@@ -211,6 +233,7 @@ class SourceRun:
     paused: bool = False
     status: str = OUTCOME_OK
     detail: str | None = None
+    robots: RobotsState | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,8 +248,9 @@ class DailyRun:
         stored: Publications written across the run.
         bodies_cached: Bodies cached across the run.
         paused: True when the run spent its cap and left work for the next run.
-        outcome: ``success``, ``error`` or ``blocked`` — the value the health record stores.
+        outcome: ``success``, ``partial``, ``error`` or ``blocked`` — the value the health record stores.
         zero_stored: Per outlet that answered, whether this run stored nothing (FR-10's third error).
+        robots: What the run learned about each outlet's robots.txt (SPEC-024 A1).
     """
 
     started_at: datetime
@@ -238,6 +262,7 @@ class DailyRun:
     paused: bool = False
     outcome: str = "success"
     zero_stored: dict[str, bool] = field(default_factory=dict)
+    robots: tuple[RobotsState, ...] = ()
 
 
 def _local_date(instant: datetime | None) -> date | None:
@@ -272,16 +297,22 @@ def _classify(result: IngestResult) -> tuple[str, str | None]:
         result: The outlet's ingest outcome.
 
     Returns:
-        ``(status, detail)`` where status is ``ok``, ``blocked`` or ``refused``.
+        ``(status, detail)`` where status is ``ok``, ``blocked``, ``refused`` or ``robots_unreadable``.
 
     Notes:
         A stop or a skip is ``blocked``, not an error: an outlet answering 403/429 or not answering at
         all is the expected state D-052 describes, and counting it as a failure is exactly what FR-10
         forbids. A robots.txt change on Formula is ``refused``: it halts ingest until George looks, so
         treating it as routine would leave the outlet silently uncollected.
+
+        ``robots_unreadable`` is its own status (FR-A1.3): the two reads failed, so the outlet was skipped
+        and its last readable hash stands. Reporting it as ``blocked`` would merge "we could not read the
+        file" into "the outlet refused us", and reporting it as ``refused`` would be the 2026-12-11 bug.
     """
     if result.refused:
         return OUTCOME_REFUSED, result.refused_reason
+    if result.robots_unreadable:
+        return OUTCOME_ROBOTS_UNREADABLE, _unreadable_detail(result)
     if result.robots_action == "halt":
         return OUTCOME_REFUSED, "robots changed - ask George"
     if result.stopped:
@@ -291,6 +322,46 @@ def _classify(result: IngestResult) -> tuple[str, str | None]:
     return OUTCOME_OK, None
 
 
+def _unreadable_detail(result: IngestResult) -> str:
+    """Return the one-line detail for an outlet skipped as ``robots_unreadable`` (FR-A1.4).
+
+    Args:
+        result: The outlet's ingest result.
+
+    Returns:
+        ``"<failure class> (HTTP <status>), <n> attempts"`` with the status omitted when the origin never
+        answered — the same facts the banner and the ALERT log carry.
+    """
+    reason = result.robots_unreadable_reason or "unreadable"
+    if result.robots_status is not None:
+        reason = f"{reason} (HTTP {result.robots_status})"
+    attempts = result.robots_attempts or 1
+    noun = "attempt" if attempts == 1 else "attempts"
+    return f"{reason}, {attempts} {noun}"
+
+
+def _robots_state(result: IngestResult) -> RobotsState | None:
+    """Return the robots state this run records for the outlet, or None when the gate never ran.
+
+    Args:
+        result: The outlet's ingest result.
+
+    Returns:
+        The state the health record folds in (FR-A1.4, FR-A1.5), or None for an outlet refused before the
+        gate — an outlet that was never checked must not have its streak reset.
+    """
+    if result.robots_state is None:
+        return None
+    return RobotsState(
+        source_id=result.source_id,
+        state=result.robots_state,
+        attempts=result.robots_attempts or 1,
+        reason=result.robots_unreadable_reason,
+        status=result.robots_status,
+        held_file=result.robots_no_rules_lost,
+    )
+
+
 def _run_outcome(runs: Sequence[SourceRun]) -> str:
     """Return the run's outcome for the health record.
 
@@ -298,12 +369,19 @@ def _run_outcome(runs: Sequence[SourceRun]) -> str:
         runs: One entry per configured outlet.
 
     Returns:
-        ``error`` when an outlet failed or refused, ``blocked`` when nothing could be collected, else
-        ``success``.
+        ``error`` when an outlet failed or refused, ``partial`` when at least one outlet was skipped as
+        ``robots_unreadable`` and no outlet hit a real error, ``blocked`` when nothing could be collected,
+        else ``success``.
+
+    Notes:
+        Precedence is ``error``, then ``partial``, then ``success``/``blocked`` (FR-A1.4): a transient
+        robots.txt read failure costs the run its outlet, not the whole record.
     """
     statuses = {run.status for run in runs}
     if statuses & {OUTCOME_ERROR, OUTCOME_REFUSED}:
         return "error"
+    if OUTCOME_ROBOTS_UNREADABLE in statuses:
+        return "partial"
     if statuses & {OUTCOME_OK, OUTCOME_PAUSED, OUTCOME_NOT_RUN}:
         return "success"
     return "blocked"
@@ -394,6 +472,8 @@ def run_daily(
                 store,
                 limit=listing_limit,
                 body_cache=cache,
+                logger=logger,
+                event_prefix="collect",
             )
         except RequestBudgetExhausted:
             paused = True
@@ -432,11 +512,12 @@ def run_daily(
             continue
 
         status, detail = _classify(result)
+        robots = _robots_state(result)
         newest_after = _local_date(store.latest_publication_date(source_id=source.source_id))
         shortfall = False
 
         if status == OUTCOME_OK and _behind(newest_after, wanted_from):
-            newest_after, walk_status, walk_detail = _catch_up(
+            newest_after, walk_status, walk_detail, walk_robots = _catch_up(
                 source,
                 fetcher,
                 store,
@@ -450,6 +531,8 @@ def run_daily(
             )
             if walk_status is not None and walk_status != OUTCOME_OK:
                 status, detail = walk_status, walk_detail
+            if walk_robots is not None:
+                robots = walk_robots
             if _behind(newest_after, wanted_from):
                 shortfall = True
                 if logger is not None:
@@ -479,6 +562,7 @@ def run_daily(
             paused=budget.exhausted,
             status=status,
             detail=detail,
+            robots=robots,
         )
         runs.append(entry)
         _log_source(logger, entry)
@@ -503,6 +587,7 @@ def run_daily(
         paused=paused,
         outcome=_run_outcome(runs),
         zero_stored=zero_stored,
+        robots=tuple(entry.robots for entry in runs if entry.robots is not None),
     )
     if logger is not None:
         log_event(
@@ -540,7 +625,7 @@ def _catch_up(
     cursor_dir: Path,
     walker: CatchUpWalk,
     logger: logging.Logger | None,
-) -> tuple[date | None, str | None, str | None]:
+) -> tuple[date | None, str | None, str | None, RobotsState | None]:
     """Walk one outlet back to ``wanted_from`` when its listing could not reach that far (FR-3).
 
     Args:
@@ -556,8 +641,9 @@ def _catch_up(
         logger: Structured logger; None logs nothing.
 
     Returns:
-        ``(newest stored day afterwards, status or None, detail or None)``. A status is returned only
-        when the walk itself ended the outlet's run (a block or a robots halt).
+        ``(newest stored day afterwards, status or None, detail or None, robots state or None)``. A status
+        is returned only when the walk itself ended the outlet's run (a block, a robots halt, or a
+        robots.txt the walk could not read twice — FR-A1.1).
 
     Notes:
         The cursor is deleted once the walk reports ``complete`` or ``stalled_reason``: a complete
@@ -568,7 +654,7 @@ def _catch_up(
     path = cursor_file(cursor_dir, cursor_name(source.source_id))
     remaining = budget.remaining
     if remaining <= 0:
-        return _local_date(store.latest_publication_date(source_id=source.source_id)), None, None
+        return _local_date(store.latest_publication_date(source_id=source.source_id)), None, None, None
 
     try:
         walked = walker(
@@ -583,30 +669,65 @@ def _catch_up(
             logger=logger,
         )
     except RequestBudgetExhausted:
-        return _local_date(store.latest_publication_date(source_id=source.source_id)), None, None
+        return _local_date(store.latest_publication_date(source_id=source.source_id)), None, None, None
 
     if walked.complete or walked.stalled_reason:
         path.unlink(missing_ok=True)
 
     status: str | None = None
     detail: str | None = None
+    robots: RobotsState | None = None
     if walked.stopped:
         status, detail = OUTCOME_BLOCKED, walked.stopped_reason
+    elif walked.robots_unreadable:
+        status = OUTCOME_ROBOTS_UNREADABLE
+        detail = _walk_unreadable_detail(walked)
+        robots = RobotsState(
+            source_id=source.source_id,
+            state=ROBOTS_UNREADABLE,
+            attempts=walked.robots_attempts or 1,
+            reason=walked.robots_unreadable_reason,
+            status=walked.robots_status,
+        )
     elif walked.robots_action == "halt":
         status, detail = OUTCOME_REFUSED, "robots changed - ask George"
-    return _local_date(store.latest_publication_date(source_id=source.source_id)), status, detail
+    return (
+        _local_date(store.latest_publication_date(source_id=source.source_id)),
+        status,
+        detail,
+        robots,
+    )
+
+
+def _walk_unreadable_detail(walked: BackfillResult) -> str:
+    """Return the one-line detail for a walk whose robots.txt could not be read (FR-A1.1).
+
+    Args:
+        walked: The walk's result.
+
+    Returns:
+        The same shape :func:`_unreadable_detail` produces, so the summary reads the same whichever
+        attempt failed.
+    """
+    reason = walked.robots_unreadable_reason or "unreadable"
+    if walked.robots_status is not None:
+        reason = f"{reason} (HTTP {walked.robots_status})"
+    attempts = walked.robots_attempts or 1
+    noun = "attempt" if attempts == 1 else "attempts"
+    return f"{reason}, {attempts} {noun}"
 
 
 def daily_exit_code(outcome: str, alert_reason: str | None) -> int:
     """Map a finished run to the exit code the scheduler reads (FR-6, FR-10).
 
     Args:
-        outcome: ``success``, ``error``, ``locked`` or ``blocked``.
+        outcome: ``success``, ``partial``, ``error``, ``locked`` or ``blocked``.
         alert_reason: The reason this run raised an alert, or None.
 
     Returns:
-        ``0`` for every expected outcome — including a lock and a resting outlet — and ``1`` for a real
-        error or a standing alert, so Task Scheduler's *Last Run Result* is not ``0x0`` for a broken week.
+        ``0`` for every expected outcome — including a lock, a resting outlet and a ``partial`` run whose
+        only casualty was an unreadable robots.txt (SPEC-024 A1 FR-A1.4) — and ``1`` for a real error or a
+        standing alert, so Task Scheduler's *Last Run Result* is not ``0x0`` for a broken week.
 
     Notes:
         This is the contract ``scripts/run_daily_web_collection.ps1`` maps onto the task; the script does

@@ -87,8 +87,25 @@ is written. The pilot run `8585f1fb…` now carries **20 rows, 9 `ok` + 11 `rena
 is fixed the same way: `presentation/agenda_md.g3_status_lines()` is the one source the markdown sample and the printer
 share, so that run prints **G3 status: RECORDED** with D-059's PASS and its four limits, while a run George has not
 judged still prints **G3 status: PENDING** and FR-19's sentence. Tests first: `tests/test_topic_label_reviews.py` (22
-tests) written and watched fail, then `ruff` clean, `mypy` clean, **854 passed**. `SPEC-024-A1.status` is untouched and
-still `draft`.
+tests) written and watched fail, then `ruff` clean, `mypy` clean, **854 passed**. The sheet `SPEC-024-A1` was still
+`draft` at that commit; it is now approved and implemented — see the next paragraph.
+
+**D-065 (2026-12-13) implements SPEC-024 A1: an unreadable `robots.txt` is no longer a changed one.** George approved
+`SPEC-024-A1.status` and the three readings of §A1.5 as drafted (a 429/503 is `unreadable`, not a 4xx; a 4xx alerts
+only when a file was held; "alarm immediately" on a change reaches every outlet while the *halt* stays Formula's).
+`domain/web.py` now classifies one read as `unchanged` / `changed` / `no_rules` / `unreadable` and a failure never
+yields the `absent` sentinel; `BrowserFetcher.robots_read()` makes one attempt and caches only an answer; a new
+`application/robots_gate.py` is the single gate behind the daily job, `ingest-web` and every walk — one retry through
+the same fetcher (charged to the 800-request budget), then the outlet is skipped as **`robots_unreadable`** with its
+stored hash untouched. A run with such a skip is **`partial`** and exits **0**; FR-10's counter and
+`last_success_at` are not touched; `docs/STATUS.md` carries a `> **COLLECTION WARNING**` banner, `ALERTS.md` one
+block when the state begins and a `cleared:` block when the file reads again. Three consecutive unreadable runs raise
+FR-10's alarm (`robots_unreadable_3runs`, marker + banner + exit 1), and a **readable** change alarms at once
+(`robots_changed`) while Formula still halts ("robots changed — ask George", new hash not recorded). The health file
+gains `robots_unreadable_streak`, `robots_unreadable_since` and `robots_no_rules_lost` — no migration, no schema
+change (FR-A1.9). Tests first: `tests/test_spec024_a1_robots_gate.py` (E19–E35, 17 tests) written and watched fail on
+a missing name, then `ruff` clean, `mypy` clean (77 source files), **871 passed**. One existing assertion was widened
+because the approved spec extends the record: the health-file key set now names the three new keys.
 
 
 

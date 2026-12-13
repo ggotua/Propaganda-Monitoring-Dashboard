@@ -15,6 +15,7 @@ STATUS_LABELS = {
     "ok": "ok",
     "blocked": "blocked",
     "refused": "refused",
+    "robots_unreadable": "robots unreadable (skipped)",
     "error": "ERROR",
     "paused": "paused (budget)",
     "not_run": "not run (budget)",
@@ -93,4 +94,25 @@ def render_daily_summary(
             "Publications are a separate corpus: counts here are never added to broadcast segments (D-034).",
         ]
     )
+    lines.extend(_unreadable_lines(run))
     return "\n".join(lines)
+
+
+def _unreadable_lines(run: DailyRun) -> list[str]:
+    """Return one closing line per outlet skipped as ``robots_unreadable`` (SPEC-024 A1 FR-A1.4).
+
+    Args:
+        run: The finished run.
+
+    Returns:
+        The lines FR-A1.4 requires the run summary to end with, empty when no outlet was skipped.
+
+    Notes:
+        The line names the failure class, the attempt count and what was *not* done (the hash was left
+        alone), because the 2026-12-11 run's record said "robots changed" and nobody could reproduce it.
+    """
+    return [
+        f"robots_unreadable: {entry.source_id} - {entry.detail}; skipped, stored robots.txt hash kept"
+        for entry in run.sources
+        if entry.status == "robots_unreadable"
+    ]

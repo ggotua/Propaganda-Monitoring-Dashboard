@@ -771,4 +771,8 @@ def test_fr10_health_record_holds_counters_and_instants_only(tmp_path: Path) -> 
         "zero_stored_streak",
         "alerted_since",
         "first_run_at",
+        # SPEC-024 A1 FR-A1.9 extends the record with the per-outlet robots.txt state; no schema change.
+        "robots_unreadable_streak",
+        "robots_unreadable_since",
+        "robots_no_rules_lost",
     }

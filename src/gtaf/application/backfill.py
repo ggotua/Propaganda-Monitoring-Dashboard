@@ -36,6 +36,7 @@ from gtaf.application.ingest_web import (
     store_article,
 )
 from gtaf.application.politeness import RATE_LIMIT_COOLDOWN
+from gtaf.application.robots_gate import RobotsGateResult, run_robots_gate
 from gtaf.domain.web import (
     ABSENT_PAGE_HTTP,
     DISCOVERY_SOURCE_ARCHIVE,
@@ -44,7 +45,6 @@ from gtaf.domain.web import (
     GPB_FEED_PAGE_SIZE,
     POSTV_BACKFILL_START_ID,
     POSTV_STOP_GRACE,
-    ROBOTS_ABSENT_HASH,
     HttpBlockedError,
     RateLimitError,
     RequestTimeoutError,
@@ -69,7 +69,6 @@ from gtaf.domain.web import (
     path_is_forbidden,
     postv_article_url,
     publication_id,
-    robots_content_hash,
     rustavi2_article_url,
     rustavi2_head_id,
     rustavi2_news_url,
@@ -468,6 +467,11 @@ class BackfillResult:
             a shortfall to record, not a block to retry.
         robots_changed: True when robots.txt differs from the stored hash (FR-12).
         robots_action: ``halt`` for Formula, ``honour`` for any other outlet.
+        robots_unreadable: True when both reads of robots.txt failed (SPEC-024 A1 FR-A1.2), so the walk
+            stopped before its first request.
+        robots_unreadable_reason: The failure class, when the read was unreadable.
+        robots_status: The HTTP status the origin answered, or None.
+        robots_attempts: Reads spent on robots.txt this run (1, or 2 after one retry).
         refused_reason: Set when no backfill mechanism exists for the source.
         yield_pct: ``with_text / fetched``, or None when the walk discovered nothing (FR-6).
         low_yield: True when the yield is below ``min_yield_pct``.
@@ -498,6 +502,10 @@ class BackfillResult:
     stalled_reason: str | None = None
     robots_changed: bool = False
     robots_action: str | None = None
+    robots_unreadable: bool = False
+    robots_unreadable_reason: str | None = None
+    robots_status: int | None = None
+    robots_attempts: int = 0
     refused_reason: str | None = None
     yield_pct: float | None = None
     low_yield: bool = False
@@ -603,15 +611,20 @@ def backfill_source(
         )
     mechanism = resolved
 
-    robots_changed, robots_action = _robots_gate(source, fetcher, store)
-    if logger is not None and robots_changed:
-        log_event(
-            logger,
-            logging.WARNING,
-            "ingest.robots_changed",
+    gate = _robots_gate(source, fetcher, store, logger=logger)
+    if gate.skipped:
+        # FR-A1.2: both reads failed. The walk stops before its first request and the last readable hash
+        # stands; this is recorded as unreadable, never as a rule change (FR-A1.3).
+        return BackfillResult(
             source_id=source.source_id,
-            action=robots_action,
+            mechanism=mechanism,
+            robots_unreadable=True,
+            robots_unreadable_reason=gate.outcome.failure,
+            robots_status=gate.outcome.status,
+            robots_attempts=gate.attempts,
         )
+    robots_changed = gate.changed
+    robots_action = gate.action
     if robots_action == "halt":
         return BackfillResult(
             source_id=source.source_id,
@@ -1005,34 +1018,29 @@ def save_sitemap_snapshot(
 
 
 def _robots_gate(
-    source: WebSource, fetcher: Fetcher, store: PublicationStore
-) -> tuple[bool, str | None]:
-    """Re-read robots.txt and compare it with the stored hash (FR-3, FR-12).
+    source: WebSource,
+    fetcher: Fetcher,
+    store: PublicationStore,
+    *,
+    logger: logging.Logger | None = None,
+) -> RobotsGateResult:
+    """Re-read robots.txt through the one shared gate (SPEC-020 FR-3/FR-12, SPEC-024 A1).
 
     Args:
         source: Configured source.
         fetcher: Page fetcher.
         store: Publication persistence.
+        logger: Structured logger; None logs nothing.
 
     Returns:
-        ``(changed, action)`` where ``action`` is ``halt`` (Formula, ask George) or ``honour``.
+        The gate's decision: a typed outcome, the attempts spent, the action and whether the walk must stop.
 
     Notes:
-        The hash is recorded only when the walk may proceed: writing a Formula hash the walk then refused to
-        follow would erase the evidence that George has to be asked.
+        The recording rules live in :func:`~gtaf.application.robots_gate.run_robots_gate`, not here: the
+        hash is written only from a body, and a Formula change is never written (writing a hash the walk then
+        refused to follow would erase the evidence that George has to be asked).
     """
-    try:
-        raw = fetcher.robots_text(source.listing_url or source.base_url)
-    except WebFetchError:
-        raw = None
-    current = robots_content_hash(raw) if raw is not None else ROBOTS_ABSENT_HASH
-    if source.robots_hash is None or source.robots_hash == current:
-        store.record_source_run(source_id=source.source_id, robots_hash=current)
-        return False, None
-    action = "halt" if source.source_id == "formula" else "honour"
-    if action == "honour":
-        store.record_source_run(source_id=source.source_id, robots_hash=current)
-    return True, action
+    return run_robots_gate(source, fetcher, store, logger=logger, event_prefix="ingest")
 
 
 def _walk_postv(

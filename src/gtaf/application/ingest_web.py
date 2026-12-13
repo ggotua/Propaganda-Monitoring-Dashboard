@@ -9,18 +9,20 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from typing import Protocol
 
+from gtaf.application.robots_gate import RobotsGateResult, run_robots_gate
 from gtaf.domain.web import (
     DISCOVERY_SOURCE_NATIVE,
     EXTRACTOR_VERSION,
     FEASIBILITY_INGESTIBLE,
-    ROBOTS_ABSENT_HASH,
+    ROBOTS_UNREADABLE,
     HttpBlockedError,
     RawItem,
     RequestTimeoutError,
+    RobotsRead,
     SiteDownError,
     WebFetchError,
     WebSource,
@@ -39,7 +41,6 @@ from gtaf.domain.web import (
     parse_sitemap,
     parse_sitemap_dates,
     publication_id,
-    robots_content_hash,
 )
 from gtaf.infrastructure.logging_setup import log_event
 
@@ -73,6 +74,10 @@ class Fetcher(Protocol):
 
     def robots_text(self, url: str) -> str | None:
         """Return the raw robots.txt body for a URL's origin, or None when absent."""
+        ...
+
+    def robots_read(self, url: str) -> RobotsRead:
+        """Read robots.txt and report which of four things happened (SPEC-024 A1 FR-A1.1)."""
         ...
 
 
@@ -219,6 +224,13 @@ class IngestResult:
         refused_reason: The stored verdict, when refused.
         robots_changed: True when the robots.txt hash differs from the stored one (FR-12).
         robots_action: ``halt`` for Formula (ask George), ``honour`` for every other outlet.
+        robots_state: What the read produced — ``unchanged``, ``changed``, ``no_rules`` or
+            ``unreadable`` (SPEC-024 A1, FR-A1.1).
+        robots_unreadable_reason: The failure class when the read was ``unreadable``, else None.
+        robots_status: The HTTP status the origin answered, or None.
+        robots_attempts: Reads spent on robots.txt this run (1, or 2 after one retry).
+        robots_no_rules_lost: True when the origin answered 4xx although a file's hash was held
+            (FR-A1.6 — the one 4xx case that is news).
         stopped: True when an HTTP block or timeout ended this source's run (FR-10).
         stopped_reason: The block that ended the run.
         skipped: True when the site could not be reached (FR-10).
@@ -242,6 +254,11 @@ class IngestResult:
     refused_reason: str | None = None
     robots_changed: bool = False
     robots_action: str | None = None
+    robots_state: str | None = None
+    robots_unreadable_reason: str | None = None
+    robots_status: int | None = None
+    robots_attempts: int = 0
+    robots_no_rules_lost: bool = False
     stopped: bool = False
     stopped_reason: str | None = None
     skipped: bool = False
@@ -252,6 +269,11 @@ class IngestResult:
     low_yield: bool = False
     bodies_cached: int = 0
     holes: int = 0
+
+    @property
+    def robots_unreadable(self) -> bool:
+        """Return True when both robots.txt reads failed and the outlet was skipped (FR-A1.2)."""
+        return self.robots_state == ROBOTS_UNREADABLE
 
 
 def backfill_dates(source: WebSource, fetcher: Fetcher, store: PublicationStore) -> int:
@@ -483,6 +505,34 @@ def store_article(
     return StoredArticle(created, with_text, False, published_at)
 
 
+def _with_robots(result: IngestResult, gate: RobotsGateResult) -> IngestResult:
+    """Carry the gate's robots facts onto a result that ended before the walk had finished.
+
+    Args:
+        result: The outcome as built by the caller.
+        gate: The robots gate's decision for this outlet.
+
+    Returns:
+        The result with ``robots_state``, ``robots_attempts`` and ``robots_no_rules_lost`` filled in, and
+        the change/action fields folded in when the caller left them unset.
+
+    Notes:
+        One helper rather than five copies: the five early returns exist because an outlet can stop at five
+        different points, and a robots fact that lands on only some of them is a record that disagrees with
+        itself (FR-A1.3).
+    """
+    return replace(
+        result,
+        robots_changed=result.robots_changed or gate.changed,
+        robots_action=result.robots_action or gate.action,
+        robots_state=gate.state,
+        robots_unreadable_reason=gate.outcome.failure,
+        robots_status=gate.outcome.status,
+        robots_attempts=gate.attempts,
+        robots_no_rules_lost=gate.held_file_lost,
+    )
+
+
 def ingest_source(
     source: WebSource,
     fetcher: Fetcher,
@@ -495,6 +545,8 @@ def ingest_source(
     end: date | None = None,
     max_pages: int = DEFAULT_MAX_PAGES,
     body_cache: BodyCache | None = None,
+    logger: logging.Logger | None = None,
+    event_prefix: str = "ingest",
 ) -> IngestResult:
     """Ingest one source.
 
@@ -509,6 +561,8 @@ def ingest_source(
         end: Last day to include.
         max_pages: Hard cap on pages fetched per source per run (FR-10).
         body_cache: Cache that keeps each retrieved article's prose (SPEC-022 §4.4); None keeps nothing.
+        logger: Structured logger; None logs nothing.
+        event_prefix: ``collect`` for the daily job, ``ingest`` for a manual ingest (FR-A1.3).
 
     Returns:
         Counts and status for the run.
@@ -534,81 +588,68 @@ def ingest_source(
 
     robots_changed = False
     robots_action: str | None = None
+    gate = run_robots_gate(source, fetcher, store, logger=logger, event_prefix=event_prefix)
+    if gate.skipped:
+        # FR-A1.2/A1.3: both reads failed, so the outlet is skipped for the rest of the run and the last
+        # readable hash stands. This is not a rule change and must never be recorded as one.
+        return IngestResult(
+            source_id=source.source_id,
+            discovered=0,
+            stored=0,
+            blocked_by_robots=0,
+            failed=0,
+            with_text=0,
+            robots_state=gate.state,
+            robots_unreadable_reason=gate.outcome.failure,
+            robots_status=gate.outcome.status,
+            robots_attempts=gate.attempts,
+        )
+    robots_changed = gate.changed
+    robots_action = gate.action
+    if robots_action == "halt":
+        # FR-12: a Formula robots change halts ingest and asks George; the new hash is not recorded yet.
+        return IngestResult(
+            source_id=source.source_id,
+            discovered=0,
+            stored=0,
+            blocked_by_robots=0,
+            failed=0,
+            with_text=0,
+            robots_changed=True,
+            robots_action="halt",
+            robots_state=gate.state,
+            robots_attempts=gate.attempts,
+        )
+
     try:
-        raw = fetcher.robots_text(source.listing_url or source.base_url)
-    except WebFetchError:
-        raw = None
-    current_hash = robots_content_hash(raw) if raw is not None else ROBOTS_ABSENT_HASH
-    if source.robots_hash is not None and source.robots_hash != current_hash:
-        robots_changed = True
-        robots_action = "halt" if source.source_id == "formula" else "honour"
-        if robots_action == "halt":
-            # FR-12: a Formula robots change halts ingest and asks George; the new hash is not recorded yet.
-            return IngestResult(
+        items = discover(source, fetcher, limit=limit, sitemap=sitemap, start=start, end=end)
+    except (HttpBlockedError, RequestTimeoutError) as exc:
+        return _with_robots(
+            IngestResult(
                 source_id=source.source_id,
                 discovered=0,
                 stored=0,
                 blocked_by_robots=0,
                 failed=0,
                 with_text=0,
-                robots_changed=True,
-                robots_action="halt",
-            )
-    store.record_source_run(source_id=source.source_id, robots_hash=current_hash)
-
-    try:
-        items = discover(source, fetcher, limit=limit, sitemap=sitemap, start=start, end=end)
-    except HttpBlockedError as exc:
-        return IngestResult(
-            source_id=source.source_id,
-            discovered=0,
-            stored=0,
-            blocked_by_robots=0,
-            failed=0,
-            with_text=0,
-            stopped=True,
-            stopped_reason=str(exc),
-            robots_changed=robots_changed,
-            robots_action=robots_action,
+                stopped=True,
+                stopped_reason=str(exc),
+            ),
+            gate,
         )
-    except RequestTimeoutError as exc:
-        return IngestResult(
-            source_id=source.source_id,
-            discovered=0,
-            stored=0,
-            blocked_by_robots=0,
-            failed=0,
-            with_text=0,
-            stopped=True,
-            stopped_reason=str(exc),
-            robots_changed=robots_changed,
-            robots_action=robots_action,
-        )
-    except SiteDownError as exc:
-        return IngestResult(
-            source_id=source.source_id,
-            discovered=0,
-            stored=0,
-            blocked_by_robots=0,
-            failed=0,
-            with_text=0,
-            skipped=True,
-            skipped_reason=str(exc),
-            robots_changed=robots_changed,
-            robots_action=robots_action,
-        )
-    except WebFetchError as exc:
-        return IngestResult(
-            source_id=source.source_id,
-            discovered=0,
-            stored=0,
-            blocked_by_robots=0,
-            failed=0,
-            with_text=0,
-            skipped=True,
-            skipped_reason=str(exc),
-            robots_changed=robots_changed,
-            robots_action=robots_action,
+    except (SiteDownError, WebFetchError) as exc:
+        return _with_robots(
+            IngestResult(
+                source_id=source.source_id,
+                discovered=0,
+                stored=0,
+                blocked_by_robots=0,
+                failed=0,
+                with_text=0,
+                skipped=True,
+                skipped_reason=str(exc),
+            ),
+            gate,
         )
 
     stored = 0
@@ -715,26 +756,29 @@ def ingest_source(
     yield_pct = compute_yield(len(items), with_text)
     store.record_source_run(source_id=source.source_id, coverage_from=earliest, yield_pct=yield_pct)
 
-    return IngestResult(
-        source_id=source.source_id,
-        discovered=len(items),
-        stored=stored,
-        blocked_by_robots=blocked,
-        failed=failed,
-        with_text=with_text,
-        duplicates=duplicates,
-        robots_changed=robots_changed,
-        robots_action=robots_action,
-        stopped=stopped,
-        stopped_reason=stopped_reason,
-        skipped=skipped,
-        skipped_reason=skipped_reason,
-        undated=undated,
-        earliest_date=earliest,
-        yield_pct=yield_pct,
-        low_yield=is_low_yield(yield_pct),
-        bodies_cached=bodies_cached,
-        holes=holes,
+    return _with_robots(
+        IngestResult(
+            source_id=source.source_id,
+            discovered=len(items),
+            stored=stored,
+            blocked_by_robots=blocked,
+            failed=failed,
+            with_text=with_text,
+            duplicates=duplicates,
+            robots_changed=robots_changed,
+            robots_action=robots_action,
+            stopped=stopped,
+            stopped_reason=stopped_reason,
+            skipped=skipped,
+            skipped_reason=skipped_reason,
+            undated=undated,
+            earliest_date=earliest,
+            yield_pct=yield_pct,
+            low_yield=is_low_yield(yield_pct),
+            bodies_cached=bodies_cached,
+            holes=holes,
+        ),
+        gate,
     )
 
 

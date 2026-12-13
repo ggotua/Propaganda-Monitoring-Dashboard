@@ -2485,7 +2485,12 @@ def _cmd_daily_web(
             print(f"daily collection failed: {type(exc).__name__}")
             return daily_exit_code("error", failed.alert_reason)
         conclusion = conclude_run(
-            outcome=run.outcome, now=now, zero_stored=run.zero_stored, logger=logger, **paths
+            outcome=run.outcome,
+            now=now,
+            zero_stored=run.zero_stored,
+            robots=run.robots,
+            logger=logger,
+            **paths,
         )
         print(render_daily_summary(run, repo.list_web_sources(), cache.versions()))
         if conclusion.alert_reason is not None:

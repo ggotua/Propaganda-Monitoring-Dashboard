@@ -11,8 +11,11 @@ running them, not by annotations).
   `^[a-z][a-z0-9_]{1,30}$` (`imedi`, `rustavi2`, `postv`), programme ids likewise. Display names in
   Georgian live in `name_ka`, never in an id.
 - Log events are dotted and stable: `db.created`, `config.invalid`, `doctor.report`,
-  `agenda.labels_reviewed` (a review pass wrote rows, D-064). Treat them as an API — downstream
-  scripts match on them.
+  `agenda.labels_reviewed` (a review pass wrote rows, D-064), `collect.robots_unreadable` /
+  `ingest.robots_unreadable` (a robots.txt could not be read twice), `collect.robots_no_rules` /
+  `ingest.robots_no_rules` (the origin answered 4xx), and `collect.robots_changed` /
+  `ingest.robots_changed` (a readable body changed the stored hash, SPEC-024 A1). Treat them as an API
+  — downstream scripts match on them.
 
 ## Layering (D-004)
 
