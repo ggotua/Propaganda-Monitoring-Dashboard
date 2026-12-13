@@ -64,6 +64,10 @@ written from** while the labels are not yet in the database: `web_topics.label_k
 DeepSeek's proposal, because `web_topics` has no label history to keep it beside a reviewed name and
 storing the verdicts needs a schema change George has not approved (D-062 §4).
 
+One formatting note for a reader or parser of the verdict lines: topic 11's published English name
+itself contains quotation marks ("USAID files"), so the document writes them escaped — `\"USAID
+files\"` — and the line stays a single unambiguous string in the form `rename to: EN "…" | KA "…"`.
+
 ## topic 0 — 517 publication(s)
 
 - label_ka: საკონსტიტუციო სასამართლო და პარტიები
