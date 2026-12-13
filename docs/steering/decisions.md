@@ -2639,3 +2639,85 @@ disagreement; and one known conflation in the daily gate is documented and waiti
 quietly. The cost is that `agenda_shares` now has two ways to choose a run, so every caller that means "this run"
 must say so — the pilot report does.
 
+---
+
+## D-062: the pilot's twenty topic labels, the rule they follow, and where a reviewed label is stored
+
+Status: **Recorded by George, 2026-12-12.** The verdicts on the G3 sample of run
+`8585f1fb18ae44a5b64c442bdea3a0e7` — the gate D-060 §2 put before the pilot report — together with the rule a
+published label follows and the storage question the verdicts exposed.
+
+**1. The verdicts: nine accepted, eleven renamed.** All twenty verdict lines of
+`docs/WEB-TOPIC-LABELS-REVIEW.md` are now filled. Accepted as proposed: topics **2, 5, 1, 9, 10, 7, 20, 14, 35**.
+Renamed, in both languages, because `gtaf agenda-shares` prints the stored Georgian label
+(`web_topics.label_ka`) while an English heading in the pilot report needs a name reviewed just as closely:
+
+| topic | published EN | published KA |
+| --- | --- | --- |
+| 0 | Constitutional Court case against opposition parties | საკონსტიტუციო სარჩელი ოპოზიციური პარტიების წინააღმდეგ |
+| 3 | Russia–Georgia relations and the Minsk dialogue | რუსეთ-საქართველოს ურთიერთობები და დიალოგი მინსკში |
+| 4 | Condolences after the Ponichala explosion | სამძიმარი ფონიჭალის ტრაგედიის გამო |
+| 15 | Sport and national teams | სპორტი და ეროვნული ნაკრებები |
+| 6 | Georgia–Azerbaijan relations | საქართველო-აზერბაიჯანის ურთიერთობები |
+| 8 | Beşiktaş fans incident in Batumi | ბეშიქთაშის გულშემატკივრების ინციდენტი ბათუმში |
+| 17 | Arrests for fraud and theft | დაკავებები თაღლითობისა და ქურდობის ბრალდებით |
+| 12 | Metropolitan Iob and the government | მიტროპოლიტი იობი და ხელისუფლება |
+| 25 | Protests and strikes in Europe | საპროტესტო აქციები და გაფიცვები ევროპაში |
+| 11 | "USAID files" and colour-revolution allegations | „USAID-ის ფაილები“ და ფერადი რევოლუციების ბრალდებები |
+| 16 | Tsotne Ivanishvili and Hong Kong University | ცოტნე ივანიშვილი და ჰონგ-კონგის უნივერსიტეტი |
+
+The published name is the verdict's. DeepSeek's `label_ka`, `label_en` and every topic's top terms stay in the
+document unchanged: the proposal, the keywords and the verdict together are the audit trail, so a later reader can
+see which words a person replaced and why.
+
+**2. A published label describes the topic neutrally and does not adopt an outlet's framing.** The rule is George's,
+and these verdicts are its first application. Topic 11 is the case that named it: DeepSeek's "Criticism of USAID and
+color revolutions" repeats the frame of the outlets that ran the story — that the files are a criticism *of* USAID,
+and that "colour revolutions" is a fact — whereas the published name quotes the story's own artefact ("USAID files")
+and calls the revolution claim an allegation. A label names the subject a reader would find in the corpus; it does
+not take a side, and it does not borrow the vocabulary of the side that published it.
+
+**3. Validity: DeepSeek was factually wrong on 2 of the 20** — topics **8** and **17** — and that is the evidence for
+FR-16's rule, not an anecdote. Topic 8 was named "Turkey-Georgia football match in Batumi" for a Beşiktaş v Hapoel
+club fixture whose cluster is the crowd incident and the arrests after it; topic 17 was named "Organized crime and
+arrests" for single-defendant fraud and theft cases. Both names were written from the top terms without reading the
+headlines, and both read fluently — which is exactly why an LLM label is **not published unreviewed**. The
+cross-vendor agreement is still `NULL` (six of twenty prompts answered, no retry, SPEC-005 FR-5), so this
+twenty-topic review is the run's only validation. The error rate is recorded as 2/20 with both cases named, never as
+a percentage to quote on its own.
+
+**4. The reviewed labels are not in the database, and the schema does not allow them to be — proposal, awaiting
+approval.** `web_topics(run_id, topic_id, label_ka, label_en, keywords, n_publications, n_fit_sample,
+method_version)` keeps exactly one label pair per topic, and no table anywhere holds a web topic's label history
+(`information_schema` checked 2026-12-12). Writing the verdicts there would overwrite DeepSeek's proposal, which is
+the record §3 measures, so **nothing has been written**. What is proposed:
+
+- **Migration 023, append-only:** a table `web_topic_label_reviews(run_id, topic_id, reviewed_on DATE, reviewer
+  TEXT, verdict TEXT CHECK (verdict IN ('ok','renamed')), label_ka TEXT NOT NULL, label_en TEXT, review_source
+  TEXT NOT NULL, PRIMARY KEY (run_id, topic_id, reviewed_on), FOREIGN KEY (run_id, topic_id) REFERENCES
+  web_topics(run_id, topic_id))`. One row per verdict; a re-review is a new row, never an update, so an earlier
+  verdict stays readable beside the one that replaced it.
+- **Write path:** `gtaf agenda-labels review --run <id> --from docs/WEB-TOPIC-LABELS-REVIEW.md --reviewer george
+  --reviewed-on <date>` parses the document's own verdict lines — the doc is the input, so the record and the store
+  cannot disagree — and refuses a topic with no verdict, or a `rename to:` without both languages. It makes no model
+  call: a reviewed name is a person's words, copied.
+- **Read path:** `agenda_topic_labels` and `stored_web_topics` return the newest review row's labels where one
+  exists and `web_topics`' own pair otherwise, so `agenda-shares --run` and the report print the reviewed name while
+  the proposal stays where it is. Two tests carry the rule: a reviewed label wins over the proposal, and a topic with
+  no review row still prints its proposal.
+- **Until it is approved:** no migration, no column, no row, no write. `docs/WEB-TOPIC-LABELS-REVIEW.md` is the
+  record the pilot report is written from, and the printer still shows DeepSeek's name for the eleven renames.
+
+Rejected: overwriting `label_ka`/`label_en` in place (it deletes the proposal that §3 measures, and D-060 §1 made
+those columns the labeller's); keeping the verdicts in `runs.params_json` (018's own argument — a reader that parses
+JSON is a reader that will one day be skipped, and a label is read by the report); re-running the labeller with the
+human names as a prompt (that pays a model to copy a person's words, and lets it edit them); publishing the eleven
+renames while the names live only in a markdown file (the file is the record now, but a figure read from the printer
+would still say "Turkey-Georgia football match").
+
+Consequences: the twenty G3 topics have human names to publish, and the pilot report can print them from this entry
+and its document; the eleven DeepSeek names that will *not* be printed are named above, with the two factual errors
+that proved the review was worth doing. The debt is one schema change: until George approves migration 023, the
+database cannot tell a reviewed label from a proposed one, so the report's headings and the stored run disagree for
+eleven topics — visibly, here, rather than silently.
+

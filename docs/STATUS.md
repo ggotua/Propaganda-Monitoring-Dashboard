@@ -57,6 +57,13 @@ no retry). The Formula "robots changed" refusal in that run was investigated rea
 project's own User-Agent returned the same file the last accepted read stored (`sha256 7584eb05…`, identical to
 `sources.robots_hash`), so **no rule had changed** — an unreadable `robots.txt` is hashed as `absent` and so reads as a
 change. Nothing was changed; whether the gate should separate those two states is George's decision.
+**D-062 (2026-12-12) records the twenty label verdicts.** All twenty G3 topics of run `8585f1fb…` now carry a verdict in
+`docs/WEB-TOPIC-LABELS-REVIEW.md` — nine accepted, eleven renamed in both languages, DeepSeek's proposal and keywords
+kept beside them as the audit trail — with the rule that a published label is neutral and does not adopt an outlet's
+framing. DeepSeek was factually wrong on two of twenty (topic 8, a Beşiktaş v Hapoel club match named a Turkey-Georgia
+game; topic 17, fraud and theft arrests named organised crime), which is why no model label is published unreviewed.
+The reviewed names are **not in the database**: `web_topics` holds one label pair per topic and no history, so storing
+them needs a new append-only table, proposed in D-062 §4 and awaiting George's approval.
 
 
 
