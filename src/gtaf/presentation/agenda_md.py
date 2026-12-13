@@ -38,6 +38,38 @@ NO_LABEL = "(no label — the labeller returned none; the keywords stand)"
 """What the sample prints instead of a name when labelling failed (FR-16, never a keyword guess)."""
 
 NO_SAMPLE_SIZE = "(fit sample not recorded)"
+
+G3_PENDING = (
+    "G3 is pending: no verdict is recorded for the coherence sample, so these figures are for "
+    "internal reading and no report presents them as a finding (FR-19)."
+)
+"""What both the coherence file and `agenda-shares` say while George has not judged a run (FR-19)."""
+
+G3_RECORDED_NOTE = (
+    "The verdict is George's, quoted from `docs/steering/decisions.md`; the agent writes the sample "
+    "and the numbers, never the verdict. It applies to this run and to no other."
+)
+"""The note that travels with a recorded verdict, in the file and on the terminal (FR-19)."""
+
+
+def g3_status_lines(verdict: str | None) -> tuple[str, ...]:
+    """Return the G3 status, as the one path the markdown file and the printer both read (FR-19).
+
+    Args:
+        verdict: The verdict George recorded for the run, or None while none is.
+
+    Returns:
+        The status heading first, then the statement that belongs with it: the pending sentence, or
+        the verdict verbatim followed by :data:`G3_RECORDED_NOTE`.
+
+    Notes:
+        Sharing this keeps a *recorded* pass from printing as pending on the terminal while the file
+        says otherwise (D-059, D-064): ``agenda-shares`` reads the same
+        :func:`gtaf.domain.agenda.recorded_g3_verdict` and the same sentences the renderer does.
+    """
+    if verdict is None:
+        return ("G3 status: PENDING", G3_PENDING)
+    return ("G3 status: RECORDED", f"Verdict: {verdict}", G3_RECORDED_NOTE)
 """What a topic prints when the run stored no sampled size; zero would be a claim (never guess)."""
 
 NO_OUTLET_MIX = "(not counted: a rebuilt sample has no per-outlet counts)"
@@ -244,26 +276,14 @@ def render_coherence_markdown(
         "",
         *_provenance_lines(provenance, rebuilt=rebuilt),
     ]
+    status = g3_status_lines(verdict)
+    lines.append(f"## {status[0]}")
+    lines.append("")
     if verdict is None:
-        lines += [
-            "## G3 status: PENDING",
-            "",
-            "George's verdict has not been recorded in `docs/steering/decisions.md`, so to a reader of this",
-            "file the sample below is a proposal, not a result. Until the verdict is recorded, FR-19 forbids",
-            "presenting any topic figure as a finding in a report; the figures stay internally available and",
-            "carry the statement that G3 is pending.",
-            "",
-        ]
+        lines.append(status[1])
     else:
-        lines += [
-            "## G3 status: RECORDED",
-            "",
-            f"- Verdict: **{verdict}**",
-            "",
-            "The verdict is George's, quoted from `docs/steering/decisions.md`; the agent writes the sample and",
-            "the numbers, never the verdict. It applies to this run and to no other.",
-            "",
-        ]
+        lines.extend([f"- {status[1]}", "", status[2]])
+    lines.append("")
     lines += [
         "Per topic, the verdict is one of *coherent subject*, *template/mixed*, *incoherent*. For the whole",
         "run it is **G3 pass** (the subject-looking majority carries the figures), **G3 conditional** (named",

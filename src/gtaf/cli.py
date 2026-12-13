@@ -119,6 +119,10 @@ from gtaf.application.stance import label_stance, review_sample
 from gtaf.application.stance_web import label_publication_stance
 from gtaf.application.text import sentences_for_video
 from gtaf.application.timeline import actor_timeline, topic_timeline
+from gtaf.application.topic_label_review import (
+    ReviewDocumentError,
+    record_label_reviews,
+)
 from gtaf.application.topic_labels import label_topics
 from gtaf.application.topics import InsufficientDataError, run_topics
 from gtaf.application.validation import cumulative_agreement, validate_stance
@@ -175,7 +179,7 @@ from gtaf.infrastructure.web_fetch import BrowserFetcher
 from gtaf.infrastructure.web_labeller import GatewayTopicLabeller
 from gtaf.infrastructure.web_topics import CHUNKER_VERSION, WebTopicsEngine
 from gtaf.infrastructure.youtube import YtDlpSource, list_uploads_rss
-from gtaf.presentation.agenda_md import render_coherence_markdown
+from gtaf.presentation.agenda_md import g3_status_lines, render_coherence_markdown
 from gtaf.presentation.cleaning_md import render_cleaning_markdown
 from gtaf.presentation.daily_summary import render_daily_summary
 from gtaf.presentation.report_html import render_html
@@ -714,6 +718,30 @@ def _build_parser() -> argparse.ArgumentParser:
     agenda_labels.add_argument(
         "--budget", type=float, default=None, help="monthly cap in USD, overriding .env"
     )
+    agenda_labels_sub = agenda_labels.add_subparsers(dest="label_action")
+    agenda_labels_review = agenda_labels_sub.add_parser(
+        "review",
+        help="record George's verdicts from a review document, with no model call (D-062 §4)",
+    )
+    agenda_labels_review.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
+    agenda_labels_review.add_argument(
+        "--run", default=None, help="the stored agenda run the verdicts judge"
+    )
+    agenda_labels_review.add_argument(
+        "--from",
+        dest="from_file",
+        type=Path,
+        required=True,
+        help="the review document whose verdict lines are copied (e.g. docs/WEB-TOPIC-LABELS-REVIEW.md)",
+    )
+    agenda_labels_review.add_argument("--reviewer", required=True, help="who recorded the verdicts")
+    agenda_labels_review.add_argument(
+        "--reviewed-on",
+        dest="reviewed_on",
+        required=True,
+        help="the date the verdicts carry (ISO); a re-review is a new date, never an update",
+    )
+    agenda_labels_review.add_argument("--log-dir", type=Path, default=Path("logs"))
 
     agenda_cleaning = sub.add_parser(
         "agenda-cleaning",
@@ -3358,11 +3386,10 @@ def _cmd_agenda_shares(*, db_path: Path, week: str, run_id: str | None = None) -
         "\nShares are within an outlet-week and include the unclassified remainder (G-7); they are "
         "not airtime and are never added to broadcast figures (D-034)."
     )
-    print(
-        "G3 is pending: no verdict is recorded for the coherence sample "
-        "(docs/WEB-TOPIC-COHERENCE.md), so these figures are for internal reading and no report presents "
-        "them as a finding (FR-19)."
-    )
+    verdict = recorded_g3_verdict(result.run_id)
+    print()
+    for line in g3_status_lines(verdict):
+        print(line)
     return EXIT_OK
 
 
@@ -3461,6 +3488,90 @@ def _cmd_agenda_labels(
     for topic in sorted(topics, key=lambda t: (-t.n_assignments, t.topic_id))[:20]:
         label = topic.label or "(unlabelled)"
         print(f"  {topic.topic_id:>5} {topic.n_assignments:>5}  {label}")
+    return EXIT_OK
+
+
+def _cmd_agenda_labels_review(
+    *,
+    db_path: Path,
+    run_id: str | None,
+    from_file: Path,
+    reviewer: str,
+    reviewed_on: str,
+    log_dir: Path = Path("logs"),
+) -> int:
+    """Record George's verdicts on a stored run's topic labels, with no model call (D-062 §4).
+
+    Args:
+        db_path: Database file, opened read-write: the verdicts are rows.
+        run_id: The run the verdicts judge, or None for the newest stored run.
+        from_file: The review document whose ``verdict:`` lines are copied.
+        reviewer: Who recorded the verdicts.
+        reviewed_on: ISO date the verdicts carry; a re-review is a new date, never an update.
+        log_dir: Where the run log is written.
+
+    Returns:
+        Process exit code: ``2`` when the date, the document or the run is refused (an unreadable
+        document, a topic the run does not store, an unknown run), ``0`` otherwise.
+
+    Notes:
+        The write path is the document: the parser reads the verdict lines, so the row and the file
+        cannot disagree, and nothing is asked of a model — a reviewed name is a person's words, copied
+        (D-062 §4). A re-run of the same document on the same date records nothing new and says how
+        much was already there.
+    """
+    try:
+        day = date.fromisoformat(reviewed_on)
+    except ValueError as exc:
+        print(f"invalid --reviewed-on date: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    try:
+        document = from_file.read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"cannot read {from_file}: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+
+    conn = open_database(db_path, read_only=False)
+    try:
+        repo = DuckDBRepository(conn)
+        result = record_label_reviews(
+            repo,
+            run_id=run_id,
+            document=document,
+            reviewer=reviewer,
+            reviewed_on=day,
+            source=str(from_file).replace("\\", "/"),
+        )
+    except (ReviewDocumentError, ValueError) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    except LookupError as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_CONFIG
+    finally:
+        conn.close()
+
+    logger = setup_logging(log_dir)
+    log_event(
+        logger,
+        20,
+        "agenda.labels_reviewed",
+        run_id=result.run_id,
+        recorded=result.recorded,
+        already_recorded=result.already_recorded,
+        reviewer=reviewer,
+        reviewed_on=day.isoformat(),
+        source=str(from_file),
+    )
+    print(
+        f"run {result.run_id}: {result.recorded} verdict(s) recorded, "
+        f"{result.already_recorded} already recorded for {day.isoformat()} "
+        f"(reviewer {reviewer}, from {from_file})"
+    )
+    print(
+        "  agenda-shares and the coherence sample now print the reviewed name; the labeller's "
+        "proposal stays in web_topics untouched (D-062 §4)."
+    )
     return EXIT_OK
 
 
@@ -3690,6 +3801,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 db_path=args.db, run_id=args.run, out=args.out, log_dir=args.log_dir
             )
         if args.command == "agenda-labels":
+            if args.label_action == "review":
+                return _cmd_agenda_labels_review(
+                    db_path=args.db,
+                    run_id=args.run,
+                    from_file=args.from_file,
+                    reviewer=args.reviewer,
+                    reviewed_on=args.reviewed_on,
+                    log_dir=args.log_dir,
+                )
             return _cmd_agenda_labels(
                 db_path=args.db,
                 env_file=args.env_file,

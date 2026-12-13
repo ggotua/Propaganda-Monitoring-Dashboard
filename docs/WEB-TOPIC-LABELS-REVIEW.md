@@ -59,10 +59,18 @@ artefact in quotation marks ("USAID files") and calls the revolution claim an al
 ## How this file is used
 
 `docs/specs/SPEC-022-web-pivot-replan.md` FR-16 forbids printing a model's guess as a topic's name.
-This file is the human answer for the twenty G3 topics, and it is **the record the pilot report is
-written from** while the labels are not yet in the database: `web_topics.label_ka` still holds
-DeepSeek's proposal, because `web_topics` has no label history to keep it beside a reviewed name and
-storing the verdicts needs a schema change George has not approved (D-062 §4).
+This file is the human answer for the twenty G3 topics, and it is **the audit trail**: every `label_ka`,
+`label_en` and `top terms` line above stays exactly as DeepSeek wrote it, so a later reader can see what the
+model proposed and what the review changed (D-062 §1, §3).
+
+Since **D-064** (2026-12-13) the verdicts are also **rows**, not only lines. George approved D-062 §4 as
+proposed, and `gtaf agenda-labels review --run 8585f1fb… --from docs/WEB-TOPIC-LABELS-REVIEW.md --reviewer
+george --reviewed-on 2026-12-13` copied these twenty `verdict:` lines into `web_topic_label_reviews`
+(migration 023, append-only, schema 23): **20 rows — 9 `ok`, 11 `renamed`**. The readers
+(`agenda_topic_labels`, `stored_web_topics`) print the newest review row's Georgian name where one exists, so
+`gtaf agenda-shares --run 8585f1fb…` now prints the reviewed names while `web_topics.label_ka` still holds
+DeepSeek's proposal untouched. Nothing was re-typed and no model was called: this document remains the input,
+and the rows are a copy of its verdict lines.
 
 One formatting note for a reader or parser of the verdict lines: topic 11's published English name
 itself contains quotation marks ("USAID files"), so the document writes them escaped — `\"USAID

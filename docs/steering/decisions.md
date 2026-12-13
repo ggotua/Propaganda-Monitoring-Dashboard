@@ -2779,3 +2779,66 @@ outlet and one delivered warning instead of a halt and a human decision. The deb
 George flips `SPEC-024-A1.status`, the false "changed" verdict stays reachable, and the 2026-12-11 Formula refusal
 stands in the record as an unreadable read reported as a change.
 
+---
+
+## D-064: the reviewed labels are stored — migration 023, the review command, and G3 printed where a verdict exists
+
+Status: **Recorded by George, 2026-12-12**, in the answers that closed D-062 §4 (storage approved as proposed),
+the stale G3 caveat in `agenda-shares` (make it conditional on the recorded verdict), and the read-only Formula
+check (reported to him; no change asked). Written down here 2026-12-13 with what shipped.
+
+**1. D-062 §4 is implemented as proposed, tests first.** `tests/test_topic_label_reviews.py` was written and seen
+to fail (`ModuleNotFoundError`) before any code existed; it now holds 22 tests over the parser, the store, the
+migration and the two command paths. Then:
+
+- **Migration `023_web_topic_label_reviews.sql`, append-only** (schema **23**): a table
+  `web_topic_label_reviews(run_id, topic_id, reviewed_on DATE, reviewer, verdict CHECK IN ('ok','renamed'),
+  label_ka NOT NULL, label_en, review_source NOT NULL)`, primary key `(run_id, topic_id, reviewed_on)`, foreign
+  key to `web_topics(run_id, topic_id)`. One row per verdict; a re-review is a new date, never an update, so the
+  verdict it replaced stays readable beside it. `web_topics` is not touched: its pair stays the labeller's
+  proposal, which is what D-062 §3 measured.
+- **Write path** `application/topic_label_review.py` + `gtaf agenda-labels review --run <id> --from <document>
+  --reviewer george --reviewed-on <date>`: the parser reads the document's own `## topic <id>` sections and
+  refuses a section with no `verdict:`, a `rename to:` without both languages, a topic reviewed twice, a topic the
+  run does not store, and an unknown run — all before the first row is written. No model is called: a reviewed
+  name is a person's words, copied. An `ok` verdict copies the document's proposal lines rather than re-typing a
+  name. Re-running the same document on the same date records nothing new and says how much was already there.
+- **Read path:** `agenda_topic_labels` and `stored_web_topics` return the newest review row's `label_ka` where one
+  exists and `web_topics.label_ka` otherwise, so `agenda-shares --run` and the coherence sample print the reviewed
+  name. Two tests carry the rule, plus one that the proposal column is unchanged afterwards.
+
+**2. The pilot's twenty verdicts are in the database.** Run `8585f1fb18ae44a5b64c442bdea3a0e7`, reviewed
+**2026-12-13** by `george`, source `docs/WEB-TOPIC-LABELS-REVIEW.md`: **20 rows — 9 `ok`, 11 `renamed`**, read off
+the document's verdict lines with no hand entry. Verified after the write, read-only: every row's `label_ka` is
+what `agenda_topic_labels` and `stored_web_topics` return (0 mismatches), every renamed row differs from the
+untouched proposal, and `docs/WEB-TOPIC-LABELS-REVIEW.md` remains the audit trail of what DeepSeek proposed and
+what the review changed. The document's own "How this file is used" section was updated to say so.
+
+**3. The stale G3 caveat is now conditional, through one shared path.** `agenda-shares` printed "G3 is pending"
+unconditionally, which was false for the pilot run since D-059. `presentation/agenda_md.g3_status_lines()` is now
+the single source of both the markdown file's G3 section and the printer: a run with a recorded verdict prints
+`G3 status: RECORDED` and the verdict verbatim, a run without one still prints `G3 status: PENDING` and the FR-19
+sentence. The pilot verdict text in `G3_VERDICTS_BY_RUN_PREFIX` was extended to carry D-059's **four** recorded
+limits explicitly (20 largest topics of 4,102/8,500 assignments; 33.7 % outliers; no label existed at verdict time,
+with D-062's review noted; rebuilt not re-fitted), because the printer now shows them to whoever reads a figure.
+This is a quote completed, not a verdict edited: the PASS, the date and the decision are D-059's.
+
+**4. The Formula measurement was reported, not acted on.** George asked for a read-only check of the 429. It is
+recorded in D-063 §4 and `COVERAGE-REPORT-PILOT.md` §8: 432 stored publications across 97.08 % of the id span, 429
+with cached bodies, three individual pages without — Formula's own output, not a collection gap. Nothing about the
+robots gate changed; `SPEC-024-A1.status` is still `draft` and awaits George.
+
+Rejected: **overwriting `web_topics.label_ka` with the verdicts** (it deletes the proposal D-062 §3 measures, and
+the two facts must stay distinguishable); **a `reviewed_on`-less key with `ON CONFLICT DO UPDATE`** (an update is
+how an earlier verdict disappears; the date in the key makes a re-review an append); **parsing the document with a
+looser fallback for a missing language** (a half verdict would publish a proposal as a review); **leaving the
+`agenda-shares` caveat hard-coded and special-casing the pilot run id in the printer** (two definitions of one
+fact, and the second would drift); **re-typing D-059's limits into the CLI string only** (the markdown file would
+then state less than the terminal about the same run).
+
+Consequences: `agenda-shares --run 8585f1fb… --week 2026-11-23` now prints the eleven reviewed names and twelve
+proposal names, and states the pilot's PASS with its four limits instead of a pending notice. The cost is one
+schema bump (23) and one command that must be run against a database the code has migrated; a later review of the
+same topics is a new row with a new date, and the readers pick the newest without any code change.
+
+

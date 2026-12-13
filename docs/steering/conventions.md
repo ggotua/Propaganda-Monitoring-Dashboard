@@ -10,8 +10,9 @@ running them, not by annotations).
 - Identifiers that end up in the database are **slugs**: `channel_id` matches
   `^[a-z][a-z0-9_]{1,30}$` (`imedi`, `rustavi2`, `postv`), programme ids likewise. Display names in
   Georgian live in `name_ka`, never in an id.
-- Log events are dotted and stable: `db.created`, `config.invalid`, `doctor.report`. Treat them as
-  an API — downstream scripts match on them.
+- Log events are dotted and stable: `db.created`, `config.invalid`, `doctor.report`,
+  `agenda.labels_reviewed` (a review pass wrote rows, D-064). Treat them as an API — downstream
+  scripts match on them.
 
 ## Layering (D-004)
 

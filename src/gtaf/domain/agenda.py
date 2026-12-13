@@ -1843,6 +1843,36 @@ class StoredWebTopic:
     n_fit_sample: int | None
 
 
+LABEL_REVIEW_VERDICTS: tuple[str, ...] = ("ok", "renamed")
+"""The verdicts a label review may record (D-062 §4).
+
+``ok`` publishes the document's own proposal; ``renamed`` publishes the pair the person wrote. The
+tuple is the database CHECK's list and the parser's vocabulary, so the two cannot drift.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class TopicLabelReview:
+    """One person's verdict on one stored topic's label (D-062 §4, D-064).
+
+    Attributes:
+        topic_id: The topic judged.
+        verdict: One of :data:`LABEL_REVIEW_VERDICTS`.
+        label_ka: The Georgian name to publish — the proposal for ``ok``, the person's words for
+            ``renamed``.
+        label_en: The English name to publish, or None when the proposal carried none.
+
+    Notes:
+        A reviewed name is *copied* from the review document, never re-typed and never asked of a
+        model: the document is the record, so the row and the file cannot disagree (D-062 §4).
+    """
+
+    topic_id: int
+    verdict: str
+    label_ka: str
+    label_en: str | None
+
+
 def topic_label_prompt(keywords: Sequence[str], headlines: Sequence[str]) -> str:
     """Render the labelling prompt for one topic (§10).
 
@@ -2255,9 +2285,13 @@ G3_VERDICTS_BY_RUN_PREFIX: Mapping[str, str] = {
     "9997e97f": "FAIL — recorded by George as D-056 (2026-12-11); no topic figure from this run is published",
     "8585f1fb": (
         "PASS — recorded by George as D-059 (2026-12-12): 20 of 20 sampled topics *coherent subject*, none "
-        "*template/mixed*; 0 of 122 topics carry 90 % or more from one outlet. The recorded limits — the 20 "
-        "largest topics only (4,102 of 8,500 assignments), a 33.7 % outlier share and no labels yet — are in "
-        "`docs/steering/decisions.md` with the merge candidates handed to the hierarchy step"
+        "*template/mixed*; 0 of 122 topics carry 90 % or more from one outlet. Its four recorded limits: "
+        "(1) only the 20 largest topics were judged — 4,102 of 8,500 assignments (48.3 %), the other 102 "
+        "topics unread; (2) the outlier share is 33.7 %; (3) no label existed when the verdict was "
+        "recorded (`label_ka` was NULL for all 122 topics — D-062 has since reviewed the twenty G3 "
+        "topics' names); (4) the sample was rebuilt, not re-fitted, from the stored run. The exclusion "
+        "list is empty, and the merge candidates handed to the hierarchy step are in "
+        "`docs/steering/decisions.md`"
     ),
 }
 """G3 verdicts George has recorded, keyed by a prefix of the run id they judge (FR-18, FR-19).

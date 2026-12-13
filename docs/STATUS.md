@@ -76,6 +76,19 @@ measurement he asked for (read-only, database only, 2026-11-01 … 11-30) closes
 publications cover **432 of the 445 ids** between 135107 and 135551 — **97.08 %**, in near-contiguous runs, 13 ids never
 published, October the same shape — so the **429** cached bodies are the outlet's real output, not a collection gap
 ([`COVERAGE-REPORT-PILOT.md` §8](COVERAGE-REPORT-PILOT.md)).
+**D-064 (2026-12-13) stores the reviewed labels and prints G3 where a verdict exists.** George approved D-062 §4 as
+proposed, so migration **`023_web_topic_label_reviews.sql`** (schema **23**, append-only, primary key including
+`reviewed_on`, foreign key to `web_topics`) is applied and `gtaf agenda-labels review --run <id> --from <doc>
+--reviewer george --reviewed-on 2026-12-13` copies a review document's own `verdict:` lines into it — no model call,
+and a topic with no verdict, a rename missing a language, or a topic the run does not store is refused before any row
+is written. The pilot run `8585f1fb…` now carries **20 rows, 9 `ok` + 11 `renamed`**; `agenda_topic_labels` and
+`stored_web_topics` prefer the newest review row over the labeller's proposal, which is left untouched — so
+`agenda-shares --run 8585f1fb… --week 2026-11-23` prints the reviewed Georgian names. The stale `agenda-shares` caveat
+is fixed the same way: `presentation/agenda_md.g3_status_lines()` is the one source the markdown sample and the printer
+share, so that run prints **G3 status: RECORDED** with D-059's PASS and its four limits, while a run George has not
+judged still prints **G3 status: PENDING** and FR-19's sentence. Tests first: `tests/test_topic_label_reviews.py` (22
+tests) written and watched fail, then `ruff` clean, `mypy` clean, **854 passed**. `SPEC-024-A1.status` is untouched and
+still `draft`.
 
 
 

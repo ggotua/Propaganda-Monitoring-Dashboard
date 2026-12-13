@@ -28,6 +28,7 @@ from gtaf.domain.agenda import (
     StoredVectors,
     StoredWebTopic,
     TopicDocument,
+    TopicLabelReview,
     WebPublication,
     WebTopicAssignment,
     WebTopicRow,
@@ -2039,6 +2040,73 @@ class DuckDBRepository:
             raise
         return len(labels)
 
+    def insert_web_topic_label_reviews(
+        self,
+        run_id: str,
+        reviews: Sequence[TopicLabelReview],
+        *,
+        reviewed_on: date,
+        reviewer: str,
+        source: str,
+    ) -> int:
+        """Record human verdicts on a run's topic labels (D-062 §4, D-064).
+
+        Args:
+            run_id: The run the verdicts judge.
+            reviews: One entry per judged topic.
+            reviewed_on: The date the verdicts carry; the primary key includes it, so a re-review on a
+                later date is a new row and an earlier verdict stays readable.
+            reviewer: Who recorded them.
+            source: The document the verdicts were copied from.
+
+        Returns:
+            How many rows were new. A verdict already stored for that run, topic and date is left
+            untouched and not counted, which is what makes a repeated pass idempotent.
+
+        Notes:
+            Append-only, as D-062 §4 requires: there is no ``UPDATE`` here and no ``ON CONFLICT``
+            clause, so nothing can overwrite an existing verdict. The proposals in ``web_topics`` are
+            never touched either — they are the record D-062 §3 measured.
+        """
+        if not reviews:
+            return 0
+        existing = {
+            _as_int(row[0])
+            for row in self._conn.execute(
+                "SELECT topic_id FROM web_topic_label_reviews"
+                " WHERE run_id = ? AND reviewed_on = ?",
+                [run_id, reviewed_on],
+            ).fetchall()
+        }
+        pending = [review for review in reviews if review.topic_id not in existing]
+        if not pending:
+            return 0
+        self._conn.execute("BEGIN TRANSACTION")
+        try:
+            self._conn.executemany(
+                "INSERT INTO web_topic_label_reviews"
+                " (run_id, topic_id, reviewed_on, reviewer, verdict, label_ka, label_en,"
+                " review_source) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        run_id,
+                        review.topic_id,
+                        reviewed_on,
+                        reviewer,
+                        review.verdict,
+                        review.label_ka,
+                        review.label_en,
+                        source,
+                    )
+                    for review in pending
+                ],
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+        return len(pending)
+
     def update_publication_topic_labels(
         self, method_version: str, labels: Mapping[int, str | None]
     ) -> int:
@@ -2263,9 +2331,21 @@ class DuckDBRepository:
         )
 
     def agenda_topic_labels(self, run_id: str) -> dict[int, str | None]:
-        """Return ``topic_id -> label_ka`` for one run's topics (``None`` where no label survived)."""
+        """Return ``topic_id -> label_ka`` for one run's topics (``None`` where no label survived).
+
+        Notes:
+            A reviewed name wins over the labeller's proposal (D-062 §4): the newest
+            ``web_topic_label_reviews`` row for the topic is printed where one exists, and
+            ``web_topics.label_ka`` otherwise. The proposal stays in its column untouched, so the two
+            can always be told apart (D-064).
+        """
         rows = self._conn.execute(
-            "SELECT topic_id, label_ka FROM web_topics WHERE run_id = ? ORDER BY topic_id",
+            "SELECT t.topic_id, coalesce("
+            "        (SELECT v.label_ka FROM web_topic_label_reviews v"
+            "          WHERE v.run_id = t.run_id AND v.topic_id = t.topic_id"
+            "          ORDER BY v.reviewed_on DESC LIMIT 1), t.label_ka)"
+            "  FROM web_topics t"
+            " WHERE t.run_id = ? ORDER BY t.topic_id",
             [run_id],
         ).fetchall()
         return {_as_int(row[0]): (None if row[1] is None else str(row[1])) for row in rows}
@@ -2320,13 +2400,22 @@ class DuckDBRepository:
             ``n_assignments`` is counted from ``publication_topics`` joined to the run's window, not
             copied from ``web_topics.n_publications``. That is deliberate: the pilot stored the fit
             sample there, and a rebuild must not repeat a stored mistake (A1).
+
+            ``label`` is the newest reviewed name where one exists and the labeller's proposal
+            otherwise (D-062 §4, D-064), so the sample and the report print the name a person judged.
         """
         info = self.stored_agenda_run(run_id)
         if info is None:
             return ()
         rows = self._conn.execute(
             """
-            SELECT t.topic_id, t.label_ka, t.keywords, coalesce(c.n, 0), t.n_fit_sample
+            SELECT t.topic_id,
+                   coalesce(
+                       (SELECT v.label_ka FROM web_topic_label_reviews v
+                         WHERE v.run_id = t.run_id AND v.topic_id = t.topic_id
+                         ORDER BY v.reviewed_on DESC LIMIT 1),
+                       t.label_ka),
+                   t.keywords, coalesce(c.n, 0), t.n_fit_sample
               FROM web_topics t
               LEFT JOIN (
                     SELECT p.topic_id, count(*) AS n
