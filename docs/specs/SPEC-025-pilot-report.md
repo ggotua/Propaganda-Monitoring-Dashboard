@@ -103,6 +103,21 @@ Results:
   - that labels were reviewed by a person, and that the model mislabelled 2 of 20 (D-062);
   - that counts measure publications, so a statement repeated across outlets counts once per outlet.
 - **FR-11 (bilingual).** The system SHALL write `report.en.html` and `report.ka.html` with identical figures and structure. All fixed text SHALL come from one string table with an `en` and a `ka` entry per key. A missing `ka` entry SHALL fail the build; it SHALL NOT fall back to English.
+- **FR-11a (Georgian text is skill-reviewed).** All Georgian prose in the report SHALL be edited in Claude with George's Georgian skills before it is used:
+  - text written directly in Georgian: `georgian-text-generation-skill`;
+  - text translated from English: `georgian-postedit`;
+  - final check of every Georgian text: `georgian-grammar`.
+
+  This covers three things: every `ka` entry of the string table, `findings.ka.md`, and the 20 reviewed `label_ka` values. Headlines are quotations and are never edited.
+
+  The pipeline cannot call these skills. It only enforces the record. `ka_review.json` holds the following:
+  - the sha256 of the `ka` string-table entries;
+  - the sha256 of `findings.ka.md`;
+  - the sha256 of the 20 `label_ka` values;
+  - `reviewed_on`;
+  - the skills used.
+
+  IF any current sha256 differs from the recorded one, the system SHALL exit 3. Such a difference means the Georgian text changed after review. With `--draft`, the system SHALL instead add "Georgian text not yet reviewed" to the DRAFT banner of `report.ka.html`. A helper command writes `ka_review.json` from the current files. It runs only when George says the review is done.
 - **FR-12 (self-contained HTML).** Each report SHALL be a single UTF-8 file without a BOM, with `<meta charset="utf-8">`. It SHALL load no external URL. Charts SHALL be inline SVG with text kept as text (`svg.fonttype = 'none'`). The font stack SHALL include Georgian-capable fonts: "Noto Sans Georgian", "Sylfaen", "DejaVu Sans", sans-serif.
 - **FR-13 (charts).** The two camps SHALL use one fixed, colour-blind-safe pair throughout: pro-government `#2b6cb0` and opposition-leaning `#c05621`. Lines and bars SHALL also carry direct text labels, so that colour is never the only cue. No party colours SHALL be used.
 - **FR-14 (tables as data).** The system SHALL write the following files to `tables/` in UTF-8 with a header row, with shares as decimals to 6 places:
@@ -152,6 +167,9 @@ CLI: `gtaf report-pilot --run <id> --out reports/pilot-2026-11 --generated-on YY
 | E16 | bilingual | Remove one `ka` key from the string table | exit 3; message names the key |
 | E17 | traceability | Findings contain "41 %" and no table holds 41 % | exit 0; warning lists "41 %" on stderr and in the manifest |
 | E18 | neutral text | Render both reports | None of the §2 forbidden words appears outside the findings section |
+| E19 | ka review | `ka_review.json` matches all three hashes; no `--draft` | exit 0 |
+| E20 | ka review | One `ka` string edited after the review was recorded; no `--draft` | exit 3; the message names the string key |
+| E21 | ka review | `ka_review.json` missing, with `--draft` | exit 0; `report.ka.html` banner contains "Georgian text not yet reviewed"; `report.en.html` banner does not |
 
 Test quality rules (a)–(d) of SDD-V2 item 23 apply. In particular, E7, E11 and E14 assert the exact values written above. They must never be recomputed by calling the function under test.
 
@@ -195,6 +213,8 @@ Devil's advocate: "a topic covered only by pro-government outlets proves a coord
   - call an LLM;
   - write to `web_topics` or the label tables;
   - name a non-verified topic;
+  - change a reviewed Georgian text without a new review (FR-11a);
+  - record `ka_review.json` without George's word;
   - include non-TV sources in figures;
   - read `.env`;
   - push to `main` or force-push;
@@ -221,6 +241,7 @@ Devil's advocate: "a topic covered only by pro-government outlets proves a coord
 | FR-9 | presentation, number extractor | E17 |
 | FR-10 | presentation, limits section from stored values | E1 (exact values asserted) |
 | FR-11 | string table, `ka` completeness check | E16 |
+| FR-11a | `ka_review.json` hash check, helper command | E19, E20, E21 |
 | FR-12, FR-13 | presentation, HTML and SVG | E1, E15 |
 | FR-14, FR-15 | writer and manifest | E1, E15 |
 | FR-16 | writer and SVG settings | E15 |
@@ -233,5 +254,9 @@ Devil's advocate: "a topic covered only by pro-government outlets proves a coord
 1. The agent restates this spec in its own words (Requirements Validation), lists its questions, and waits.
 2. George sets `SPEC-025.status` to `approved`.
 3. Tests first (E1–E18), then implementation. The first run is made with `--draft`.
-4. George and the Architect review the draft and write `findings.en.md` and `findings.ka.md`.
+4. George and the Architect review the draft and write `findings.en.md` and `findings.ka.md`. The Georgian review (FR-11a) happens in Claude:
+   - the agent exports the `ka` strings and labels to one file;
+   - the Architect edits that file with George's Georgian skills;
+   - George approves;
+   - the agent writes the edited text back and records `ka_review.json`.
 5. The final run is made without `--draft`. Tag `pilot-2026-11` only after George asks for it.
