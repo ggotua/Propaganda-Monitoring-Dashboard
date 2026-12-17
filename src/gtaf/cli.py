@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import platform
+import subprocess
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -95,6 +96,14 @@ from gtaf.application.initialize import (
 )
 from gtaf.application.methods import ACTIVE_SEG_METHOD, EMBED_STRATEGY, FIT_SAMPLE
 from gtaf.application.networks import build_network
+from gtaf.application.pilot_report import (
+    PilotRefusedError,
+    build_ka_review_record,
+    build_pilot_report,
+    ka_review_json,
+)
+from gtaf.application.pilot_strings import STRING_TABLE as PILOT_STRINGS
+from gtaf.application.pilot_strings import STRING_TABLE_KA as PILOT_STRINGS_KA
 from gtaf.application.politeness import delay_for
 from gtaf.application.report import build_report
 from gtaf.application.report_public import build_public_report
@@ -182,6 +191,7 @@ from gtaf.infrastructure.youtube import YtDlpSource, list_uploads_rss
 from gtaf.presentation.agenda_md import g3_status_lines, render_coherence_markdown
 from gtaf.presentation.cleaning_md import render_cleaning_markdown
 from gtaf.presentation.daily_summary import render_daily_summary
+from gtaf.presentation.pilot_report import render_pilot_outputs
 from gtaf.presentation.report_html import render_html
 from gtaf.presentation.report_public import render_public_report
 from gtaf.presentation.report_web import render_web_report
@@ -626,6 +636,41 @@ def _build_parser() -> argparse.ArgumentParser:
     report_public = sub.add_parser("report-public", help="build the bilingual public report")
     report_public.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
     report_public.add_argument("--out", type=Path, default=Path("site/index.html"))
+
+    report_pilot = sub.add_parser(
+        "report-pilot", help="build the pilot agenda report, EN/KA (SPEC-025)"
+    )
+    report_pilot.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
+    report_pilot.add_argument("--run", required=True, help="the stored agenda run to read by id")
+    report_pilot.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="output folder; findings.en.md and findings.ka.md live here",
+    )
+    report_pilot.add_argument(
+        "--generated-on", dest="generated_on", required=True, help="build date (ISO)"
+    )
+    report_pilot.add_argument(
+        "--draft",
+        action="store_true",
+        help="allow missing findings or ka_review.json; banners every page DRAFT",
+    )
+    report_pilot.add_argument("--log-dir", type=Path, default=Path("logs"))
+
+    pilot_ka_review = sub.add_parser(
+        "report-pilot-ka-review",
+        help="record the FR-11a Georgian review hashes for a report folder (SPEC-025)",
+    )
+    pilot_ka_review.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
+    pilot_ka_review.add_argument("--run", required=True, help="the stored agenda run")
+    pilot_ka_review.add_argument(
+        "--out", type=Path, required=True, help="the report output folder holding findings.ka.md"
+    )
+    pilot_ka_review.add_argument(
+        "--reviewed-on", dest="reviewed_on", required=True, help="review date (ISO)"
+    )
+    pilot_ka_review.add_argument("--log-dir", type=Path, default=Path("logs"))
 
     agenda = sub.add_parser("agenda", help="fit one web topic model over a window (SPEC-022)")
     agenda.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
@@ -3713,6 +3758,203 @@ def _cmd_agenda_cleaning(*, db_path: Path, start: str, end: str, limit: int, out
     return EXIT_OK
 
 
+def _git_commit() -> str:
+    """Return the current git commit hash, or ``"unknown"`` outside a checkout (FR-15, FR-18)."""
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return "unknown"
+    value = completed.stdout.strip()
+    return value if completed.returncode == 0 and value else "unknown"
+
+
+def _read_optional(path: Path) -> str | None:
+    """Return the file's UTF-8 text, or None when it does not exist / cannot be read."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _cmd_report_pilot(
+    *,
+    db_path: Path,
+    run_id: str,
+    out_path: Path,
+    generated_on: str,
+    draft: bool,
+    log_dir: Path = Path("logs"),
+) -> int:
+    """Build the pilot agenda report, EN/KA, into ``out_path`` (SPEC-025).
+
+    Args:
+        db_path: Database file, opened read-only: the report never writes the corpus.
+        run_id: The stored run to read by id, never as the newest.
+        out_path: Output folder; ``findings.en.md``, ``findings.ka.md`` and ``ka_review.json`` are
+            read from here and the seven outputs written here.
+        generated_on: The build date (ISO), printed in the footer and the manifest.
+        draft: Allow missing findings or review record, banner every page ``DRAFT``.
+        log_dir: Directory for the JSON log.
+
+    Returns:
+        Process exit code: ``0`` ok, ``2`` refused (gate, integrity, findings, string table, review
+        record), ``1``/``3``/``4`` from the shared database contract.
+    """
+    try:
+        day = date.fromisoformat(generated_on)
+    except ValueError as exc:
+        print(f"invalid --generated-on date: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+
+    logger = setup_logging(log_dir)
+    log_event(logger, 20, "report.started", run_id=run_id, out=str(out_path), draft=draft)
+    findings_en = _read_optional(out_path / "findings.en.md")
+    findings_ka = _read_optional(out_path / "findings.ka.md")
+    ka_review_text = _read_optional(out_path / "ka_review.json")
+
+    conn = open_database(db_path, read_only=True)
+    try:
+        repo = DuckDBRepository(conn)
+        report = build_pilot_report(
+            repo,
+            run_id=run_id,
+            generated_on=day,
+            git_commit=_git_commit(),
+            findings_en=findings_en,
+            findings_ka=findings_ka,
+            ka_review_text=ka_review_text,
+            draft=draft,
+            strings_ka=dict(PILOT_STRINGS_KA),
+            string_keys=tuple(PILOT_STRINGS),
+            out_dir=str(out_path).replace("\\", "/"),
+        )
+    except PilotRefusedError as exc:
+        log_event(logger, 30, "report.gate_refused", run_id=run_id, reason=str(exc))
+        print(f"refused: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    finally:
+        conn.close()
+
+    outputs = render_pilot_outputs(report)
+    for relative, text in outputs:
+        target = out_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8", newline="\n")
+    for warning in report.warnings:
+        print(
+            f"traceability warning: findings number {warning!r} appears in no generated table",
+            file=sys.stderr,
+        )
+    if report.warnings:
+        log_event(
+            logger,
+            30,
+            "report.traceability_warning",
+            run_id=run_id,
+            count=len(report.warnings),
+            numbers=list(report.warnings),
+        )
+    log_event(
+        logger,
+        20,
+        "report.written",
+        run_id=run_id,
+        path=str(out_path),
+        files=len(outputs),
+        draft=draft,
+    )
+    print(
+        f"wrote {len(outputs)} files to {out_path} for run {run_id[:8]} "
+        f"(generated {report.generated_on.isoformat()})"
+    )
+    if report.ka_banner:
+        print(f"ka review state: {report.ka_banner} — banner added to report.ka.html only")
+    return EXIT_OK
+
+
+def _cmd_report_pilot_ka_review(
+    *,
+    db_path: Path,
+    run_id: str,
+    out_path: Path,
+    reviewed_on: str,
+    log_dir: Path = Path("logs"),
+) -> int:
+    """Record the FR-11a Georgian review hashes in ``<out>/ka_review.json`` (SPEC-025).
+
+    Args:
+        db_path: Database file, opened read-only.
+        run_id: The stored run whose 20 labels are hashed.
+        out_path: The report folder holding ``findings.ka.md``; the record is written here.
+        reviewed_on: The date the review is recorded under (ISO).
+        log_dir: Directory for the JSON log.
+
+    Returns:
+        Process exit code: ``2`` when ``findings.ka.md`` is missing, a ``ka`` key is missing or a
+        named topic has no review row (nothing is written), ``0`` otherwise.
+    """
+    try:
+        day = date.fromisoformat(reviewed_on)
+    except ValueError as exc:
+        print(f"invalid --reviewed-on date: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    logger = setup_logging(log_dir)
+    findings_ka = _read_optional(out_path / "findings.ka.md")
+    conn = open_database(db_path, read_only=True)
+    try:
+        repo = DuckDBRepository(conn)
+        if repo.agenda_run(run_id) is None:
+            raise PilotRefusedError(f"run {run_id} is not a stored agenda run")
+        reviews = repo.web_topic_label_reviews_latest(run_id)
+        labels_ka = {
+            topic_id: review.label_ka
+            for topic_id, review in reviews.items()
+            if review.label_ka and review.label_ka.strip()
+        }
+        record = build_ka_review_record(
+            strings_ka=dict(PILOT_STRINGS_KA),
+            labels_ka=labels_ka,
+            findings_ka=findings_ka,
+            reviewed_on=day,
+        )
+    except PilotRefusedError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    finally:
+        conn.close()
+
+    out_path.mkdir(parents=True, exist_ok=True)
+    record_path = out_path / "ka_review.json"
+    record_path.write_text(ka_review_json(record), encoding="utf-8", newline="\n")
+    print(
+        f"wrote {record_path} (run {run_id[:8]}, reviewed_on {day.isoformat()}); "
+        "every hash it records:"
+    )
+    strings = record["strings"]
+    labels = record["labels_ka"]
+    if isinstance(strings, dict):
+        for key, digest in strings.items():
+            print(f"  sha256 strings[{key}] = {digest}")
+    if isinstance(labels, dict):
+        for key, digest in labels.items():
+            print(f"  sha256 labels_ka[{key}] = {digest}")
+    print(f"  sha256 findings_ka_sha256 = {record['findings_ka_sha256']}")
+    log_event(
+        logger,
+        20,
+        "report.ka_review_recorded",
+        run_id=run_id,
+        path=str(record_path),
+        reviewed_on=day.isoformat(),
+    )
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI.
 
@@ -3782,6 +4024,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_runs(db_path=args.db, limit=args.limit)
         if args.command == "report-public":
             return _cmd_report_public(db_path=args.db, out_path=args.out)
+        if args.command == "report-pilot":
+            return _cmd_report_pilot(
+                db_path=args.db,
+                run_id=args.run,
+                out_path=args.out,
+                generated_on=args.generated_on,
+                draft=bool(args.draft),
+                log_dir=args.log_dir,
+            )
+        if args.command == "report-pilot-ka-review":
+            return _cmd_report_pilot_ka_review(
+                db_path=args.db,
+                run_id=args.run,
+                out_path=args.out,
+                reviewed_on=args.reviewed_on,
+                log_dir=args.log_dir,
+            )
         if args.command == "agenda":
             return _cmd_agenda(
                 db_path=args.db,

@@ -38,7 +38,12 @@ from gtaf.domain.framing import ClusterRecord, EntmanFunctions, FrameRow, TopicP
 from gtaf.domain.models import Channel, Programme, Video
 from gtaf.domain.segment import SegmentDraft
 from gtaf.domain.topics import TopicAssignment, TopicSummary
-from gtaf.domain.web import PILOT_SHARE_SOURCES, PUBLICATION_ACTIVE_STATUS, WebSource
+from gtaf.domain.web import (
+    DISCOVERY_SOURCE_ARCHIVE,
+    PILOT_SHARE_SOURCES,
+    PUBLICATION_ACTIVE_STATUS,
+    WebSource,
+)
 
 
 def _utc_now() -> datetime:
@@ -2073,8 +2078,7 @@ class DuckDBRepository:
         existing = {
             _as_int(row[0])
             for row in self._conn.execute(
-                "SELECT topic_id FROM web_topic_label_reviews"
-                " WHERE run_id = ? AND reviewed_on = ?",
+                "SELECT topic_id FROM web_topic_label_reviews WHERE run_id = ? AND reviewed_on = ?",
                 [run_id, reviewed_on],
             ).fetchall()
         }
@@ -2544,6 +2548,171 @@ class DuckDBRepository:
             "SELECT publication_id, topic_id FROM publication_topics ORDER BY publication_id"
         ).fetchall()
         return tuple((str(row[0]), _as_int(row[1])) for row in rows)
+
+    def web_topic_stored_counts(self, run_id: str) -> dict[int, int]:
+        """Return ``topic_id -> web_topics.n_publications`` for one run (SPEC-025 FR-2a).
+
+        This is the count the fit recorded; the report compares it with the assignments read
+        through the run's ``method_version`` and window before publishing a figure.
+        """
+        rows = self._conn.execute(
+            "SELECT topic_id, n_publications FROM web_topics WHERE run_id = ? ORDER BY topic_id",
+            [run_id],
+        ).fetchall()
+        return {_as_int(row[0]): _as_int(row[1]) for row in rows}
+
+    def web_topic_outlet_counts(self, run_id: str) -> tuple[OutletCounts, ...]:
+        """Return a run's ``web_topic_outlet_metrics`` rows, ordered by source (FR-10)."""
+        rows = self._conn.execute(
+            "SELECT source_id, n_stored, n_with_body, n_modelled, n_outliers"
+            " FROM web_topic_outlet_metrics WHERE run_id = ? ORDER BY source_id",
+            [run_id],
+        ).fetchall()
+        return tuple(
+            OutletCounts(
+                source_id=str(row[0]),
+                n_stored=_as_int(row[1]),
+                n_with_body=_as_int(row[2]),
+                n_modelled=_as_int(row[3]),
+                n_outliers=_as_int(row[4]),
+            )
+            for row in rows
+        )
+
+    def web_topic_label_reviews_latest(self, run_id: str) -> dict[int, TopicLabelReview]:
+        """Return the newest review row per topic for one run (D-064, SPEC-025 FR-1).
+
+        The newest ``reviewed_on`` wins, exactly as :meth:`agenda_topic_labels` reads it, so a
+        corrected label recorded as a new dated row is the one the report prints.
+        """
+        rows = self._conn.execute(
+            "SELECT v.topic_id, v.verdict, v.label_ka, v.label_en"
+            "  FROM web_topic_label_reviews v"
+            " WHERE v.run_id = ?"
+            "   AND v.reviewed_on = (SELECT max(w.reviewed_on) FROM web_topic_label_reviews w"
+            "                        WHERE w.run_id = v.run_id AND w.topic_id = v.topic_id)"
+            " ORDER BY v.topic_id",
+            [run_id],
+        ).fetchall()
+        return {
+            _as_int(row[0]): TopicLabelReview(
+                topic_id=_as_int(row[0]),
+                verdict=str(row[1]),
+                label_ka=str(row[2]),
+                label_en=None if row[3] is None else str(row[3]),
+            )
+            for row in rows
+        }
+
+    def run_params(self, run_id: str) -> dict[str, object]:
+        """Return one run's stored ``params_json`` as a mapping (FR-15), or ``{}``."""
+        row = self._conn.execute(
+            "SELECT params_json FROM runs WHERE run_id = ?", [run_id]
+        ).fetchone()
+        if row is None:
+            return {}
+        params = json.loads(str(row[0]) or "{}")
+        return params if isinstance(params, dict) else {}
+
+    def pilot_topic_daily_counts(self, run_id: str) -> tuple[tuple[int, date, str, int], ...]:
+        """Return ``(topic_id, date, source_id, n)`` assignments for the report (FR-3, FR-6).
+
+        Rows excluded from every figure by §3 are excluded here too: only ``status = active``,
+        ``discovery_source <> archive`` and dated inside the run's window count.
+        """
+        info = self.stored_agenda_run(run_id)
+        if info is None:
+            return ()
+        rows = self._conn.execute(
+            """
+            SELECT p.topic_id, CAST(pub.published_at AS DATE), pub.source_id, count(*)
+              FROM publication_topics p
+              JOIN publications pub ON pub.publication_id = p.publication_id
+             WHERE p.method_version = ?
+               AND pub.status = ?
+               AND pub.discovery_source <> ?
+               AND pub.published_at IS NOT NULL
+               AND CAST(pub.published_at AS DATE) BETWEEN ? AND ?
+             GROUP BY 1, 2, 3
+             ORDER BY 1, 2, 3
+            """,
+            [
+                info.method_version,
+                PUBLICATION_ACTIVE_STATUS,
+                DISCOVERY_SOURCE_ARCHIVE,
+                info.window_start,
+                info.window_end,
+            ],
+        ).fetchall()
+        return tuple((_as_int(row[0]), row[1], str(row[2]), _as_int(row[3])) for row in rows)
+
+    def pilot_topic_documents(self, run_id: str) -> dict[int, tuple[TopicDocument, ...]]:
+        """Return ``topic_id -> assigned publications`` for the latest headline candidates (FR-7).
+
+        Bodies are not read: the report shows headlines and dates. ``archive`` and ``gone`` rows are
+        excluded so a headline never comes from a row no figure counts.
+        """
+        info = self.stored_agenda_run(run_id)
+        if info is None:
+            return {}
+        rows = self._conn.execute(
+            """
+            SELECT p.topic_id, p.publication_id, pub.source_id, pub.title,
+                   CAST(pub.published_at AS DATE)
+              FROM publication_topics p
+              JOIN publications pub ON pub.publication_id = p.publication_id
+             WHERE p.method_version = ?
+               AND pub.status = ?
+               AND pub.discovery_source <> ?
+               AND pub.published_at IS NOT NULL
+               AND CAST(pub.published_at AS DATE) BETWEEN ? AND ?
+             ORDER BY p.topic_id, p.publication_id
+            """,
+            [
+                info.method_version,
+                PUBLICATION_ACTIVE_STATUS,
+                DISCOVERY_SOURCE_ARCHIVE,
+                info.window_start,
+                info.window_end,
+            ],
+        ).fetchall()
+        members: dict[int, list[TopicDocument]] = {}
+        for row in rows:
+            members.setdefault(_as_int(row[0]), []).append(
+                TopicDocument(
+                    publication_id=str(row[1]),
+                    source_id=str(row[2]),
+                    title=str(row[3]),
+                    body="",
+                    published_on=row[4],
+                )
+            )
+        return {topic_id: tuple(found) for topic_id, found in members.items()}
+
+    def pilot_first_publication_dates(self, run_id: str) -> dict[str, date]:
+        """Return ``source_id -> earliest active non-archive date`` in the window (FR-10)."""
+        info = self.stored_agenda_run(run_id)
+        if info is None:
+            return {}
+        rows = self._conn.execute(
+            """
+            SELECT source_id, min(CAST(published_at AS DATE))
+              FROM publications
+             WHERE status = ?
+               AND discovery_source <> ?
+               AND published_at IS NOT NULL
+               AND CAST(published_at AS DATE) BETWEEN ? AND ?
+             GROUP BY source_id
+             ORDER BY source_id
+            """,
+            [
+                PUBLICATION_ACTIVE_STATUS,
+                DISCOVERY_SOURCE_ARCHIVE,
+                info.window_start,
+                info.window_end,
+            ],
+        ).fetchall()
+        return {str(row[0]): row[1] for row in rows}
 
     def assign_frame_clusters(self, rows: Sequence[tuple[str, int]], *, run_id: str) -> int:
         """Write ``(publication_id, cluster_id)`` for every framed publication.
