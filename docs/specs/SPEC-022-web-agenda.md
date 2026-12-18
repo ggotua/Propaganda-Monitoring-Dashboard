@@ -36,9 +36,9 @@ Three design decisions carry the spec:
    publication is the unit of evidence D-034 §5 fixed, and it is not interchangeable with a 30-second
    segment (D-034 §1). Web-specific parameters are chosen by measurement (§4.3), not carried over by
    assumption.
-3. **The window is the report period** (two months, D-003). A fit is versioned, and re-fitting later is
-   a new run with a new `method_version`, because a topic model's clusters are not stable objects across
-   corpus growth (§15, risk 1).
+3. **The window is the report period** (D-003's two-month cadence; the first report is the one-month pilot
+   2026-11-01 … 2026-11-30, D-053). A fit is versioned, and re-fitting later is a new run with a new
+   `method_version`, because a topic model's clusters are not stable objects across corpus growth (§15, risk 1).
 
 ### Volume at hand — an illustrative *pre-backfill* snapshot (`docs/STATUS.md`, 2026-12-04)
 
@@ -183,6 +183,13 @@ topics?* Protocol, recorded in `docs/WEB-TOPIC-EVAL.md`:
 `title_only` (S3) is fitted **as a control only**. It never writes `publication_topics`: D-042 already
 established that labelling a publication from its title measures the headline, not the article.
 
+**Which window the measurement runs on, and which window uses it.** The measurement (§4.3) runs once, on the
+widest window the corpus holds (2026-10-01 … 2026-11-30, the window `docs/WEB-TOPIC-EVAL.md` measures): its job is
+to settle a *method*, and a method is not a property of a month. The values it settles are then applied to the
+**pilot window 2026-11-01 … 2026-11-30**, which is the first real fit and the report series' baseline (D-053). No
+number from the measurement run reaches a report: the run that produces report 1's figures is a fit on the pilot
+window with the settled `EMBED_STRATEGY` and `FIT_SAMPLE`.
+
 ### 4.4 The body text does not exist yet — this spec creates the cache
 
 D-034 §6 decided that body text is *transient — a git-ignored cache, used for analysis and not
@@ -214,19 +221,20 @@ and no rationale below depends on a snapshot number.
 
 | Parameter | Proposed | Why this number |
 |---|---|---|
-| `MIN_TOPIC_SIZE_WEB` | **25** | SPEC-007 used 15 for 2,355 short segments. Web publications are longer and more heterogeneous, and a web window holds *fewer units* than a broadcast corpus of that kind, so a cluster must be bigger before it is a topic rather than a coincidence. The rationale is about unit count and heterogeneity, not any snapshot figure: it is re-checked against the per-outlet window counts the run measures (§1). |
+| `MIN_TOPIC_SIZE_WEB` | **15** (was 25; A4) | SPEC-007 used 15 for 2,355 short segments. 25 was chosen for a sample of ~2,300 publications; A4 fits up to 2,000 per outlet, so a cluster of 15 *distinct* documents is no longer the coincidence it was. The rationale is about unit count and heterogeneity, not any snapshot figure: it is re-checked against the per-outlet window counts the run measures (§1, §22). |
 | `MIN_PUBLICATIONS` | **200** | SPEC-007's refusal floor (its FR-6), applied to the publications the run actually finds with body text. Below this order of magnitude, clustering produces a confident-looking model of nothing. Provisional: re-checked after the backfill, when the window count is measured. |
 | `MIN_BODY_COVERAGE` | **0.75** | Below three quarters the agenda would describe a minority of stored publications; the run still writes assignments but marks shares non-reportable. |
 | `MAX_OUTLIER_RATE` | **0.50** | ANALYTICAL-POLICY G-2, applied at the run level: above half unclassified, the output is coverage, not shares. |
-| `EMBED_STRATEGY` | `title_lead` (provisional — §4.3 decides) | The switch is settled by measurement, and the measurement is a gate on the first fit. |
+| `EMBED_STRATEGY` | `chunk_mean` (settled by the §4.3 measurement — D-055) | The switch is settled by measurement: `chunk_mean` 33.6 % outliers against `title_lead`'s 42.1 %, and 97.2 % of bodies exceed the model's window. |
 | `TITLE_LEAD_CHARS` | **1,200** | A title plus roughly the first three paragraphs: enough to carry the article's subject, short enough to sit inside the model window for most articles. Checked against the measured length distribution (§4.3 step 1). |
-| `FIT_SAMPLE` | `pooled` (provisional — §4.3 decides) | `pooled` fits every publication with a body; `balanced` fits an equal per-outlet sample and then assigns all publications. Settled by the comparison in §4.3 step 5, never by preference. |
-| `FIT_BALANCED_CAP` | **the largest outlet's window count divided by the number of outlets, floored** (provisional — §4.3 decides) | The cap that makes `balanced` balanced: it is derived from the per-outlet counts measured at run time (§1), not from a fixed number, and it is recorded on the run so the fit is reproducible. |
+| Text cleaning | outlet title suffixes, hashtags/channel tags and HTML entities removed before embedding **and** c-TF-IDF; `CHUNKER_VERSION = 2` (A4) | The pilot's term lists carried `Rustavi2`, `1tvმეცნიერება` and `&nbsp;`: shared vocabulary that describes the outlet, not the story (D-056). The cleaner is one function, so keywords and embeddings cannot see different text (§22.2). |
+| `FIT_SAMPLE` | `balanced` (settled by the §4.3 measurement — D-055) | `pooled` fits every publication with a body; `balanced` fits an equal per-outlet sample and then assigns all publications. Measured: 27.5 % outliers / 28 topics against pooled's 42.1 % / 123, and every outlet's rate falls. |
+| `FIT_BALANCED_CAP` | **`FIT_BALANCED_CAP_MAX = 2000`**, applied as `min(2,000, largest outlet count)` (A4; supersedes the derived `largest ÷ outlets`) | The pilot's derived cap was 692 — 2,318 of 12,829 publications — and a fit sample a fifth of the corpus produced a catch-all holding 41 % of the assignments (D-056). The ceiling is a memory/time bound, not a balance: an outlet below it contributes all of its window. Recorded on the run so the fit is reproducible. |
 | UMAP / HDBSCAN | 15 / 5 components, `min_dist=0.0`, cosine, `eom`, seed 42 | SPEC-007 §3, unchanged. |
 | Outliers | stored as a count on the run; **not** written to `publication_topics` | §3 Never. |
 | `method_version` | `webtopic-<model>-<strategy>-1` | D-009: a re-run with a different strategy must not look like the same method. |
 | `LABEL_PROMPT_VERSION` | `webtopic-label-v1` | Prompt changes invalidate the label cache (SPEC-005). |
-| Window | the report period (two months, D-003) | The unit of delivery, and long enough that weekly cells can be computed by grouping, not by a second fit. |
+| Window | the report period — the pilot month **2026-11-01 … 2026-11-30** first, then D-003's two months (D-053) | The unit of delivery, and long enough that weekly cells can be computed by grouping, not by a second fit. The window is a parameter, never a constant. |
 
 ## 6. Data model and write protocol
 
@@ -416,6 +424,14 @@ promoted to a name (FR-16). The call is cached by prompt hash, so a re-run of th
 (gemini proposes, deepseek validates — D-010). Agreement is recorded on the run; a label whose two
 vendors disagree is not published as the topic's name, and the topic appears with its keywords instead.
 
+**Labelling a stored run.** Labels are normally written during a fit, which leaves a run that was
+fitted without a provider unlabelled forever. `gtaf agenda-labels --run <id> [--provider deepseek]
+[--validator-provider gemini] [--relabel]` closes that gap: it reads the run's own `web_topics` rows and
+its stored headlines, renders the same prompt the fit renders, and writes `label_ka`/`label_en` (and the
+matching `publication_topics` labels) with the same gateway, cache, budget pre-flight and NULL-on-unusable
+rules. It is a labelling pass over an existing run — it never refits, and `--validator-provider` records
+the FR-17 check for the largest topics exactly as a fit would.
+
 **G3 — George's coherence check (FR-18, FR-19).**
 
 G3 here is the project owner's human coherence gate: *a sample of topics, each with example headlines, so
@@ -432,7 +448,9 @@ Mechanics:
 
 - `docs/WEB-TOPIC-COHERENCE.md` is regenerated by every fit: for each of `COHERENCE_SAMPLE_TOPICS = 20`
   topics (largest first, plus every topic an outlet's figures would name), the label, the top ten terms,
-  the size, and three **real headlines** with their outlet and date.
+  the size, and three **real headlines** with their outlet and date. **Since A4 (§22.2, FR-A4.6)** the sample
+  shows two *representative* members plus five *random* headlines per topic and the topic's outlet mix, because
+  newest-first headlines hid a template as a subject (D-056).
 - George returns one of three verdicts per topic — *coherent subject*, *template/mixed*, *incoherent* —
   and a whole-run verdict: **G3 pass** (the subject-looking majority carries the figures),
   **G3 conditional** (named topics excluded, the rest usable), **G3 fail** (no figure published).
@@ -644,7 +662,7 @@ corpus.
 
 ## Implementation Status
 
-STATUS: **IMPLEMENTED, with two gates left to the human** (2026-12-04). `SPEC-022.status` reads
+STATUS: **IMPLEMENTED, with one gate left to the human (G3)**, and the §4.3 measurement settled 2026-12-10 (D-055). `SPEC-022.status` reads
 `approved`; that approval was given by George (commit `docs(spec): approve SPEC-022 web agenda (George)`),
 and every answer in §16 stands as recorded there.
 
@@ -654,20 +672,495 @@ and every answer in §16 stands as recorded there.
 | 2. Backfill command + reachability report | command done (`gtaf ingest-web --bodies`, 2 s per source); **report not measured** — see `docs/WEB-TOPIC-EVAL.md` §2 |
 | 3. `domain/agenda.py` pure functions, E1–E9, E17–E23, E30–E36 | done — no database, no model |
 | 4. Migration `018_web_topics.sql` + store methods + round-trip | done — `web_topics`, `web_topic_metrics`, `web_topic_outlet_metrics`, FK and CHECK covered by tests |
-| 5. Web topic adapter, `EMBED_STRATEGY`, `spikes/web_topic_eval.py` | adapter and switch done; **§4.3 measurement not run** (needs the backfilled corpus) |
+| 5. Web topic adapter, `EMBED_STRATEGY`, `spikes/web_topic_eval.py` | adapter and switch done; **§4.3 measurement run 2026-12-10** over 19,797 bodies — D-055 settled both switches on it (`chunk_mean`, `balanced`) |
 | 6. `application/agenda.py` + `gtaf agenda` (fit, write, print, refuse) | done — E1–E3, E7–E9 refusal paths tested |
-| 7. Labels (ka + en) + cross-vendor validation, `agenda.label` / `agenda.validated` | done — §10 two-line reply, NULL on an unparsable reply, E26/E27 sample floor |
+| 7. Labels (ka + en) + cross-vendor validation, `agenda.label` / `agenda.validated` | done — §10 two-line reply, NULL on an unparsable reply, E26/E27 sample floor. **The pilot fit's FR-17 sample could not run**: the second vendor (Gemini) is quota-exhausted and a 429 is never retried (SPEC-005 FR-5), so the run carries `label_agreement = NULL` and is recorded as *not measured*, not as passing |
 | 8. `gtaf agenda-shares --week` (read-only, own denominators, no pooling) | done — E20–E23, E36 |
-| 9. Coherence-sample writer → `docs/WEB-TOPIC-COHERENCE.md` → G3 handover | done — `presentation/agenda_md.py` + `--coherence-out`; the file states `G3 status: PENDING` |
+| 9. Coherence-sample writer → `docs/WEB-TOPIC-COHERENCE.md` → G3 handover | done — `presentation/agenda_md.py` + `--coherence-out`; the file states the verdict as `PENDING` while none is recorded and quotes it verbatim once George records one (§22, FR-19) |
 | 10. Gates and docs | `ruff`, `mypy`, `pytest` green; `docs/WEB-TOPIC-EVAL.md` written; this table and `STATUS.md` updated |
 
-**Two gates are George's, and neither is recorded here:**
+**Amendment A4 (§22) is implemented on branch `spec-022-a4-cleaning`, 2026-12-11, and not merged.** Tests first for
+every rule (cleaning, within-outlet collapsing, the 2,000 cap, the 2 + 5 sampler), then the code; `ruff`, `mypy` and
+`pytest` (718 tests) green on that branch. Not merged and **not applied** because the live database has one writer and
+route A is walking it; the refit, the regenerated `WEB-TOPIC-COHERENCE.md`, the `gtaf agenda-cleaning` report of twenty
+before/after pairs and the second G3 verdict all wait for that walk and for the SPEC-024 daily run to finish. The
+`body coverage`/`outlier` gates, the thresholds A4 did not name, and `method_version`'s format are unchanged.
 
-1. **The §4.3 measurement.** `EMBED_STRATEGY = "title_lead"` and `FIT_SAMPLE = "pooled"` are provisional
-   values, not results: the measurement that settles them needs the backfilled body corpus and the live
-   sites. No figure may be published as if the choice were measured until `docs/WEB-TOPIC-EVAL.md` §4–§5
-   are filled in and a `decisions.md` entry records the winner (§4.3 step 6).
-2. **G3.** The coherence sample is written by every fit; the verdict, per topic and for the whole run, is
+**One gate is George's, and it is not recorded here:**
+
+1. **G3.** The coherence sample is written by every fit; the verdict, per topic and for the whole run, is
    George's and is recorded as a `decisions.md` entry. Until then FR-19 holds: the web report presents no
    topic figure as a finding.
+
+**The §4.3 measurement is settled (2026-12-10, D-055).** It ran once over the widest window the corpus holds
+(2026-10-01 … 2026-11-30, 19,797 publications with a body) and its numbers are in `docs/WEB-TOPIC-EVAL.md` §3–§5:
+`chunk_mean` 139 topics / 33.6 % outliers against `title_lead`'s 123 / 42.1 % (stability 19.7 %), and `balanced` 28
+topics / 27.5 % against `pooled`'s 42.1 % on `title_lead`. D-055 fixes `EMBED_STRATEGY = "chunk_mean"` and
+`FIT_SAMPLE = "balanced"` in `application/methods.py`, with a pre-registered fallback at **27.5 %** for the first
+pilot-window fit, which is the pair's own measurement. The `title_lead` / `pooled` values §5 still names are the
+placeholders the measurement replaced; the switch is the authority, and every run records which value it used.
+
+**The pilot-window fit ran 2026-12-11 (run `9997e97fc4354177b63af627dfec6cca`, `status = ok`, 1 h 54 min) and G3 still
+owes a verdict.** Over 2026-11-01 … 11-30 it modelled **12,829** publications with 2,496 outliers — **19.46 %**, below
+D-055's pre-registered **27.5 %**, so the fallback to `title_lead` + `balanced` is **not triggered** and the settled
+pair stands (worst outlet GPB 25.9 %). It found **16 topics, fewer than `COHERENCE_SAMPLE_TOPICS = 20`**, which the
+coherence file states rather than pads; labels came from DeepSeek for USD 0.0024. FR-19 binds: the sample in
+`docs/WEB-TOPIC-COHERENCE.md` is a proposal until G3 is recorded. One defect the run exposed is **fixed** the same
+day by amendment **A2** (§20): `web_topics.n_publications` had recorded a topic's size in the **balanced fit
+sample** (2,318 in total) instead of its corpus assignments (**10,333**, median 221.5, largest 41 % of all
+assignments), so the coherence file understated every size; the stored run was repaired (10,333 = 12,829 − 2,496),
+the sample was rebuilt from it without a refit (`gtaf agenda-coherence`), and the largest topic now prints ten
+headlines. The second defect remains open, recorded and not fixed: every failed attempt before this one lost a
+complete fit at the label call because the run writes nothing until labels return. Full evidence, the failure
+records and the proposed embedding cache: [`../AGENDA-PILOT-2026-11.md`](../AGENDA-PILOT-2026-11.md).
+
+
+
+## 19. Amendment A1 (2026-12-07, George's decision) — "news not found" pages are not publications
+
+**Status: approved by George, 2026-12-07.** Implemented tests-first against migration `019`.
+
+Recorded from George's 2026-12-07 direction after the Coverage Report 1 measurement. This amends §4.4 and
+§14; it changes **no** threshold in §5. Implementation is gated on the body-backfill chain finishing (the
+database is single-writer, D-005) and is written **tests-first** against migration `019`.
+
+### A1.1 The finding
+
+Of Imedi's 112 in-window pages with no cached body, **91 are a dead link**: the id now answers an HTTP **200**
+with the template `<title>სიახლე ვერ მოიძებნა</title>` ("news not found") and no article container. These 91
+rows were stored as publications at discovery time. They are not publications, so counting them in any
+denominator is wrong: it makes the outlet's coverage look worse than the retrievable corpus and inflates the
+no-body count. (The other 21 are client-rendered weather stubs and two deleted-since-ingest articles; see A1.4.)
+
+### A1.2 The rule
+
+- **FR-A1.1 (not a publication).** A 200 response recognised by `domain.web.imedi_article_absent` (title is
+  `სიახლე ვერ მოიძებნა` with no `publishedAt` / `<time>` / `datetime=` stamp) SHALL NOT be stored as a
+  publication at ingest. `store_article` returns "stored 0" and the discovery counts it as a hole, exactly as
+  a 404 is counted on the id walks (FR-16.2). The recogniser already exists; this makes the ingest paths
+  honour it.
+- **FR-A1.2 (existing rows are retired, not deleted).** The 91 already-stored rows SHALL be marked
+  `status = 'gone'` via a new `publications.status` column (`'active' | 'gone'`, `NOT NULL DEFAULT 'active'`)
+  added by migration `019_publication_status.sql` (schema **18 → 19**). Rows are never deleted: a stored row
+  is evidence of what the crawler saw, and `agenda.body_missing` (§14) already names `gone` as a reason.
+- **FR-A1.3 (excluded from every denominator).** Every population that counts publications — the coverage
+  report, the agenda fit's `MIN_PUBLICATIONS` / `body_coverage` denominator, the weekly shares, and the
+  per-outlet window counts — SHALL filter `status = 'active'`. One shared predicate/constant is used so no
+  query can forget it (the same discipline as the `seg_method` filter on `segments`).
+- **FR-A1.4 (weather stubs are structural, not gone).** Client-rendered daily-weather stubs and
+  deleted-since-ingest articles whose page still **is** the stored publication are NOT `gone`; they stay in the
+  denominator as structural no-prose (they legitimately have no prose to cache).
+- **FR-A1.5 (companion metric, never a weaker gate).** Alongside `body_coverage` the run SHALL publish
+  `body_coverage_text_bearing = bodies_with_prose ÷ (active_dated_in_window − structural_no_prose)`. The
+  **gate** `body_coverage ≥ MIN_BODY_COVERAGE` stays on the full active denominator (never weakened).
+
+### A1.3 Acceptance tests (written before implementation)
+
+- `imedi_article_absent` is `True` for the saved not-found fixture and `False` for a body-bearing Imedi article.
+- `store_article` on an absent-template page writes no publication and reports a hole (FakeStore, no DB).
+- Migration 019 round-trip on a throwaway DB: `status` defaults to `'active'`; marking a row `'gone'` removes
+  it from the coverage population **and** the agenda fit input, while the row stays present in the table.
+- `body_coverage_text_bearing` equals the hand-computed value on a small fixed fixture.
+
+### A1.4 What this amendment does NOT do
+
+- It does not change `MIN_BODY_COVERAGE`, `MIN_PUBLICATIONS`, `MAX_OUTLIER_RATE` or any §5 threshold.
+- It does not delete the 91 rows, and it does not re-walk Imedi. No new walk runs without George's word.
+
+## 20. Amendment A2 (2026-12-11, George's decision) — a topic's size is its assignments in the window
+
+**Status: approved by George, 2026-12-11.** Implemented tests-first against migration `021`.
+
+Recorded after the pilot fit (`9997e97fc4354177b63af627dfec6cca`). It amends §6 (`web_topics`), §10 (the G3 sample)
+and FR-18's headline count. It changes **no** threshold in §5, and it changes no fitting parameter: the model that
+produced the pilot is the model this sample describes.
+
+### A2.1 The finding
+
+The pilot's topics were written with the size of the **balanced fit sample**, not the topic's size in the window:
+
+| | stored (`web_topics.n_publications`) | assignments in the window (`publication_topics`) |
+|---|---:|---:|
+| all topics | 2,318 | **10,333** |
+| median topic | 64.5 | **221.5** |
+| largest topic | 909 | **4,263** |
+
+The 2,318 is the number of publications the clustering actually read; the 10,333 is what the run then assigned.
+G3 asks whether a topic is a subject, and a reader cannot answer that from a number that is 4.7× too small —
+the largest topic looked like 7 % of the corpus when it was 41 %, which is precisely the concentration the
+verdict has to weigh. The second topic was understated 7.6× (282 vs 2,155). E10/E35 already required
+`sum(n_publications) == n_modelled - n_outliers`; the writer met it only because the pilot's earlier tests fitted
+`pooled` corpora where the sample *is* the corpus.
+
+### A2.2 The rule
+
+- **FR-A2.1 (size means assignments).** `web_topics.n_publications` SHALL count the run's assignments to that
+  topic over the whole window (`publication_topics` for the run's `method_version`, joined to the run's window
+  and `status = 'active'`), outliers excluded. The engine's cluster size is never written there.
+- **FR-A2.2 (the sampled size is kept beside it).** `web_topics` gains a nullable `n_fit_sample`
+  (migration `021_web_topic_fit_sample.sql`, schema **20 → 21**) recording how many of those publications the
+  clustering saw. `NULL` means *not recorded*, never zero. Rows written before 021 are backfilled from their
+  old `n_publications` value by the migration; the pilot run's own `n_publications` was repaired from its stored
+  assignments in the same step, and the repair is verified against E10/E35 (10,333 = 12,829 − 2,496).
+- **FR-A2.3 (one definition, everywhere).** Every reader — the coherence sample, `gtaf agenda`'s summary, any
+  report line — sizes a topic from `domain.agenda.assignment_counts`. The engine's `WebTopicSummary` field is
+  renamed `n_fit_sample` so the sample count cannot be mistaken for a corpus count again.
+- **FR-A2.4 (the largest topic is shown in more detail).** The sample's first (largest) topic SHALL print up to
+  `LARGEST_TOPIC_HEADLINES = 10` headlines and its top terms; the remaining topics keep
+  `HEADLINES_PER_TOPIC = 3`. Three headlines cannot separate a subject from a catch-all that happens to hold two
+  fifths of the corpus.
+- **FR-A2.5 (rebuild without refitting).** `gtaf agenda-coherence [--run <id>] [--out <path>]` SHALL rebuild the
+  sample from a stored run, read-only: no model, no provider call, no run row. A presentation fix must not cost
+  two hours and a label call to see. The rebuild counts sizes from the stored assignments, so a run whose
+  `n_publications` was written under the old rule still prints the window's real counts.
+
+### A2.3 Acceptance tests (written before implementation)
+
+- `test_balanced_fit_stores_the_window_size_with_the_sample_size_beside_it` — a `balanced` run with a binding
+  cap stores the corpus size and the sampled size separately, and `sum(n_publications) == n_modelled − n_outliers`.
+- `test_coherence_sample_ranks_and_sizes_by_the_corpus_not_by_the_fit_sample` — ranking and both counts come from
+  the assignments, not from the engine's summary.
+- `test_coherence_sample_gives_the_largest_topic_ten_headlines` — ten for the largest topic, three for the rest.
+- `test_assignment_counts_exclude_outliers` — `-1` is nobody's topic and never inflates a size.
+- `tests/test_agenda_regen.py` — a rebuild from a stored run reproduces sizes, ordering, labels, headline caps and
+  the newest-first order without a fit; an unknown run id is a `LookupError`, not an empty sample.
+- `tests/test_migrations.py` — the chain reaches 21 and a second run applies nothing.
+
+### A2.4 What this amendment does NOT do
+
+- It does not refit the pilot, change `EMBED_STRATEGY`, `FIT_SAMPLE`, `chunk_mean`, `min_topic_size` or any
+  threshold in §5: the stored clustering is the one George judges at G3.
+- It does not make G3 pass, or any verdict. The sample still says `G3 status: PENDING`.
+- It does not resolve the pilot's second recorded defect (a fit writes nothing until the labels return). The
+  embedding cache and staged writes are a separate amendment.
+
+## 21. Amendment A3 (2026-12-11, George's decision) — a fit survives a failed label call
+
+**Status: approved by George, 2026-12-11.** Implemented tests-first against migration `022`.
+
+It amends §6 (a new table), §7's write protocol and §14's logging expectations. It changes **no** threshold in
+§5 and **no** fitting parameter: the clustering is the same, it is simply not thrown away when a provider fails.
+
+### A3.1 The finding
+
+Two pilot fits were lost at the label call — 2026-12-10 `QuotaExceededError` after 96 minutes, 2026-12-11 a
+console `KeyboardInterrupt` after 46 minutes — and in both cases the run had written **nothing**: UMAP and
+HDBSCAN had finished, the assignment existed in memory, and the process died while waiting for an LLM. The
+same is true of `balanced` sampling: the pilot embedded 2,318 publications and assigned 12,829, all of it
+recomputed from zero on the next attempt.
+
+The two halves of a fit have very different costs and very different failure modes. Embedding and clustering
+are local, expensive and deterministic (fixed seed); labelling is remote, cheap and the only part that can be
+refused by someone else. Losing the first because the second failed is a design mistake, not bad luck.
+
+### A3.2 The rule
+
+- **FR-A3.1 (vectors outlive the fit).** `publication_embeddings` (migration `022`, schema **21 → 22**) SHALL
+  keep one vector per ``(publication_id, model_id, strategy, chunker_version)``. A fit SHALL read what is stored
+  and embed only the publications it does not have. A vector is valid only for the text, model and rule that
+  produced it, so the key includes all three, and the chunking rule carries `CHUNKER_VERSION` which is bumped
+  by whoever changes the split.
+- **FR-A3.2 (cache is not a shortcut).** A cache hit must produce the same vector as embedding would: the
+  wrapper passes through unchanged when no cache is wired, and the uncached path is the same code the pilot
+  ran. `CachedChunkEmbedder` returns rows in input order and embeds a repeated id once.
+- **FR-A3.3 (the fit is durable before the first provider call).** `run_agenda` SHALL write the topics
+  (unlabelled), the assignments, the run's metrics row and the per-outlet rows **before** asking for the first
+  label. A label failure then leaves a complete clustering behind, and the run is marked `failed` as before.
+- **FR-A3.4 (labels complete the row).** Labels SHALL be written by update after the staging write:
+  `web_topics.label_ka/label_en`, the assignment table's denormalised `topic_label`, and
+  `web_topic_metrics.label_agreement/label_validator_model`. A run that never reaches this step shows `NULL`
+  labels — never a guess (FR-16) — and `gtaf agenda-coherence` can still print its sample.
+- **FR-A3.5 (the cache is not a result).** Cached vectors are an implementation detail of the fit: they are not
+  a run, they set no watermark, they are not read by any report, and a vector deleted from the table costs
+  time, never correctness.
+
+### A3.3 Acceptance tests (written before implementation)
+
+- `tests/test_agenda_cache.py` — a cold cache embeds everything and stores it; a warm cache embeds nothing; a
+  partly warm cache embeds only the misses, in input order; a repeated id is embedded once; with no cache the
+  wrapper is a pass-through.
+- `tests/test_agenda_embeddings.py` — vectors round-trip and are invisible under another model, strategy or
+  chunker version; a re-embed replaces the row instead of duplicating it; an unlabelled staged topic can be
+  completed and its assignment rows relabelled; a run that failed at the labels still rebuilds its sample.
+- `test_a_failed_label_call_leaves_the_fit_stored_and_the_run_failed` — the topic row, the assignments, the
+  metrics and the outlet rows all exist after a failing labeller, and the run is `failed`.
+- `test_the_fit_is_staged_before_the_first_label_call` — the write order is topics → assignments → metrics →
+  outlets → labels → assignment labels → validation.
+- `tests/test_migrations.py` — the chain reaches 22 and a second run applies nothing.
+
+### A3.4 What this amendment does NOT do
+
+
+- It does not add a command that re-labels a staged run without refitting. The rows are there for it, and the
+  deliberate gap is that such a command changes the run's shape (a run that is `failed` would gain labels);
+  that is George's call, not an implementation detail.
+- It does not cache texts, only vectors, and it does not invalidate anything automatically: a changed corpus
+  row (a corrected body) keeps its old vector until the embedding window changes or the row is deleted.
+- It does not change what a fit measures, any §5 threshold, or the G3 procedure.
+
+## 22. Amendment A4 (2026-12-11, George's decision) — clean the text, fit on documents, and sample the way G3 needs
+
+Approved by George on 2026-12-11 with the verdict that produced it (D-056: G3 **FAIL** on run `9997e97f…`). It
+answers the four diagnosed causes in that verdict and nothing else.
+
+### A4.1 The finding
+
+The pilot fit clustered 2,318 of 12,829 publications and assigned the rest. George judged 8 of its 16 topics coherent
+subjects (~22 % of the 10,333 assignments); the rest were template, mixed or incoherent, the largest holding 41 % of
+the corpus. Four defects were visible in the delivered sample:
+
+1. **Outlet boilerplate was part of the embedded text.** Titles carried their outlet (`… | Rustavi2`,
+   `… | TV პირველი - …`), bodies carried channel tags and hashtags (`#1TVSPORT`, `1tvმეცნიერება…`) and undecoded
+   HTML entities (`&nbsp;`, `&quot;`, `&#39;`). Those strings are shared by almost every publication of an outlet, so
+   they pull that outlet's whole output towards one cluster.
+2. **Exact duplicates inside one outlet were fitted as separate documents.** The same text republished under several
+   ids is one document; as several, it inflates whichever cluster matched it.
+3. **The fit sample was thin.** `balanced` capped each outlet at the largest count ÷ 8 = 692, i.e. 2,318 of 12,829,
+   then assigned four times as many publications from clusters shaped by a fifth of them.
+4. **The G3 sampler flattered the clusters.** Newest-first headlines are the *least* typical members when a template
+   recurs daily, and they let a catch-all look varied.
+
+### A4.2 The rule (FR-A4.1 … FR-A4.7)
+
+- **FR-A4.1 (clean before the model, both ways).** The text a publication is embedded from, and the text c-TF-IDF
+  counts its terms over, is cleaned in one place — `build_topic_text` — so the two can never disagree. Cleaning:
+  decode HTML entities (repeated up to three passes, so a double-encoded entity survives no longer); replace
+  non-breaking and zero-width characters with a space; drop tokens that are hashtags (`#…`) or channel tags (a token
+  whose case-folded form starts with `1tv`); drop a trailing outlet segment — the text after the last ` | `, ` - ` or
+  ` — ` — when that segment (case-folded) contains a known outlet marker; collapse whitespace. It is idempotent, and
+  it never empties a title: a title that is *only* boilerplate keeps its raw text, because an empty title is a claim
+  that the publication is untitled.
+- **FR-A4.2 (the cache sees the change).** Cleaning changes the text, so `CHUNKER_VERSION` becomes **2**: every cached
+  vector keyed `1` describes text this method no longer uses and must not be read back. The run records
+  `text_cleaning = "a4-v1"` in `runs.params_json` beside the strategy and the sample.
+- **FR-A4.3 (one document per distinct text per outlet).** Publications with the same outlet and the same normalised
+  text (cleaned title + body, case-folded, whitespace collapsed) are **one** document for the fit: one row enters the
+  sample, and every publication of the group receives that row's topic. Duplicates across *different* outlets are
+  **not** collapsed — republication by two outlets is evidence about both, and FR-10's duplication rate exists to show
+  it. The number collapsed is printed and recorded (`n_within_outlet_duplicates`), and `n_modelled` still counts every
+  publication, so the outlier rate and the per-outlet metrics keep their denominators.
+- **FR-A4.4 (a sample worth the corpus).** `FIT_BALANCED_CAP_MAX = 2000`: the balanced cap is
+  `min(2,000, largest outlet count)`, so an outlet below the ceiling contributes all of its window and no outlet
+  contributes more than 2,000. Supersedes §5's derived `largest ÷ outlets` cap.
+- **FR-A4.5 (a topic is smaller than it was).** `MIN_TOPIC_SIZE_WEB = 15` (was 25) — with four times the sample, a
+  cluster of 15 distinct documents is no longer the coincidence 25 was picked to exclude. Supersedes §5's row.
+- **FR-A4.6 (the G3 sample tests the topic, not its newest day).** Per topic: **2 representative** documents — the
+  members with the highest membership probability, tie-broken newest first — plus **5 random** headlines drawn from
+  the topic's whole membership across the window, stratified so that no outlet contributes a second headline before
+  every other outlet of the topic has contributed one, seeded (`COHERENCE_SEED = 42`) so the sample is reproducible;
+  no normalised title appears twice in one topic's sample. Each topic also shows its **outlet mix** (count and share
+  over its whole membership). A1's ten-headline rule for the largest topic is superseded.
+- **FR-A4.7 (the sample says what it could not compute).** A rebuilt sample (`agenda-coherence`, A1) has no vectors
+  and therefore no probabilities: it marks its headlines as newest-first, and the markdown says that representatives
+  need the fit. The pipeline never presents a newest-first list as representative.
+
+### A4.3 Acceptance tests (written before implementation)
+
+- `tests/test_agenda_cleaning.py` — entities decoded (`&nbsp;`, `&quot;`, `&#39;`, double-encoded); the trailing
+  outlet segment dropped for each separator and marker; hashtag and `1tv…` channel tags dropped; cleaning idempotent;
+  a title that is only boilerplate keeps its raw text; `build_topic_text` returns cleaned text for every strategy, so
+  keywords and embeddings see the same text; the cleaning report shows a pair only when something was removed.
+- `tests/test_agenda_dedup.py` — two publications with the same text in one outlet count as one document and share the
+  canonical topic; the same text under two outlets is not collapsed; `n_modelled` counts every publication; the
+  collapsed count is printed and in `params_json`; the fit's input holds no repeated text within an outlet.
+- `tests/test_agenda_sampler.py` — exactly 2 representatives (probability order) and 5 random picks; no duplicate
+  title; outlet strata respected before repeats; same seed ⇒ same sample; outlet mix sums to the topic's size; the
+  rebuilt-from-store sample is marked newest-first.
+- `tests/test_agenda.py` — `FIT_BALANCED_CAP_MAX` 2,000 is the cap and a small outlet contributes all its rows;
+  `MIN_TOPIC_SIZE_WEB` is 15.
+- `tests/test_agenda_cache.py` — the chunker version in the key is 2, so a vector cached under 1 is never returned.
+- `tests/test_cli.py` — `agenda-cleaning` writes the before/after file and refuses an empty window.
+
+### A4.4 What this amendment does NOT do
+
+- It does not change the model, the strategy, UMAP's components, HDBSCAN's parameters or the seed. D-055's choices
+  stand; the text they see changes.
+- It does not change `method_version`'s format (§5): a re-fit stays `webtopic-<model>-<strategy>-1`, because this is
+  the same method with a corrected input. Provenance is carried by `chunker_version` and `text_cleaning` in the run's
+  parameters.
+- It does not remove footer or "read also" boilerplate from bodies — only the named patterns. A body-level
+  boilerplate strip is a separate measurement and would need its own before/after evidence.
+- It does not re-open G3: it produces a sample for George to judge. No topic figure is published from the failed run,
+  and none from the new one until he records its verdict (FR-19).
+- It does not change the duplicate *rate* (§9, FR-10), which stays cross-outlet: collapsing is a fit-time device, not
+  a definition change.
+
+## 23. Amendment A5 (2026-12-12, George's decision) — strip the furniture the window measures
+
+Approved by George on 2026-12-12 with the verdict that produced it (D-058: G3 **not passed** on run `4b591d54…`).
+
+### A5.1 The finding
+
+The A4 refit fixed most of what A4 named: 15-16 of the 20 sampled topics were coherent (~80 % of sampled
+assignments). The defect that survived is narrower and visible in the top terms: **GPB section labels survive
+cleaning** — `მთავარი პოლიტიკა`, `მთავარი მსოფლიო` — so topics 1, 5 and 14 are 95-100 % GPB and GPB's coverage of a
+subject splits from the same subject in the other outlets (topic 14 against topic 11). Topic 12 is a condolence
+genre carrying a wrong label. A4 removed the boilerplate it *named* (title suffixes, hashtags, channel tags); a
+section label GPB prints on its own pages was never named, and a named list cannot keep up with an outlet that
+invents another one.
+
+### A5.2 The rule (FR-A5.1 … FR-A5.4)
+
+- **FR-A5.1 (measure the phrases, do not guess them).** For each outlet, consider every token n-gram of **2-4**
+  tokens present in the window's documents. A phrase is that outlet's boilerplate when it appears in at least
+  **20 %** of the outlet's documents and in at most **1 %** of *every other* outlet's
+  (`BOILERPLATE_MIN_OUTLET_SHARE`, `BOILERPLATE_MAX_OTHER_SHARE`, `BOILERPLATE_MIN_NGRAM`,
+  `BOILERPLATE_MAX_NGRAM`). Counting is exact
+  document frequency over case-folded tokens, pruned only by bounds that cannot change the answer (an n-gram is no
+  more frequent than its rarest token, and a phrase whose token is below the ceiling cannot exceed it). Nothing is
+  guessed from a phrase's shape: an outlet with no repeated phrase reports none, a phrase two outlets share is
+  vocabulary they have in common and stays, and an outlet with no documents contributes nothing. A **single token is
+  never a candidate**, however often it recurs (§A5.5): at that length the rule cannot tell furniture (`2026,`) from
+  a subject (`ხუთშაბათი`), and a date stamp is removed by its own pattern instead.
+  An outlet with fewer than **50** documents in the window (`BOILERPLATE_MIN_OUTLET_DOCUMENTS`) is **not
+  measured**: at n = 1 every word of the one article is 100 % of that outlet, so the rule would strip the article
+  itself (publika, first run). Such an outlet is listed with `measured = False`, no phrases and its text left intact,
+  and it is **not a comparator** for the other outlets — 1 % of one document is a fraction of a document, not
+  evidence that a phrase is shared vocabulary. The floor is a property of the measurement, not of the outlet: the
+  same outlet is measured in any window where it clears 50 documents.
+- **FR-A5.2 (the list goes to George first).** The phrases are written per outlet, longest first, with the evidence
+  they were selected on — documents carrying the phrase, share of the outlet, and the highest share in any other
+  outlet — into `docs/WEB-TEXT-CLEANING.md` (`gtaf agenda-cleaning`), beside A4's before/after pairs. The file is the
+  review artefact: the list is shown before it is trusted, and an outlet with no phrase is stated as such rather than
+  omitted. The list that a fit actually used is **frozen with the run** (§A5.5): written under `data/boilerplate/`
+  as `<sha256[:16]>.json` and cited by `boilerplate_file` and `boilerplate_sha256` in `runs.params_json`.
+- **FR-A5.3 (strip before embedding and before c-TF-IDF).** Each publication's text loses its **own** outlet's
+  phrases — whole tokens, case-folded, longest match first, non-overlapping — before the embedder and the c-TF-IDF
+  terms see it. The strip happens after A4's cleaning and before deduplication, so the duplicate rule
+  (FR-A4.3) is unchanged. A text that is nothing but boilerplate keeps its words: an empty document would be a claim
+  the pipeline cannot make. The run records how many texts changed (`boilerplate_texts_changed`) beside the phrase
+  count per outlet (`boilerplate_phrases`), because a rule that matched nothing must not look like a rule that worked.
+- **FR-A5.4 (the cache and the provenance see the change).** `CHUNKER_VERSION` becomes **4** and
+  `text_cleaning = "a5-v2"` (§A5.5 moved the text a second time). Every vector keyed 3 describes text this method no
+  longer reads and must not be used again. `method_version` keeps §5's format: this is the same method with a
+  corrected input.
+
+### A5.3 Acceptance tests (written before implementation)
+
+- `tests/test_agenda_boilerplate.py` — a phrase in a fifth of one outlet's documents (10 of 50) and none of another
+  is boilerplate; just under a fifth (9 of 50) is not; a single token is never a candidate even at 100 % of an
+  outlet's documents; a phrase another outlet also uses is not; an outlet with no records is not an error; an outlet
+  below the 50-document floor is listed with `measured = False`, no phrases and
+  an untouched text, and cannot veto another outlet's phrase; 2-4-token phrases are found and a five-token phrase's
+  own length-5 form is not; the list is longest first; each phrase carries its document count, outlet share and the
+  highest other share; stripping removes every occurrence and nothing else; the longest match wins; stripping is
+  case-folded; stripping can never empty the text; a text without the phrases is returned unchanged; the thresholds
+  are 20 %, 1 %, 2-4 tokens and 50 documents; a date stamp is removed in every one of the twelve months, a date
+  without a clock time stays, `უკან` alone stays and a second cleaning changes nothing; the fit hands the model the
+  stripped text and records `a5-v2`, the phrase counts, the number of changed texts and the frozen file with its
+  digest, while an under-floor outlet keeps its whole text; the frozen payload reproduces the phrases, the
+  thresholds and the window, and the same window freezes the same bytes; the review file lists each outlet's
+  phrases with their evidence, states an outlet with none, and states an outlet that was too small to measure.
+- `tests/test_agenda_cache.py` — the chunker version in the key is 4, so a vector cached under 3 is never returned.
+- `tests/test_agenda_dedup.py` — the run records `text_cleaning = "a5-v2"`.
+- `tests/test_repository.py` — the frozen list is written content-addressed, re-freezing the same bytes writes one
+  file, and the returned digest is the sha256 of exactly the file's content.
+
+### A5.4 What this amendment does NOT do
+
+- It does not change the model, the strategy, UMAP, HDBSCAN, the seed or the sample rule. A4's settings stand; the
+  text they see loses one more layer of furniture.
+- It does not replace A4's named patterns: both rules run, and the phrase measurement is what catches what no list
+  names.
+- It does not decide the D-057 comparison. A5 repeat-runs `chunk_mean + balanced` against `title_lead + balanced`
+  under identical settings and reports them side by side; the choice between them, and G3 itself, remain George's.
+- It does not publish a topic figure. FR-19 stands: nothing from run `4b591d54…` or from the A5 fits appears as a
+  finding until George records a G3 verdict.
+
+### A5.5 George's review of the phrase list (2026-12-12)
+
+The FR-A5.2 gate was exercised on the 13,105 stored publications. The list is in `docs/WEB-TEXT-CLEANING.md`; George
+answered it with four rulings, which are binding on every A5 fit:
+
+1. **Furniture is stripped.** GPB's TV-schedule blocks and its section labels (`მთავარი მსოფლიო`,
+   `მთავარი პოლიტიკა`) are approved as boilerplate, as is POSTV's tagline. The rule is unchanged; the approval is of
+   the measurement it produced.
+2. **A single token is never stripped automatically — only n-grams of two or more.** At one token the rule cannot
+   tell furniture from a subject: imedi's `2026,` and GPB's `ხუთშაბათი` clear both thresholds because they are
+   stamped on every article, but `ხუთშაბათი` is also a weekday a story can be about. `BOILERPLATE_MIN_NGRAM = 2`
+   makes one-token phrases non-candidates, and the detector's guaranteed-property test pins it.
+3. **The date stamp is removed by a pattern, not by the list** — Georgian `DD month YYYY, HH:MM`, with the leading
+   navigation word `უკან` consumed only when a stamp follows it (`DATE_STAMP_PATTERN`). A measured token only covers
+   the month a window happened to contain; the pattern works in every window. Measured before the rule was written:
+   4,546 stored bodies carry exactly this shape, all behind `უკან` and all followed by the article's first word.
+   A date without a clock time is prose and stays. Because the embedded text changes, `CHUNKER_VERSION` becomes 4
+   and `text_cleaning` becomes `"a5-v2"`.
+4. **The list is frozen per run.** The JSON the fit measured is written under `data/boilerplate/` (content-addressed,
+   `<sha256[:16]>.json`) before the run row opens, and `runs.params_json` carries `boilerplate_file` and
+   `boilerplate_sha256`; the pilot report cites both. A later window cannot move what a run says it stripped.
+
+Reproducibility is therefore a property of the artefacts, not of a re-run: the window, the thresholds, the cleaning
+version, each phrase with its evidence and the digest of the whole are all in one file whose hash is on the run.
+
+The list is regenerated (`gtaf agenda-cleaning`) under `a5-v2` before the A5 fits; step 2 of the A5 programme is the
+D-057 side-by-side under this rule, and G3 remains pending until George reads it.
+
+### A5.6 George's approval of GPB's numeric stamp (2026-12-12)
+
+A fifth ruling on the same review: GPB's byline stamp `10:51, 01.11.2026` is furniture and is removed by its own
+pattern (`NUMERIC_DATE_STAMP_PATTERN`), **anchored on the clock time and the dotted date**. Measured before the rule
+was written, read-only over the cached bodies (2026-12-12): **5,899 of GPB's 5,945** stored bodies carry the shape in
+their first 400 characters, and **no body of any other outlet carries it at all** (imedi, rustavi2, tvpirveli, postv,
+formula: 0). It is an outlet's byline, not a shared date convention.
+
+The pattern is the pair, exactly as the ruling states: a clock time alone, a dotted date alone, the date written
+before the time, and a stamp glued to a longer figure all stay. When a page carries both this stamp and the Georgian
+one, the two are cut in reading order, so the recorded list stays a transcript of the text.
+
+Because the embedded text changes, `CHUNKER_VERSION` becomes **5** and `text_cleaning` becomes `"a5-v3"`. The A5.5
+freeze still applies — each run cites the list it measured — and **this cleaning is frozen for the pilot and every
+later window**: any further change to it needs a new decision.
+
+Acceptance tests, written before the implementation (`tests/test_agenda_boilerplate.py`): the shape is removed; the
+comma spacing is free; a time alone, a dotted date alone, the reversed order and a time carrying a case suffix stay;
+a stamp glued to a longer number is not half-deleted; both stamp shapes in one text are cut in reading order; a
+second cleaning changes nothing; and the two version values move together (`text_cleaning = "a5-v3"`,
+`CHUNKER_VERSION = 5`).
+
+### A5.7 The single-outlet count and the representative sample in a rebuild (2026-12-12)
+
+D-057's count is counted over **every** topic of the run, so a rebuild that covered only the twenty sampled topics
+could not print it: the first version of the G3 file said the rebuild "cannot count" it. It can. The run's
+assignments are stored with their outlet (`publication_topics` joined to `publications`, inside the run's own window
+and method version), so `agenda-coherence` now counts the per-topic outlet mix and the single-outlet share from them
+— `outlet_dominance_from_mixes` in the domain, `stored_topic_outlets` in the repository, one shared code path with
+the fit. A rebuild therefore reports the same figure the fit would have, the per-topic "Outlet mix" line included,
+and no topic is refitted to find out.
+
+The same holds for **representativeness**. The vectors a fit computed are stored (`publication_embeddings`, A3), and
+the run names the generation it embedded with (`model_id`, `chunker_version` in `params_json`); a run that predates
+that field is resolved by the generation whose rows were written inside its own hours — and when two generations
+fall inside one run, or none does, the answer is *unknown* and every headline is marked `newest` rather than judged
+against another text rule. With the vectors, the rebuild calls `representatives_from_vectors`, the single definition
+the clustering engine delegates to (`WebTopicsEngine.representatives`), then `sampled_headlines`, the function the
+fit uses: two documents nearest each topic's centre, five drawn with seed 42, outlet-stratified. The file names the
+model and chunker version it read and how many sampled topics fell back to `newest`. A rebuild therefore prints the
+sample the fit would have printed, and G3 can be read on a run whose doc write failed.
+
+Because a fit costs hours and its document write must not undo it, `_write_coherence_sample` now renders first,
+writes `<name>.tmp` beside the destination and moves it into place with `os.replace`: a refused or interrupted write
+leaves the previous complete sample untouched. A failed write is **not** an error — the run is stored, so
+`gtaf agenda` prints the run (id included) **before** writing, reports the failure on stderr, logs
+`agenda.coherence_write_failed` with the run id, path and reason (never a caption body or a secret), and exits **0**.
+`agenda-coherence` does the same. Rebuilding later is `gtaf agenda-coherence --run <id>`.
+
+The frozen phrase list is written with `write_bytes` for the payload's own bytes: `Path.write_text` translates `\n`
+to `\r\n` on Windows, so the file no longer hashed to the `boilerplate_sha256` the run cites (A5.5).
+
+Acceptance tests, written first (`tests/test_agenda_dominance.py`, `tests/test_agenda_regen.py`,
+`tests/test_agenda_md.py`, `tests/test_agenda_embeddings.py`, `tests/test_agenda.py`, `tests/test_repository.py`): the
+mix-only form returns exactly the rows the assignment form returns; a topic with no assignments is dropped rather
+than reported at 0 %; a rebuilt sample names the dominant outlet, counts a split topic as not single-outlet, breaks an
+outlet tie by name, and fills each sampled topic's outlet mix; a rebuild with stored vectors picks the two nearest the
+centre and five seeded random headlines, marks `newest` only the topics that hold no vector and counts them, and
+equals `coherence_entries` for the same inputs; the engine returns what `representatives_from_vectors` returns; a
+run that recorded no triple is resolved from the generation written inside its hours, and two generations inside one
+run are refused rather than guessed; a refused document write keeps the previous file, logs the event and exits 0 with
+the run id already printed; and the frozen list's bytes hash to the digest the run records.
+
+
+
+
+
+
 

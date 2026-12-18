@@ -97,6 +97,45 @@ def test_doctor_json_mode(capsys) -> None:
     assert any(check["name"] == "db_write_probe" for check in payload["checks"])
 
 
+def test_agenda_shares_accepts_a_run_id(initialized_db: Path, monkeypatch, capsys) -> None:
+    """D-061: the pilot report must be able to name its run instead of reading the newest fit."""
+    seen: dict[str, object] = {}
+
+    def fake_agenda_shares(reader, repo, *, week, run_id=None):
+        seen["week"] = week
+        seen["run_id"] = run_id
+        raise LookupError("stub: no run stored")
+
+    monkeypatch.setattr(cli, "agenda_shares", fake_agenda_shares)
+    code = main(
+        [
+            "agenda-shares",
+            "--db",
+            str(initialized_db),
+            "--week",
+            "2026-11-09",
+            "--run",
+            "8585f1fb18ae44a5b64c442bdea3a0e7",
+        ]
+    )
+    assert seen["run_id"] == "8585f1fb18ae44a5b64c442bdea3a0e7"
+    assert code == EXIT_CONFIG
+    assert "stub" in capsys.readouterr().err
+
+
+def test_agenda_shares_without_run_id_reads_the_newest(initialized_db: Path, monkeypatch) -> None:
+    """The flag is optional: omitting it keeps the old behaviour (the newest stored run)."""
+    seen: dict[str, object] = {}
+
+    def fake_agenda_shares(reader, repo, *, week, run_id=None):
+        seen["run_id"] = run_id
+        raise LookupError("stub")
+
+    monkeypatch.setattr(cli, "agenda_shares", fake_agenda_shares)
+    main(["agenda-shares", "--db", str(initialized_db), "--week", "2026-11-09"])
+    assert seen["run_id"] is None
+
+
 def test_unknown_command_fails_cleanly() -> None:
     """argparse rejects an unknown command with SystemExit(2), before any work is done."""
     with pytest.raises(SystemExit):

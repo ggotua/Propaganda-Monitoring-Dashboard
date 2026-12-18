@@ -39,6 +39,7 @@ from gtaf.domain.agenda import (
     build_topic_text,
     fit_sample,
 )
+from gtaf.domain.web import PUBLICATION_ACTIVE_STATUS
 from gtaf.infrastructure.web_body_cache import WebBodyCache
 from gtaf.infrastructure.web_topics import WebTopicsEngine
 
@@ -65,9 +66,10 @@ def load_documents(start: str, end: str) -> list[TopicDocument]:
               FROM publications
              WHERE published_at IS NOT NULL
                AND CAST(published_at AS DATE) BETWEEN ? AND ?
+               AND status = ?
              ORDER BY source_id, published_at, publication_id
             """,
-            [start, end],
+            [start, end, PUBLICATION_ACTIVE_STATUS],
         ).fetchall()
     finally:
         conn.close()

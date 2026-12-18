@@ -18,6 +18,12 @@ frame at a point in time, SPEC-019 answers "which frames persist, and do they sp
 question. The output is a **Narrative Card**, one per narrative, introduced from **report 3 onwards** (reports 1
 and 2 carry no cards; report 1 is the baseline period).
 
+**The windows are fixed by D-053 (2026-12-09).** Report 1 is the **pilot month 2026-11-01 … 2026-11-30** and is the
+baseline; report 2 is **2026-12-01 … 2027-01-31** and carries the first `change versus previous period` figure;
+report 3 (2027-02-01 … 03-31) is the first report with cards. The pilot is one month and every later window is two,
+so field 9's first computation compares a two-month window against a one-month baseline — **shares are comparable,
+absolute counts are not**, and the card states the lengths of both windows it compares.
+
 A card has exactly these **nine fields**:
 
 1. name (EN/KA);
@@ -36,7 +42,8 @@ validate.
 
 ### Non-Goals
 
-- No cards in reports 1 and 2; report 1 is the baseline, not a narrative report.
+- No cards in reports 1 and 2; report 1 (the pilot month, 2026-11-01 … 2026-11-30) is the baseline, not a
+  narrative report (D-053).
 - No deductive codebook in this spec — narratives are inductively recognised first (SPEC-014), then described.
 - No narrative claim for an outlet without a recorded leaning (D-046), and no airtime claim (D-045).
 - No causal reading of a narrative's spread.
@@ -60,10 +67,12 @@ narrative; renormalise a share to 100 % without stating the excluded share (G-7)
 - **FR-3** WHEN a narrative has fewer than `min_narrative_publications` publications in the window, THE SYSTEM
   SHALL NOT emit a card for it.
 - **FR-4** THE SYSTEM SHALL compute field 9 (change) from the two most recent reporting windows as one of
-  `new / growing / stable / fading`, using the `change_threshold` on the share difference.
+  `new / growing / stable / fading`, using the `change_threshold` on the share difference, and SHALL state both
+  windows' start, end and length (D-053: the first such comparison pairs a two-month window with the one-month
+  pilot baseline).
 - **FR-5** WHEN there is no previous window (first card), THE SYSTEM SHALL label field 9 `new`.
 - **FR-6** THE SYSTEM SHALL render no cards for reports 1 and 2, and SHALL start cards at report 3 (ANALYSIS-BRIEF
-  v2.0 §6).
+  v2.0 §6); report 1 is the pilot month 2026-11-01 … 2026-11-30 (D-053).
 - **FR-7** THE SYSTEM SHALL attach the validation agreement (field 8) to every card and SHALL NOT present a card
   without it.
 

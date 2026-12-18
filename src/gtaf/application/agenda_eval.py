@@ -180,7 +180,7 @@ def strategy_outcome(
         n_modelled=len(assignments),
         n_outliers=sum(1 for a in assignments if a.topic_id == OUTLIER_TOPIC_ID),
         n_topics=len(topics),
-        median_topic_size=quantile([float(topic.n_publications) for topic in topics], 0.5),
+        median_topic_size=quantile([float(topic.n_fit_sample) for topic in topics], 0.5),
         wall_seconds=wall_seconds,
     )
 

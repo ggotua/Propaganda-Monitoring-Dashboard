@@ -78,7 +78,8 @@ never a bulk one.
 
 ## D-003: Reports are produced every two months (6 per year)
 
-Status: Accepted (2026-11-11)
+Status: Accepted (2026-11-11). **Superseded by D-053 -- first-window wording only** (2026-12-09): the two-month
+cadence above stands; which window is *first* is now the one-month pilot D-053 fixes.
 
 Context: `KICKOFF.md` Task 0 asked whether "bimonthly" meant every two months or twice
 a month. `APP-OVERVIEW.md` contains no report cadence at all — the word does not appear
@@ -2043,4 +2044,911 @@ site does not offer its readers. The GPB walk cost **6,556 requests** — 492 fe
 items each) plus an article fetch per publication for full text, counted across every resumed chunk — and reported
 `complete` with `oldest_date = 2026-09-30`. Revisit if: `witv/posts` is dropped or reshaped; or another outlet
 needs the same kind of substitution, which is its own decision, not this one applied by analogy.
+
+## D-050: George's answers to SPEC-023's five open questions; the extractor change is approved with a single-version body cache
+
+Status: Accepted (2026-12-05). Recorded by the agent at George's direction. SPEC-023 itself stays at `planning` —
+approving a spec is a separate act, and only George sets `SPEC-023.status` to `approved`.
+
+Context: SPEC-023 (§9) put five questions to George rather than deciding them in code: Rustavi 2's `robots.txt` names
+only a Googlebot group, Imedi's archive can be walked card-only or article-per-card, the Rustavi 2 low-yield defect
+needs a change to the shared body extractor, the walks could cache bodies as they store, and the 2026-10-01 window
+start may not be reachable on every outlet. The extractor question is the loaded one: `extract_body` is shared, the
+cache holds **333 bodies** written by the current rules, and `data/web-body/` carries no version of any kind
+(measured 2026-12-05), so a change made quietly would leave a corpus that cannot be told apart from itself.
+
+Decision:
+
+1. **Rustavi 2's `*/date/*` disallow is honoured anyway** (A1). Read literally under RFC 9309 no group names this
+   agent and nothing is disallowed; the project still never requests a path matching it. Reading a robots file as
+   inapplicable because a `*` group is missing is the cleverness SPEC-020 FR-5 exists to prevent.
+2. **Imedi is walked card-only** (A2): `?page=N` to ≈ page 695 (≈ 23 min at the 2 s floor) storing dated headlines,
+   with bodies arriving later through the shared `gtaf ingest-web --bodies` pass. Switching to article-per-card is an
+   Ask First boundary, not a tuning change — it multiplies the request count by ~20.
+3. **The extractor change (SPEC-023 FR-7) is approved inside SPEC-023**, with two conditions and one measurement, all
+   binding: it is implemented and tested **before** the full body pass; the 333 cached bodies are **re-fetched** with
+   the new extractor and **the extractor version is recorded per cached body**; and the **no-body rate per source is
+   measured on the same 25-article sample before and after** (Imedi 7/25, POSTV 8/25 as measured today).
+4. **Body caching inside the walks is approved** (A4): the walks write each fetched article's prose as they store it,
+   which closes the STATUS follow-up that the backfill path needs a second pass.
+5. **The window start stays 2026-10-01** (A5); an outlet that cannot reach it reports the shortfall as
+   `coverage_from`, never as an estimate.
+
+Rejected:
+- **A separate spec for the extractor change.** It is inseparable from the backfill that triggers it: the 333 bodies
+  must be re-read before the pass, so the ordering lives with the walks, in SPEC-023's required-order section. A
+  separate spec would have let the change land after the pass.
+- **Re-fetching without recording a version.** The cache would stay a mix with no way to prove it is not one.
+- **Leaving the 333 bodies on the old extractor.** Every future body figure would then rest on two extraction rules,
+  and FR-7 changes the text of every outlet sharing the teaser rule (POSTV, GPB, Formula included), not only Rustavi 2.
+- **Filling Imedi's missing October with guessed or excerpt-derived dates.** A day not seen stays absent (FR-2).
+
+Consequences: `write_once` keeps refusing to overwrite a body — the version re-fetch is the single, bounded exception,
+and it refuses any publication that has a `publication_topics` row (0 rows today, so all 333 are replaceable). No
+schema change: the version lives beside the body in the cache (FR-13), never in a table. The full body pass may not
+start until the cache is single-version, and its run reports the version distribution it read. If a fit runs before
+the re-fetch, only unfitted bodies may be re-fetched and the document must state the split rather than average two
+versions. Revisit if: a fit runs first; the extractor changes again (bump the version, repeat the FR-14 measurement);
+or Imedi's article bodies turn out to be needed per publication, which reopens A2 as its own decision.
+
+## D-051: The two Windows scheduled tasks are disabled while broadcast collection is frozen
+
+Status: Accepted (2026-12-05). Recorded by the agent at George's direction. George disabled both tasks; the agent
+verified the state (`Get-ScheduledTask` → `GTAF daily collection: Disabled`, `GTAF daily validation: Disabled`) and
+did not change any trigger, action or principal.
+
+Context: two Task Scheduler entries drove the pipeline unattended — **`GTAF daily collection`** (02:30 daily, YouTube
+broadcast captions through `scripts/run_daily_collection.ps1`) and **`GTAF daily validation`** (04:00 daily,
+`scripts/run_daily_validation.ps1`). Broadcast collection has been frozen since D-033, so the collection task cannot
+succeed: its last recorded run returned **result 1 (failure)** on 2026-12-05 08:44 — a fired-late 02:30 run, and the
+wrapper script maps the two *expected* non-zero exits (4 = database locked, 5 = YouTube-blocked) to 0, so a 1 is a
+real error rather than either of those. The 04:00 validation task's last result was 0.
+
+The second reason is contention. The database has exactly one writer and a lock collision fails loudly (exit 4, D-005).
+SPEC-023's web walks run for hours per outlet and hold that writer for the length of each bounded run; a 02:30 or 04:00
+task firing mid-walk would either fail itself or abort the walk. Two unattended jobs racing for one file is not a
+schedule, it is an intermittent failure with no owner.
+
+Decision: both tasks stay **Disabled**. Nothing is scheduled on this machine, web collection is manual (a daily web
+ingest is SPEC-024's subject, and scheduling it is that spec's separate act), and a long walk may therefore run
+unattended without a second process reaching for the database.
+
+Rejected:
+- **Keeping collection enabled and letting the lock collision sort it out.** The collision is loud by design, but it
+  would abort whichever job lost, hours into a walk, with nobody watching.
+- **Rescheduling to a quieter hour.** There is no quiet hour: a walk is 2–4 hours per outlet and the runs chain.
+- **Deleting the tasks.** They are the record of how this pipeline was driven and they carry the working action,
+  principal and log path; re-enabling is one command, recreating them is guesswork.
+
+Consequences: broadcast collection stays frozen (D-033) and its corpus does not grow; validation likewise. No scheduled
+job writes `logs/app.jsonl`, so a gap in that log is expected rather than a symptom. Revisit if broadcast collection is
+reopened: re-enable both tasks only after re-checking the YouTube block (SPEC-010) and confirming no walk is running.
+
+
+## D-052: A rate block rests the outlet for the chain session; Rustavi 2 walks at a 6 s floor
+
+Status: Accepted (2026-12-07). Recorded by the agent. The rule is entirely in code -- `application/politeness.py`,
+a cooldown marker on the backfill cursor, and `RateLimitError` raised by the fetcher. No requirement is reversed;
+this adds a politeness guard the backfill was missing.
+
+Context: on 2026-12-06 the SPEC-023 backfill walked Rustavi 2 into an HTTP 429 and kept walking into it. The walk had
+no memory of the block: each process started fresh, fetched the same page, got 429, stopped, and the next process (and
+the schedule) immediately tried the same page again. A single block never turned into a pause. The log shows the
+first 429 at **2026-12-06 20:57:35 local** and the last blocked run ending **21:57:23Z** -- about 60 consecutive runs
+across ~1 hour, each spending a request only to be refused. That is the defect: a host that asked for quiet received
+a steady drumbeat of requests instead.
+
+The immediate cost is the measured hour of wasted requests. The structural cost is the one that matters: any outlet
+can rate-limit, and none should be walked back into the wall for the length of a chain session.
+
+Decision:
+- The fetcher maps **HTTP 429 and 503** to a new `RateLimitError` (a subclass of `HttpBlockedError`) and reads
+  `Retry-After` -- delta-seconds or an HTTP-date -- into `retry_after`. A **403 stays a plain `HttpBlockedError`**: a
+  rate block and a permission block are different facts and are not conflated.
+- When a rate block ends an outlet's run, the run writes `rate_limited_at` (the run's instant) and the outlet's
+  `retry_after` onto that outlet's backfill cursor. The cooldown is `RATE_LIMIT_COOLDOWN` (6 h) measured from
+  `rate_limited_at`. Because it lives on the cursor, it survives the process: a later run reads the marker, not the
+  exception.
+- A run that starts inside the cooldown spends **zero requests** -- no listing head, no article page -- and returns
+  the resume instant. The chain skips the outlet and moves to its next step rather than resuming the wall.
+- A **clean run clears the marker**, so the outlet is walked normally next time; the cooldown is not a permanent block.
+- A per-outlet delay floor (`OUTLET_DELAY_OVERRIDES`, currently `rustavi2` at 6 s) is applied through `delay_for`,
+  which returns the larger of the caller's `--delay` and the floor. A manual delay can slow an outlet further, never
+  speed a resting one.
+- Every stop path funnels through `_Counters.record_stop`, so no branch can record a rate block without arming the
+  cooldown, and a distinct `ingest.source_rate_limited` event is logged alongside the existing `ingest.source_stopped`.
+
+Rejected:
+- **Treat 429 like 403 and just stop the walk.** That is exactly the observed defect: stopping the process does not
+  stop the next process, and the chain retries within the hour.
+- **Sleep inside the process for the cooldown.** A 6 h sleep holds the single database writer and blocks the rest of
+  the chain; the other outlets are ready to walk now.
+- **Exponential backoff on the same page.** Still spends requests against a host that asked for quiet, and still
+  cannot distinguish "slow down" (429/503) from "go away" (403).
+- **Guess a Retry-After when the header is absent.** "Never guess a classification": a 503 with no header records no
+  number and rests for the project's own floor.
+
+Consequences: a 429 or 503 now costs one refused request and then six hours of silence for that outlet, and the
+chain's remaining steps run instead of being blocked on a wall. The cooldown is per outlet, so one resting outlet does
+not stall the others. Revisit if outlets still rate-limit inside a normal session at the delay floor -- the floor or
+the cooldown length is then the lever, not the mechanism.
+
+## D-053: The first deliverable is a one-month pilot; the two-month cadence resumes after it
+
+Status: Accepted (2026-12-09). Decided by George in session. **Supersedes D-003's first-window wording only**: the
+two-month cadence, the six-reports-a-year rhythm and the M6 requirement for fixed-length comparison periods all
+stand as D-003 wrote them.
+
+Context: D-003 fixed a report every two months, and named its own cost -- "the first report's period [is] a silent
+assumption". Nobody since has said which window is the first one, so the assumption stayed silent while the corpus
+grew. It can no longer stay silent: the corpus starts 2026-10-01 and its first month is not uniform. Imedi holds
+**no publication dated 2026-10-01 ... 2026-11-03** (SPEC-022 A1 §2.1; measured 2026-12-09, its first November
+publication is 2026-11-04 11:13), and the one route that reaches into that hole is partial and decaying (SPEC-023
+§10.2: the Internet Archive's index holds ~a quarter of it, and an id listed on 2026-12-07 already answered "news
+not found" on 2026-12-09). A first window of 2026-10-01 ... 2026-11-30 would therefore lead with a month in which
+the largest pro-government outlet is silent for a reason that is ours, and every later "change versus previous
+period" figure would inherit that hole as its baseline.
+
+Decision:
+
+- The **first deliverable is a pilot report for 2026-11-01 ... 2026-11-30** -- one calendar month, all six outlets.
+- **Bimonthly reports follow from 2026-12-01 ... 2027-01-31**, then every two months (2027-02-01 ... 03-31, and so
+  on): D-003's cadence resumes at the second report.
+- **The pilot is the baseline period.** "Change versus the previous period" in every later report compares against
+  2026-11-01 ... 2026-11-30. No period before it is a baseline, and the pilot itself carries no change figures.
+- **Imedi's 2026-11-01 ... 11-03 gap is stated, never filled by estimate.** The pilot reports Imedi on 27 of the
+  30 days and names the three missing ones in its coverage block. Rows recovered later through the Internet Archive
+  carry `discovery_source = archive` and are **excluded from every pilot share** (SPEC-023 §10.2 route A, which
+  George approved for exactly this purpose on 2026-12-09).
+- **The window is a parameter.** Neither window is hardcoded: the pilot month and the two-month periods are
+  arguments to the same run, and every figure carries its window (SPEC-022 FR-6/FR-20, SPEC-019 field 9).
+- In the report series **the pilot is report 1**, which is what "the baseline period" means in SPEC-019 and in
+  ANALYSIS-BRIEF §6: reports 1 and 2 carry no narrative cards, report 2 (2026-12-01 ... 2027-01-31) is the first
+  "change versus previous period" report, and cards begin with report 3 (2027-02-01 ... 03-31).
+
+Rejected:
+
+- **First window = 2026-10-01 ... 2026-11-30** (D-003 read literally, two calendar months). Its first half is the
+  month the pipeline cannot see Imedi in, and that footnote would be carried by report 1 and by every comparison
+  measured against it.
+- **Leave the baseline implicit** ("report 1 is whatever the first report turns out to be"). The baseline is the
+  denominator of every change figure; an implicit baseline is the silent assumption D-003 already priced.
+- **Wait for October to be filled, then report two months.** The fill is partial (~a quarter, SPEC-023 §10.2.3), it
+  decays day by day, and waiting spends reachable history to protect a window shape.
+- **A separate "pilot" that is not report 1** (so numbering starts clean at 2026-12-01). It would leave the project
+  with two baselines -- the pilot's and report 1's -- and no rule for which one a change figure means.
+
+Consequences: the pilot window holds **13,072** six-outlet publications measured 2026-12-09 (12,797 with a cached
+body, 97.90 %; five of the six cover all 30 days, Imedi 27), so a one-month pilot is a smaller denominator than a
+two-month report and every share must show it. D-003's fixed-length rule applies to every comparison from report 2
+onward, where every window is two months; the **single** exception is report 2 versus the pilot, which compares a
+two-month window against a one-month baseline -- **shares are comparable, absolute counts are not**, and that
+asymmetry is stated wherever the two are placed side by side. `docs/COVERAGE-REPORT-PILOT.md` is the pilot's
+coverage evidence; the first real topic fit runs on this window once the §4.3 measurement settles `EMBED_STRATEGY`
+and `FIT_SAMPLE`. Revisit if: the audience wants the pilot repeated on a two-month window (then report 2's change
+figures would need re-basing), or if Imedi's October gap is ever filled far enough that a 2026-10-01 baseline
+becomes the better one -- that would be a new decision, not a reinterpretation of this one.
+
+## D-054: Route A fills Imedi's October gap — archive-discovered rows, marked and kept out of pilot shares
+
+Status: Accepted (2026-12-09). Decided by George in session, on the evidence recorded in SPEC-023 §10.2 (the
+amendment text was written the same day; §10.2.6 is the decision). No approved requirement is reversed: this adds a
+discovery mechanism (SPEC-023 FR-17) in front of the article-page read FR-16 already approved.
+
+Context: Imedi has **no publication dated 2026-10-01 ... 2026-11-03**. Four routes were measured (§10.2): the id
+route is **dead** — every URL shape answers HTTP 200 with a Next.js shell that carries no `<h1>`, no stamp and no
+prose, and only the exact slug serves an article; the live id walk can therefore store undated empty rows, which is
+worse than a gap (route C). The sitemap route reaches 2026-10-05 and no further, and its tail drops (route D). The
+Internet Archive's CDX index, by contrast, holds **1,298 distinct article ids / 1,547 URLs inside the hole's id band
+(476,269 … 480,815)** — about a quarter of the missing month — with those pages captured while they were live.
+
+Decision:
+
+- **Route A is the route.** The saved CDX URL list is the discovery source; each URL is fetched **at the live
+  outlet**, politely (2 s, robots honoured, D-052's 429/503 cooldown), and the page's **own** stamp and body are
+  stored through SPEC-023 FR-16.1/16.3. `web.archive.org` is never requested for a page: the Archive supplies the
+  list, not the text.
+- **Every such row is marked `discovery_source = 'archive'`** (migration 020, default `native` so no existing row
+  needs a backfill) and **excluded from every pilot share** ([D-053](#d-053-the-first-deliverable-is-a-one-month-pilot-the-two-month-cadence-resumes-after-it)):
+  the pilot's denominator stays the corpus the outlet's own mechanisms reached.
+- **An absent page is a hole, not an undated row** (FR-17.1): the A1 template check applies, and the capture
+  timestamp is never used as a publication date (FR-17.2).
+- **Five mid-band ids are replayed before the walk** (477,xxx … 480,xxx). The two October articles measured were
+  both 2026-10-05 ids — the one October day the corpus already covers — so the behaviour across the days that are
+  actually missing is still untested.
+- **Sequencing:** the SPEC-022 §4.3 measurement finishes first (it owns the machine and decides the method), then
+  this walk in four capped runs of ~400 requests, then the first topic fit on the pilot window.
+
+Rejected:
+
+- **Route B (replay through `web.archive.org`)** — the decode probe was never run (George's limit was index queries
+  only), it would make a second host the source of the text, and archive.org answers 429 to polite clients at this
+  cadence. Kept in the record as the fallback for the remainder if A's yield disappoints.
+- **Route C (synthesize URLs and walk the id space)** — measured dead: 4,416 requests for shells, and the shells
+  would store undated rows with no prose, i.e. invent a corpus.
+- **Route D alone** — it cannot reach 2026-10-01 ... 10-04 at all.
+- **Wait for a better source.** An id captured on 2026-12-07 answered "news not found" by 2026-12-09; the list is a
+  decaying asset and waiting spends it.
+
+Consequences: about a quarter of Imedi's missing month becomes dateable evidence, and it does **not** change the
+pilot's figures by construction — the pilot reports Imedi on 27 of 30 days either way (D-053). The recovered rows are
+reported beside the pilot, never inside it, which is also the honest way to present them: they are a sample of what
+the outlet published, not an equally-sampled corpus. Revisit if: route A's live yield falls below roughly half the
+list (the decay is then faster than the walk, and route B's probe becomes the next measurement), or if it recovers
+enough to justify offering George a re-based 2026-10-01 baseline — a new decision, not a reinterpretation of D-053.
+
+## D-055: The web agenda embeds whole articles and is fitted balanced — `chunk_mean` + `balanced`
+
+Status: Accepted (2026-12-09). Decided by George in session, on the §4.3 measurement that finished 2026-12-10 00:37
+(`docs/WEB-TOPIC-EVAL.md` §3–§5, `logs/web-topic-eval.md`). Settles the last two provisional values of SPEC-022 §5
+(`EMBED_STRATEGY`, `FIT_SAMPLE`), which §4.3 step 6 requires a `decisions.md` entry to fix.
+
+Context: the measurement ran once, on the widest window the corpus holds (2026-10-01 … 2026-11-30, **19,797**
+publications with a cached body, model `sentence-transformers/paraphrase-multilingual-mpnet-base-v2`). Its
+decisive input fact: the embedding window is **128 tokens** and **97.2 %** of bodies exceed it (median body 1,706
+characters), so `title_lead` truncates nearly every article to its opening few hundred characters. The strategies,
+same publications, same seed:
+
+| strategy | topics | outlier rate | median topic size | wall s |
+|---|---:|---:|---:|---:|
+| S1 `title_lead` | 123 | 42.1 % | 54 | 1,783.6 |
+| S2 `chunk_mean` | 139 | 33.6 % | 58 | 8,842.4 |
+| S3 `title_only` (control, never stored — D-042) | 110 | 42.3 % | 64 | 687.3 |
+
+`title_lead` vs `chunk_mean` assignment stability: **19.7 %**. The fit sample, measured on `title_lead` with a
+balanced cap of **692** (4,184 of 19,797 publications): pooled **123 topics / 42.1 % / median 54**, balanced **28
+topics / 27.5 % / median 66**; pooled-vs-balanced stability **18.6 %**. Per-outlet outlier rates under the two
+samples (pooled → balanced): formula 37.7 → 27.9, gpb 36.5 → 25.3, imedi 39.2 → 26.3, netgazeti 38.7 → 22.6, postv
+49.6 → 22.0, publika 0.0 → 0.0, rustavi2 40.3 → 30.8, tvpirveli 52.4 → 33.2 — a lift for every outlet, including
+the largest.
+
+Decision:
+
+- **`EMBED_STRATEGY = "chunk_mean"`.** The whole article is what the agenda clusters on; a strategy that embeds
+  only the first 128 tokens of 97 % of its inputs is measuring openings.
+- **`FIT_SAMPLE = "balanced"`.** Every outlet's per-outlet outlier rate falls and the largest outlets fall with
+  them; the cap stays derived at run time (`FIT_BALANCED_CAP = largest outlet count ÷ outlets`, SPEC-022 §5) rather
+  than being pinned to this window's 692.
+- **The combination was not measured directly.** `balanced` was measured on `title_lead`, not on `chunk_mean`; the
+  first real fit on the pilot window **is** its measurement, and it is reported as such.
+- **Pre-registered fallback.** If the first fit's overall outlier rate exceeds **27.5 %** (the `title_lead` +
+  `balanced` row), the fit is repeated as **`title_lead` + `balanced`** and both numbers are reported before
+  anything else is built on the agenda. The threshold is fixed here, before the run, so it cannot be chosen after
+  seeing the result.
+- **Both switches stay one line each** in `application/methods.py`, beside `ACTIVE_SEG_METHOD`, and the values used
+  are recorded on every run (`runs.params_json`, `method_version = webtopic-<model>-<strategy>-1`).
+
+Rejected:
+
+- **`title_lead`** — 42.1 % outliers and the best stability figure is *against* the full-text strategy (19.7 %
+  identical), so the agreement it needs to claim is not there; on 97.2 % of inputs it reads the lede.
+- **`title_only`** — the control, refused as an agenda since D-042.
+- **Waiting for a `chunk_mean` + `balanced` measurement before choosing** — the balanced comparison already took
+  the machine for its own fit, and George's rule is that the first real fit is the measurement of the pair.
+- **Choosing `pooled` because it was measured on both strategies** — pooled is 42.1 % outliers and is largely the
+  vocabulary of the largest outlet (§4.3 step 5); being *measured* is not the same as being *better*.
+
+Consequences: the first real fit (pilot window 2026-11-01 … 2026-11-30, native rows only, D-053) runs with
+`chunk_mean` + `balanced` and takes hours rather than minutes on this CPU (the measurement's `chunk_mean` fit was
+8,842 s for 19,797 publications), which is the price of embedding whole articles once per fit. Its outlier rate is
+checked against the 27.5 % fallback above; its numbers and the 20-topic G3 sample go to
+`docs/WEB-TOPIC-EVAL.md` and `docs/WEB-TOPIC-COHERENCE.md`, and **no topic figure is published while G3 is
+pending** (SPEC-022 FR-19). Revisit if: the fallback triggers, or if G3 finds the clusters are templates rather
+than subjects, in which case the text strategy is the first lever and the model second.
+
+## D-056: G3 FAIL on the pilot fit — the web topic clusters are not yet subjects
+
+Status: **Recorded by George, 2026-12-11.** The verdict on run `9997e97f…` (pilot window 2026-11-01 … 2026-11-30,
+`chunk_mean` + `balanced`, 16 topics, 10,333 assignments). This is SPEC-022 FR-18/FR-19's whole-run verdict, the
+first one recorded; it replaces the *pending* state of that run and says nothing about any later fit.
+
+Verdict: **G3 FAIL — no topic figure is published from this run.**
+
+Per topic, as George judged them from `docs/WEB-TOPIC-COHERENCE.md` (topic ids are that file's ids):
+
+- **Coherent subjects** — 2, 4, 9, 8, 7, 11, 15, 13. Together roughly **22 %** of the run's assignments.
+- **Template / mixed / incoherent** — 0 (the giant topic, mixed), 1 (a catch-all, incoherent), 3, 6, 5, 12,
+  14 (a condolence template), 10 (carries the `1tvმეცნიერება` channel tag).
+
+Diagnosed causes, in the order they cost the most:
+
+1. **The fit sample was too small for the corpus.** `balanced` capped each outlet at 692, so the clustering saw
+   2,318 publications and then assigned 10,333. Four outlets' full output had to land in clusters shaped by a
+   fifth of their vocabulary, and the largest cluster absorbed 41 % of the corpus — a catch-all is what a sample
+   that thin produces.
+2. **Outlet boilerplate was inside the text that was embedded.** Title suffixes (`| TV პირველი - …`,
+   `| Rustavi2`), hashtags and channel tags (`#1TVSPORT`, `1tvმეცნიერება…`), and undecoded HTML entities
+   (`&nbsp;`, `&quot;`) carried no subject but plenty of shared vocabulary, and the per-topic term lists show
+   them.
+3. **The G3 sampler flattered the clusters it was meant to test.** It printed the newest headlines only, so a
+   template that recurs daily (a condolence notice) looked like a subject seen three times on one day, and a
+   catch-all looked varied because its newest members differ.
+4. **Exact duplicates inside an outlet** (the same wire text republished under several ids) were fitted as
+   independent observations, inflating whichever cluster matched them — and they are one document, not several.
+
+Decision: the fit is re-run under **SPEC-022 Amendment A4** (approved by George, 2026-12-11), which cleans the
+text before embedding and c-TF-IDF, collapses exact within-outlet duplicates for the fit, raises the balanced
+cap to 2,000 per outlet with `min_topic_size` 15, and replaces the G3 sample with two representative documents
+plus five random headlines per topic and the outlet mix. G3 is then re-run on the new fit; **this verdict is not
+a statement about that fit.**
+
+Rejected:
+
+- **Publishing the eight coherent topics as the agenda** ("G3 conditional" in reverse). Fourteen of sixteen
+  judged topics fail, and the eight that pass hold 22 % of the assignments: a conditional agenda built on this
+  fit would describe a fifth of the corpus and would still be shaped by the template clusters the sampler hid.
+- **Re-labelling only** — the labels were not the defect; the clusters were.
+- **Switching the embedding model first** — the text strategy (D-055) and the sampling defects above are cheaper
+  levers and are the ones the evidence names.
+
+Consequences: FR-19 stays in force — no topic figure from run `9997e97f…` may appear as a finding in any report.
+`docs/WEB-TOPIC-COHERENCE.md` is regenerated by the A4 refit, and the new sample goes back to George for a second
+G3 verdict, recorded as its own entry. The A4 changes are method changes, so the refit's `method_version` and
+`chunker_version` differ from this run's and the two fits are never compared as if they were the same method.
+
+## D-058: G3 on the A4 refit — NOT PASSED YET, and the defect is GPB's section labels
+
+Status: **Recorded by George, 2026-12-12.** The verdict on run `4b591d54…` (window 2026-11-01 … 2026-11-30,
+`chunk_mean` + `balanced` under A4, 127 topics, 12,769 distinct documents). It replaces the *pending* state of that
+run and says nothing about any later fit.
+
+Verdict: **not passed yet.** 15-16 of the 20 sampled topics are coherent subjects — about **80 %** of sampled
+assignments, against 8 of 16 (~22 %) for the fit A4 replaced.
+
+The defect that survives: **GPB section labels survive cleaning.** `მთავარი პოლიტიკა` and `მთავარი მსოფლიო` appear
+among the top terms of topics 1, 5 and 14, which are 95-100 % GPB. The label is what the cluster matched on, so GPB's
+coverage of a subject splits away from the same subject in the other outlets — topic 14 against topic 11. Topic 12 is
+a condolence genre carrying a wrong label.
+
+Diagnosed cause: A4 removed the boilerplate it *named* (title suffixes, hashtags, channel tags, entities). GPB's
+section label is printed inside its own page text and was never named, and no hand-written list keeps up with an
+outlet that prints another one. The rule has to come from the window.
+
+Decision: the fit is re-run under **SPEC-022 Amendment A5** (approved by George, 2026-12-12), which measures
+per-outlet boilerplate from the window itself — n-grams of 1-4 tokens present in at least 20 % of one outlet's
+documents and at most 1 % of every other outlet's — strips them before embedding and c-TF-IDF, shows the list per
+outlet in `docs/WEB-TEXT-CLEANING.md` for review, and bumps `CHUNKER_VERSION` to 3 and `text_cleaning` to `a5-v1`.
+The amendment was implemented tests first.
+
+Amended the same day, after the first measurement run: an outlet with fewer than **50** documents in the window
+(`BOILERPLATE_MIN_OUTLET_DOCUMENTS`) is not measured and not used as a comparator, and its text is left intact. At
+n = 1 the rule degenerates — publika's single article made every word of it 100 % of that outlet, 1,660 "phrases"
+were listed, and stripping reduced the body to one token. The floor is a property of the measurement: an outlet
+below it is reported as *not measured* with its document count, never as *measured and clean*.
+
+Amended again after George's review of the measured list (**SPEC-022 §A5.5**): the rule considers n-grams of **2-4**
+tokens — a single token is never stripped automatically, however often it recurs — the byline date stamp
+(`უკან 11 დეკემბერი 2026, 23:09`) is removed by a pattern in every window rather than by a measured token, and the
+phrase list a fit strips is frozen under `data/boilerplate/` with its `sha256` in `runs.params_json`, so a pilot
+report cites a list no later window can move. `CHUNKER_VERSION` becomes **4** and `text_cleaning` becomes `a5-v2`.
+
+Amended a fourth time on George's approval of GPB's **numeric** stamp (**SPEC-022 §A5.6**, 2026-12-12): the shape
+`10:51, 01.11.2026` is removed by its own pattern, anchored on the clock time and the dotted date, because 5,899 of
+GPB's 5,945 cached bodies carry it and no body of any other outlet carries it at all. `CHUNKER_VERSION` becomes **5**
+and `text_cleaning` becomes `a5-v3`. This cleaning is **frozen for the pilot and every later window**; any further
+change needs a new decision.
+
+Rejected:
+
+- **Naming GPB's labels in the cleaner** — the same fix as A4 that just failed: a list of strings cannot cover an
+  outlet's whole vocabulary of furniture, and the next label is invisible until G3 catches it again.
+- **Dropping GPB's body text, or fitting GPB separately** — the comparison across outlets is the deliverable
+  (FR-1); the defect is the text, not the outlet.
+- **Accepting the fit at 80 %** — three of twenty topics are still one outlet's furniture, and the two that split a
+  shared subject (14, 11) misstate the agenda even where each half is internally coherent.
+
+Consequences: `docs/WEB-TOPIC-COHERENCE.md` is regenerated for the lower-outlier strategy and the count of topics
+that are ≥ 90 % one outlet is reported beside it, so the next G3 reads the same arithmetic as this one. FR-19 stays
+in force — no topic figure from run `4b591d54…` or from the A5 fits is published while G3 is open. The verdict on the
+A5 fit is recorded as its own entry.
+
+## D-057: The A5 side-by-side — `chunk_mean` + `balanced` keeps the lower outlier rate, and this cleaning is frozen
+
+Status: Accepted (2026-12-12). Decided by George in session on the A5 side-by-side SPEC-022 §A5.4 requires: both
+strategies re-fitted on the pilot window under the **a5-v2** cleaning, identical settings, each run citing its own
+frozen phrase list. It settles the strategy the pilot fit uses and closes D-055's pre-registered fallback.
+
+Context: A5 changed the text the model reads (§A5.5: 2–4-token measured strip, byline date stamps removed by
+pattern), so the D-055 comparison could not be assumed to survive it. Window **2026-11-01 … 2026-11-30**, native
+rows only (D-053): 13,105 stored publications, **12,829** with a cached body (97.9 %), 9,175 in the `balanced` fit
+sample, 12,829 assigned, 276 without a body left untopiced (FR-5). Model
+`sentence-transformers/paraphrase-multilingual-mpnet-base-v2`, seed unchanged, no provider (`--provider` omitted), so
+labels are NULL and the runs cost nothing.
+
+| | `chunk_mean` + `balanced` | `title_lead` + `balanced` |
+|---|---|---|
+| run | `bcf0ad950c8b4ef7be85108905fc2147` (14:15:10–15:38:21) | `dc9142f802f64bcfad374beed942d916` (15:38:22–16:10:59) |
+| topics that survived the floor | **128** | 112 |
+| outliers of 12,829 modelled | 4,248 | 4,645 |
+| outlier rate | **33.1 %** | 36.2 % |
+| texts cut at the embedding window | **0.0 %** | 64.1 % |
+| duplicate rate (FR-10) | 0.63 % | 0.63 % |
+| body coverage (floor 75 %) | 97.9 % | 97.9 % |
+| topics ≥ 90 % one outlet | **0 of 128** | **0 of 112** |
+| wall time | 83 min | 33 min |
+
+Each fit measured and stripped the list for the text **it** reads: `chunk_mean` froze
+`data/boilerplate/b5230af5e0e2fe7f.json` (sha256 `b5230af5e0e2fe7f2d50dfe962fafd1000f60a6fc6ef1559c95089d4c8970b0f`;
+gpb 433 phrases, postv 21), `title_lead` froze `data/boilerplate/15365edec5429c73.json` (sha256
+`15365edec5429c7326aff8e8e344ff46b01422655c63f3010f0bf8739b460309`; gpb 44, postv 21). The detector runs on the
+strategy's rendered text, and `title_lead` keeps only `TITLE_LEAD_CHARS` of a body, so a schedule block beyond that
+cut is never proposed as a phrase — a difference of the strategy's window, not of the rule. Both runs are `a5-v2`,
+`chunker_version` 4, and their `method_version` differs only in the strategy field.
+
+The defect D-058 diagnosed is gone under both strategies: **no topic in either fit is ≥ 90 % one outlet**, against
+three GPB-furniture topics in run `4b591d54…` under A4. The A5.5 strip and the date-stamp pattern did what the review
+asked, so the strategy choice is decided on the remaining evidence — the outlier rate and what the model is fed.
+
+Decision:
+
+- **`EMBED_STRATEGY = "chunk_mean"`, `FIT_SAMPLE = "balanced"`** — D-055 stands unchanged, now measured under the
+  cleaned text. The pilot fit runs on this pair.
+- **D-055's pre-registered fallback is closed.** It required the pair to be repeated as `title_lead` + `balanced` and
+  both numbers reported if the outlier rate exceeded 27.5 %. It is reported, at 33.1 % vs 36.2 %, and `chunk_mean`
+  keeps the lower rate: no fallback switch.
+- **The cleaning is frozen.** `a5-v3` (§A5.6, GPB's numeric stamp included) is the text of the pilot fit and every
+  later window. Any further change to the cleaning needs a new decision — a window that re-cleaned its text after
+  seeing its own topics would no longer be measuring the corpus.
+- **The single-outlet count is reported beside every coherence sample** (`SINGLE_OUTLET_SHARE = 0.90`,
+  `outlet_dominance`), counted over every topic of the run, not only the 20 sampled ones, so the next G3 reads the
+  same arithmetic that cleared the A4 defect.
+
+Rejected:
+
+- **`title_lead`** — 3.1 points more outliers, 16 fewer topics, and 64.1 % of its documents are cut to the model's
+  first 128 tokens; the fit that reads whole articles is the fit whose topics can be about the article. Its 50-minute
+  saving per fit is not a criterion on a machine that fits once per window.
+- **Choosing on stability between strategies** — the two fits partition the corpus differently by construction
+  (§4.3 step 3, D-055); agreement cannot rank two genuinely different inputs.
+- **Keeping the A4 boilerplate rule without re-measuring** — the phrases are window evidence, and a rule whose effect
+  is unseen under the new text would have left the G3 question open.
+- **Re-cleaning the text per report** — the cleaning is frozen at the fit that produced the figures; a per-report
+  clean would make two reports of one window incomparable.
+
+Consequences: the pilot fit is `chunk_mean` + `balanced`, `a5-v3`, window 2026-11-01 … 2026-11-30, no provider, and
+its cold run re-embeds every publication under `chunker_version` 5. `docs/WEB-TOPIC-COHERENCE.md` is regenerated from
+that fit with the ≥ 90 %-one-outlet count and list, and FR-19 still keeps every topic figure out of reports until
+George records G3 — his verdict is the next entry, not this one.
+
+## D-059: G3 PASS on the A5 pilot fit — the pilot's topics are subjects, with recorded limits
+
+Status: **Recorded by George, 2026-12-12.** The verdict on run `8585f1fb18ae44a5b64c442bdea3a0e7` (window
+2026-11-01 … 2026-11-30, `chunk_mean` + `balanced` under A5, `a5-v3`, chunker 5, 122 topics, 8,500 assigned
+publications). It replaces the pending state of that run and says nothing about any later fit.
+
+Verdict: **PASS.** 20 of 20 sampled topics are *coherent subject*; none is *template/mixed* and none is
+*incoherent*. No topic of the run carries 90 % or more of its publications from one outlet (0 of 122, D-057's
+count). The defect D-058 diagnosed — GPB's section labels surviving into the clusters — is gone under the measured
+per-outlet cleaning of D-057, so the pilot corpus measures subjects rather than outlets' furniture.
+
+Recorded limits, which every figure from this run must carry:
+
+- **Only the 20 largest topics were judged** — 4,102 of 8,500 assigned publications (48.3 %). The remaining 102
+  topics (4,398 assignments) were not read, and no claim is made about them.
+- **The outlier share is 33.7 %** — a third of the window's publications fall to the outlier bucket and carry no
+  topic. That is a property of the fit, not of the sample, and the hierarchy step inherits it.
+- **No label has been generated** — `label_ka` is `NULL` for all 122 topics, so every heading in the G3 file reads
+  "no label". Labels are checked separately before any report prints them (FR-16 keeps a keyword guess out of the
+  heading).
+- **The sample was rebuilt, not re-fitted** — after the fit's own document write was refused, the sample was
+  rebuilt from the stored run (`gtaf agenda-coherence --run 8585f1fb…`, SPEC-022 A5.7) with the run's own stored
+  vectors judging representatives, so it is the sample the fit would have written.
+
+Merge candidates George hands to the hierarchy step (his, not the agent's): topics **1 and 4** (the Ponichala event
+and the condolences that followed it) and topics **10 and 17** (police/crime). They are candidates for the theme
+level, not merges performed in the topics.
+
+Rejected: none — the verdict is a pass, and a conditional verdict (named topics excluded) would have required a
+topic whose figures are not published; the run has none.
+
+Consequences: FR-19 is satisfied for this run — its topic figures may be cited, each with the limits above, and
+the exclusion list is empty because the verdict is a pass and not a conditional. `docs/WEB-TOPIC-COHERENCE.md`
+prints the verdict in place of the pending notice, quoted from `G3_VERDICTS_BY_RUN_PREFIX`
+(`src/gtaf/domain/agenda.py`), so a regeneration cannot silently drop it. The next steps are DeepSeek labels for
+the 122 topics and the hierarchy merge to roughly 20-30 themes; both are proposed to George, neither is run.
+
+## D-060: labels for the pilot run, and the theme level deferred to A6
+
+Status: **Recorded by George, 2026-12-12.** Two answers about what happens between the G3 pass (D-059) and the
+pilot report.
+
+**1. Labels are produced by a new command, DeepSeek first.** `gtaf agenda-labels --run <id> [--provider
+deepseek] [--validator-provider gemini] [--relabel]` labels an already-stored run: it reads the run's own
+`web_topics` rows and stored headlines, renders the fit's own prompt (`webtopic-label-v1`), and writes
+`label_ka`/`label_en` plus the matching `publication_topics` labels through the existing gateway — `llm_calls`
+cache, budget pre-flight before the first call, and `NULL` on an unparsable reply (FR-15, FR-16). It is a
+labelling pass, not a method change: no assignment, vector or metric of the run is touched. All 122 topics of
+run `8585f1fb18ae44a5b64c442bdea3a0e7` are labelled with **DeepSeek** (deepseek-chat), the vendor SPEC-022 §10
+already names as the validator; measured cost for 122 prompts of ten terms and three headlines is
+≈ USD 0.0157, worst case under USD 0.05.
+
+**2. Cross-vendor validation is attempted once, on the 20 G3 topics.** Gemini re-labels the twenty largest
+topics (FR-17's different vendor, D-010). **No retry**: if Gemini's free-tier quota is unavailable the run
+records the agreement as `NULL` — *not measured*, never *zero* — and the check moves to a human instead.
+`docs/WEB-TOPIC-LABELS-REVIEW.md` then lists, for each of those twenty topics, the proposed `label_ka` /
+`label_en`, its top terms and its two representative headlines, with an empty verdict line (`ok` / `rename
+to: …`). **A human-validated label is what the pilot report may publish**; an unread label is not published as
+a topic's name (FR-16's rule, applied to a model that can be wrong in a fluent way).
+
+**3. The theme level (hierarchy to ~20-30 themes) is deferred until after the pilot report.** No theme level
+exists in SPEC-022; it is new scope that needs an amendment — *A6* — and three method choices that are
+George's, not the agent's: the cut (fixed `k` versus a distance threshold), whether the two known must-links
+are hard or soft, and whether a theme assignment is exclusive and whether themes are stored. Until he decides,
+the pilot reports **the 20 G3-judged topics plus an "other topics" line** and the **33.7 % outlier line**, and
+the merge candidates he noted — topics **1 + 4** (Ponichala and the condolences that followed) and **10 + 17**
+(police/crime) — stay recorded as candidates handed to A6, not merges performed.
+
+Rejected: labelling during a refit (the fit costs hours and the labels $0.016; re-fitting to get names would
+confuse a labelling change with a method change); retrying an exhausted Gemini quota (SPEC-005 FR-5: a 429 is
+not retried); publishing DeepSeek labels straight into the report (two vendors that never met, or a human who
+did, must see the name first).
+
+Consequences: the pilot run stops being "LABEL_KA NULL for all 122 topics" (D-059's third limit) and carries
+names a person has read or an agreement figure, whichever the quota allows. A6 — not this entry — authorises
+any theme level, and the 33.7 % outlier share stays visible in the pilot report either way.
+
+---
+
+## D-061: a report names its run, the validator reads JSON, and the Formula halt was not a rule change
+
+Status: **Recorded by George, 2026-12-12.** Three answers and one read-only investigation, given after the pilot run
+was labelled (D-060).
+
+**1. A share figure names the fit it came from.** `gtaf agenda-shares` gains an optional `--run <id>`; without it the
+command still reads the newest stored run, so nothing that already works changes. The pilot report must cite
+`8585f1fb18ae44a5b64c442bdea3a0e7`, and "the newest run" stops being that run the moment a later fit is stored — a
+number whose denominator is chosen by *when it was printed* is not reproducible (G-6). Selecting by id reads that
+run's own window and its own `reportable` gate, so a named run that is not stored is a config error (exit 2) rather
+than a silent fall back to a different fit. Built test-first: three use-case tests (named run, unknown id, the named
+run's window) and two CLI tests (forwarded, and the flag omitted).
+
+**2. The label validator accepts a JSON reply.** `parse_topic_label` keeps the `KA:` / `EN:` two-line format as
+primary — it is what the prompt asks for — and, when neither line is present, reads a JSON object with a string
+`label_ka` (and optional `label_en`), fences and surrounding prose tolerated. A non-string or blank `label_ka` is
+**not** coerced: the label stays `NULL`, exactly as before (FR-16, "never guess"). Reason: every Gemini reply measured
+on 2026-12-11 was `{"label_ka": …}`, so a line-only parser read all six as empty; had the sample reached ten, FR-17
+would have reported a **0 % agreement built from a parsing failure**, which is the worst kind of wrong number — a
+defensible-looking one. No new provider calls were made for this change; FR-17 stays `NULL` (six of twenty prompts
+answered, no retry, SPEC-005 FR-5) and the human review of `docs/WEB-TOPIC-LABELS-REVIEW.md` remains the gate.
+
+**3. Formula's "robots changed" was investigated read-only, and no rule had changed.** The 2026-12-11 daily run
+refused Formula and exited 1. One `robots.txt` request (the project's own `GTAF-web-monitor/1.0` User-Agent, no other
+Formula page fetched, no header or code change) returned a 156-byte file whose normalised sha256 is
+`7584eb05d61aad5429d2a06af1e9a5311a81cb1bb1728d0e6f7f39b8e07ae924` — identical to `sources.robots_hash`, i.e. the file
+we last accepted. Its rules are D-050's rules unchanged: `User-agent: *` disallows `/?m=46&kw`,
+`/index.php?m=46&kw`, `/tag`, `/news/%`, `/video/%`, plus an `Allow: /` group for `facebookexternalhit` that does not
+apply to us; `/News/<id>` and `/Category/All` are not disallowed under either reading. The refused read's body was
+never stored, so a failed read and a file that changed and reverted cannot be told apart; a failed read is the
+plausible one, because `robots_text()` maps any `FetchError` to `None` and the gate hashes that as
+`ROBOTS_ABSENT_HASH`, making **unreadable** indistinguishable from **changed**. Evidence recorded in SPEC-024's
+Implementation Status. **Nothing was changed**: whether that gate should separate the two states is George's
+decision, and the refusal stands until he makes it.
+
+**4. The judged documents stay as judged.** `docs/WEB-TOPIC-COHERENCE.md` is **not** regenerated: it is the evidence
+D-059 passed G3 on, and a later fit's sample would describe a different run. `docs/STATUS.md`'s stale SPEC-024 row
+(`planning`) is corrected to `approved` and merged, with the manual run's figures and the Formula finding.
+
+Rejected: making `--run` required (breaks the existing read of the newest run for no gain); rewriting the label
+prompt to refuse JSON (the vendor's reply format is not ours to fix, and the parse is the honest place to accept it);
+treating the Formula halt as a parser problem and retrying the robots read until it succeeds (that is a workaround for
+a refusal, and a refusal is a signal, not an error to paper over); regenerating the coherence sample to "keep it
+current" (it would silently replace judged evidence).
+
+Consequences: a report can cite its run and be reproduced; a JSON-answering validator can no longer be read as
+disagreement; and one known conflation in the daily gate is documented and waiting on George rather than being fixed
+quietly. The cost is that `agenda_shares` now has two ways to choose a run, so every caller that means "this run"
+must say so — the pilot report does.
+
+---
+
+## D-062: the pilot's twenty topic labels, the rule they follow, and where a reviewed label is stored
+
+Status: **Recorded by George, 2026-12-12.** The verdicts on the G3 sample of run
+`8585f1fb18ae44a5b64c442bdea3a0e7` — the gate D-060 §2 put before the pilot report — together with the rule a
+published label follows and the storage question the verdicts exposed.
+
+**1. The verdicts: nine accepted, eleven renamed.** All twenty verdict lines of
+`docs/WEB-TOPIC-LABELS-REVIEW.md` are now filled. Accepted as proposed: topics **2, 5, 1, 9, 10, 7, 20, 14, 35**.
+Renamed, in both languages, because `gtaf agenda-shares` prints the stored Georgian label
+(`web_topics.label_ka`) while an English heading in the pilot report needs a name reviewed just as closely:
+
+| topic | published EN | published KA |
+| --- | --- | --- |
+| 0 | Constitutional Court case against opposition parties | საკონსტიტუციო სარჩელი ოპოზიციური პარტიების წინააღმდეგ |
+| 3 | Russia–Georgia relations and the Minsk dialogue | რუსეთ-საქართველოს ურთიერთობები და დიალოგი მინსკში |
+| 4 | Condolences after the Ponichala explosion | სამძიმარი ფონიჭალის ტრაგედიის გამო |
+| 15 | Sport and national teams | სპორტი და ეროვნული ნაკრებები |
+| 6 | Georgia–Azerbaijan relations | საქართველო-აზერბაიჯანის ურთიერთობები |
+| 8 | Beşiktaş fans incident in Batumi | ბეშიქთაშის გულშემატკივრების ინციდენტი ბათუმში |
+| 17 | Arrests for fraud and theft | დაკავებები თაღლითობისა და ქურდობის ბრალდებით |
+| 12 | Metropolitan Iob and the government | მიტროპოლიტი იობი და ხელისუფლება |
+| 25 | Protests and strikes in Europe | საპროტესტო აქციები და გაფიცვები ევროპაში |
+| 11 | "USAID files" and colour-revolution allegations | „USAID-ის ფაილები“ და ფერადი რევოლუციების ბრალდებები |
+| 16 | Tsotne Ivanishvili and Hong Kong University | ცოტნე ივანიშვილი და ჰონგ-კონგის უნივერსიტეტი |
+
+The published name is the verdict's. DeepSeek's `label_ka`, `label_en` and every topic's top terms stay in the
+document unchanged: the proposal, the keywords and the verdict together are the audit trail, so a later reader can
+see which words a person replaced and why.
+
+**2. A published label describes the topic neutrally and does not adopt an outlet's framing.** The rule is George's,
+and these verdicts are its first application. Topic 11 is the case that named it: DeepSeek's "Criticism of USAID and
+color revolutions" repeats the frame of the outlets that ran the story — that the files are a criticism *of* USAID,
+and that "colour revolutions" is a fact — whereas the published name quotes the story's own artefact ("USAID files")
+and calls the revolution claim an allegation. A label names the subject a reader would find in the corpus; it does
+not take a side, and it does not borrow the vocabulary of the side that published it.
+
+**3. Validity: DeepSeek was factually wrong on 2 of the 20** — topics **8** and **17** — and that is the evidence for
+FR-16's rule, not an anecdote. Topic 8 was named "Turkey-Georgia football match in Batumi" for a Beşiktaş v Hapoel
+club fixture whose cluster is the crowd incident and the arrests after it; topic 17 was named "Organized crime and
+arrests" for single-defendant fraud and theft cases. Both names were written from the top terms without reading the
+headlines, and both read fluently — which is exactly why an LLM label is **not published unreviewed**. The
+cross-vendor agreement is still `NULL` (six of twenty prompts answered, no retry, SPEC-005 FR-5), so this
+twenty-topic review is the run's only validation. The error rate is recorded as 2/20 with both cases named, never as
+a percentage to quote on its own.
+
+**4. The reviewed labels are not in the database, and the schema does not allow them to be — proposal, awaiting
+approval.** `web_topics(run_id, topic_id, label_ka, label_en, keywords, n_publications, n_fit_sample,
+method_version)` keeps exactly one label pair per topic, and no table anywhere holds a web topic's label history
+(`information_schema` checked 2026-12-12). Writing the verdicts there would overwrite DeepSeek's proposal, which is
+the record §3 measures, so **nothing has been written**. What is proposed:
+
+- **Migration 023, append-only:** a table `web_topic_label_reviews(run_id, topic_id, reviewed_on DATE, reviewer
+  TEXT, verdict TEXT CHECK (verdict IN ('ok','renamed')), label_ka TEXT NOT NULL, label_en TEXT, review_source
+  TEXT NOT NULL, PRIMARY KEY (run_id, topic_id, reviewed_on), FOREIGN KEY (run_id, topic_id) REFERENCES
+  web_topics(run_id, topic_id))`. One row per verdict; a re-review is a new row, never an update, so an earlier
+  verdict stays readable beside the one that replaced it.
+- **Write path:** `gtaf agenda-labels review --run <id> --from docs/WEB-TOPIC-LABELS-REVIEW.md --reviewer george
+  --reviewed-on <date>` parses the document's own verdict lines — the doc is the input, so the record and the store
+  cannot disagree — and refuses a topic with no verdict, or a `rename to:` without both languages. It makes no model
+  call: a reviewed name is a person's words, copied.
+- **Read path:** `agenda_topic_labels` and `stored_web_topics` return the newest review row's labels where one
+  exists and `web_topics`' own pair otherwise, so `agenda-shares --run` and the report print the reviewed name while
+  the proposal stays where it is. Two tests carry the rule: a reviewed label wins over the proposal, and a topic with
+  no review row still prints its proposal.
+- **Until it is approved:** no migration, no column, no row, no write. `docs/WEB-TOPIC-LABELS-REVIEW.md` is the
+  record the pilot report is written from, and the printer still shows DeepSeek's name for the eleven renames.
+
+Rejected: overwriting `label_ka`/`label_en` in place (it deletes the proposal that §3 measures, and D-060 §1 made
+those columns the labeller's); keeping the verdicts in `runs.params_json` (018's own argument — a reader that parses
+JSON is a reader that will one day be skipped, and a label is read by the report); re-running the labeller with the
+human names as a prompt (that pays a model to copy a person's words, and lets it edit them); publishing the eleven
+renames while the names live only in a markdown file (the file is the record now, but a figure read from the printer
+would still say "Turkey-Georgia football match").
+
+Consequences: the twenty G3 topics have human names to publish, and the pilot report can print them from this entry
+and its document; the eleven DeepSeek names that will *not* be printed are named above, with the two factual errors
+that proved the review was worth doing. The debt is one schema change: until George approves migration 023, the
+database cannot tell a reviewed label from a proposed one, so the report's headings and the stored run disagree for
+eleven topics — visibly, here, rather than silently.
+
+## D-063: an unreadable `robots.txt` is not a changed one — four rulings, one measurement, one draft amendment
+
+Status: **Recorded by George, 2026-12-12.** Four rulings given after the 2026-12-11 run refused Formula (D-061 §3), and
+one read-only measurement he asked for in the same breath. **Nothing is implemented**: the amendment is drafted and its
+`.status` file says `draft`.
+
+**1. The four rulings, as given.**
+
+- **Unreadable is its own state.** A `robots.txt` that cannot be read (network error or 5xx) is retried **once** after
+  the politeness delay; if it is still unreadable, that outlet is **skipped for this run** and recorded as
+  `robots_unreadable` — **not** `changed`. The run's outcome is `partial`: **exit 0**, with a warning in `docs/STATUS.md`
+  and `ALERTS.md`.
+- **Three consecutive runs, same outlet, unreadable → alarm**, by FR-10's logic (marker file, `ALERTS.md` block,
+  STATUS banner, non-zero exit).
+- **4xx follows RFC 9309**: treat the file as imposing no restrictions, but **record it and raise an alert** — all six
+  outlets served a `robots.txt`, so one answering 4xx is news.
+- **A real hash change keeps today's behaviour** — block the outlet (Formula halts and asks George) — and **alarms
+  immediately** rather than waiting for a streak.
+
+**2. What that changes in the record.** "Could not read" and "changed" stop sharing one branch: the first is a skip,
+a `partial` run and a delivered warning; the second is a halt. A failed read no longer writes `absent` over a stored
+hash, so a file's later return cannot read as a second change. The per-outlet unreadable streak lives in
+`data/collection-health.json` — FR-10's own file — so no migration and no new table (SPEC-024 §1's non-goal stands).
+A `partial` run does not count as a failure and does not clear a standing alert, and a readable change on any outlet
+alarms at once while the halt stays Formula's.
+
+**3. The amendment is drafted and gated.** [`SPEC-024-A1-robots-gate.md`](../specs/SPEC-024-A1-robots-gate.md), with
+`SPEC-024-A1.status` = `draft`. It amends SPEC-024's §2 boundaries, FR-6 exit codes, FR-10 failure states and FR-10.1
+delivery, and — as implemented — the shared gate behind SPEC-020 FR-12 and every SPEC-023 walk. FR-A1.1 … FR-A1.9 are
+the rule; **seventeen tests are named (E19 … E35) and are to be written first and watched fail before any code
+exists**; the implementation plan names one new module (`application/robots_gate.py`), a typed read in
+`domain/web.py` and `infrastructure/web_fetch.py`, and the daily/health/CLI wiring. Three readings his rulings did not
+cover are listed in §A1.5 for confirmation — a 429/503 counts as `unreadable`; a 4xx alerts only when a file was
+previously held; "alarm immediately" applies to every outlet while the halt stays Formula's. Until the status file says
+`approved`: no code, no test, no request.
+
+**4. The measurement: 429 is Formula's real output, not a collection gap.** Read-only, database only, no request to
+`formulanews.ge`, window 2026-11-01 … 11-30: **432** stored publications, **432** distinct `/News/<id>` ids, min id
+**135107**, max id **135551**, span **445**, **97.08 %** of the span held. The counter advanced 15.3 ids a day and the
+record holds 14.4 a day, in near-contiguous runs — 419 of 431 consecutive pairs are adjacent ids, the median gap is one,
+the largest three, and no gap exceeds 100. Thirteen ids in the span were never published, each bracketed by two stored
+publications minutes apart. October has the same shape (465 held of a 487 span, 95.48 %). The **429** is the cached-body
+count of the same 432 rows (§1 of the coverage report): the three rows without a cached body are three individual pages
+— `News/135185`, `News/135442`, `News/135468` — not a run of them. The full table is
+[`COVERAGE-REPORT-PILOT.md` §8](../COVERAGE-REPORT-PILOT.md); the one limit it carries is that it proves `/News/<id>`
+coverage, not the absence of a page type this project never lists.
+
+Rejected: **recording an unreadable file as `unchanged` and proceeding** (it would crawl under a document we did not
+read, and "I could not read it" is not "the rules are the same"); **writing `absent` on a failed read**, which is
+today's behaviour and makes the file's return a second false change; **a schema for the streak**, when FR-10's health
+file already holds run state and the spec's non-goal forbids a new table; **alarming on the first unreadable run**,
+which George's own second ruling sets at three.
+
+Consequences: the daily job can no longer invent a rule change, and a transient failure costs one retry, one skipped
+outlet and one delivered warning instead of a halt and a human decision. The debt is the draft's approval: until
+George flips `SPEC-024-A1.status`, the false "changed" verdict stays reachable, and the 2026-12-11 Formula refusal
+stands in the record as an unreadable read reported as a change.
+
+---
+
+## D-064: the reviewed labels are stored — migration 023, the review command, and G3 printed where a verdict exists
+
+Status: **Recorded by George, 2026-12-12**, in the answers that closed D-062 §4 (storage approved as proposed),
+the stale G3 caveat in `agenda-shares` (make it conditional on the recorded verdict), and the read-only Formula
+check (reported to him; no change asked). Written down here 2026-12-13 with what shipped.
+
+**1. D-062 §4 is implemented as proposed, tests first.** `tests/test_topic_label_reviews.py` was written and seen
+to fail (`ModuleNotFoundError`) before any code existed; it now holds 22 tests over the parser, the store, the
+migration and the two command paths. Then:
+
+- **Migration `023_web_topic_label_reviews.sql`, append-only** (schema **23**): a table
+  `web_topic_label_reviews(run_id, topic_id, reviewed_on DATE, reviewer, verdict CHECK IN ('ok','renamed'),
+  label_ka NOT NULL, label_en, review_source NOT NULL)`, primary key `(run_id, topic_id, reviewed_on)`, foreign
+  key to `web_topics(run_id, topic_id)`. One row per verdict; a re-review is a new date, never an update, so the
+  verdict it replaced stays readable beside it. `web_topics` is not touched: its pair stays the labeller's
+  proposal, which is what D-062 §3 measured.
+- **Write path** `application/topic_label_review.py` + `gtaf agenda-labels review --run <id> --from <document>
+  --reviewer george --reviewed-on <date>`: the parser reads the document's own `## topic <id>` sections and
+  refuses a section with no `verdict:`, a `rename to:` without both languages, a topic reviewed twice, a topic the
+  run does not store, and an unknown run — all before the first row is written. No model is called: a reviewed
+  name is a person's words, copied. An `ok` verdict copies the document's proposal lines rather than re-typing a
+  name. Re-running the same document on the same date records nothing new and says how much was already there.
+- **Read path:** `agenda_topic_labels` and `stored_web_topics` return the newest review row's `label_ka` where one
+  exists and `web_topics.label_ka` otherwise, so `agenda-shares --run` and the coherence sample print the reviewed
+  name. Two tests carry the rule, plus one that the proposal column is unchanged afterwards.
+
+**2. The pilot's twenty verdicts are in the database.** Run `8585f1fb18ae44a5b64c442bdea3a0e7`, reviewed
+**2026-12-13** by `george`, source `docs/WEB-TOPIC-LABELS-REVIEW.md`: **20 rows — 9 `ok`, 11 `renamed`**, read off
+the document's verdict lines with no hand entry. Verified after the write, read-only: every row's `label_ka` is
+what `agenda_topic_labels` and `stored_web_topics` return (0 mismatches), every renamed row differs from the
+untouched proposal, and `docs/WEB-TOPIC-LABELS-REVIEW.md` remains the audit trail of what DeepSeek proposed and
+what the review changed. The document's own "How this file is used" section was updated to say so.
+
+**3. The stale G3 caveat is now conditional, through one shared path.** `agenda-shares` printed "G3 is pending"
+unconditionally, which was false for the pilot run since D-059. `presentation/agenda_md.g3_status_lines()` is now
+the single source of both the markdown file's G3 section and the printer: a run with a recorded verdict prints
+`G3 status: RECORDED` and the verdict verbatim, a run without one still prints `G3 status: PENDING` and the FR-19
+sentence. The pilot verdict text in `G3_VERDICTS_BY_RUN_PREFIX` was extended to carry D-059's **four** recorded
+limits explicitly (20 largest topics of 4,102/8,500 assignments; 33.7 % outliers; no label existed at verdict time,
+with D-062's review noted; rebuilt not re-fitted), because the printer now shows them to whoever reads a figure.
+This is a quote completed, not a verdict edited: the PASS, the date and the decision are D-059's.
+
+**4. The Formula measurement was reported, not acted on.** George asked for a read-only check of the 429. It is
+recorded in D-063 §4 and `COVERAGE-REPORT-PILOT.md` §8: 432 stored publications across 97.08 % of the id span, 429
+with cached bodies, three individual pages without — Formula's own output, not a collection gap. Nothing about the
+robots gate changed; `SPEC-024-A1.status` is still `draft` and awaits George.
+
+Rejected: **overwriting `web_topics.label_ka` with the verdicts** (it deletes the proposal D-062 §3 measures, and
+the two facts must stay distinguishable); **a `reviewed_on`-less key with `ON CONFLICT DO UPDATE`** (an update is
+how an earlier verdict disappears; the date in the key makes a re-review an append); **parsing the document with a
+looser fallback for a missing language** (a half verdict would publish a proposal as a review); **leaving the
+`agenda-shares` caveat hard-coded and special-casing the pilot run id in the printer** (two definitions of one
+fact, and the second would drift); **re-typing D-059's limits into the CLI string only** (the markdown file would
+then state less than the terminal about the same run).
+
+Consequences: `agenda-shares --run 8585f1fb… --week 2026-11-23` now prints the eleven reviewed names and twelve
+proposal names, and states the pilot's PASS with its four limits instead of a pending notice. The cost is one
+schema bump (23) and one command that must be run against a database the code has migrated; a later review of the
+same topics is a new row with a new date, and the readers pick the newest without any code change.
+
+
+
+---
+
+## D-065: SPEC-024 A1 is implemented — one robots.txt read, four states, and a warning instead of a false halt
+
+Status: **Approved by George** when he set `SPEC-024-A1.status` to `approved` (2026-12-13), together with the
+three readings of §A1.5 accepted as drafted. Implemented 2026-12-13, tests first.
+
+**1. The readings George kept.** (a) A **429/503 counts as `unreadable`**, not as a 4xx: allow-all on the
+strength of a rate block would read a refusal as permission, so it costs one retry and, if it persists, a skip.
+(b) A **4xx alerts only when a file was previously held**: a lost file is news, a 404 on an outlet that never had
+one is ordinary first contact — recorded, not alerted. (c) **"Alarm immediately" on a readable change applies to
+every outlet; the halt stays Formula's** — the other five honour the new file and record its hash, as before.
+
+**2. The code, in the order the spec's §A1.6 named.** `domain/web.py` gains `RobotsRead` (body, status, failure
+class) and `classify_robots_read()` — pure, four states, and a failure never yields `ROBOTS_ABSENT_HASH`.
+`BrowserFetcher.robots_read()` makes exactly one attempt and caches only an answer (a failure is not cached, so
+one timeout cannot answer every later question in the process). `application/robots_gate.py` is the single gate:
+read → one retry → classify → record, used by `ingest_source`, the daily loop and `backfill._robots_gate`. The
+retry goes through the same fetcher, so the ≥ 2 s floor applies and `BudgetedFetcher` charges it to the run's
+budget. `sources.robots_hash` is written only from a body.
+
+**3. The record.** `robots_unreadable` is its own outlet status and `partial` its own run outcome (exit 0,
+`daily_exit_code("partial", None) == 0`). FR-10's counter and `last_success_at` are untouched by a partial run,
+and a partial run clears no standing alert. The health file gains `robots_unreadable_streak`,
+`robots_unreadable_since` and `robots_no_rules_lost` — no migration, no new table (FR-A1.9). Three consecutive
+unreadable runs raise FR-10's alarm with reason `robots_unreadable_3runs` (marker, ALERTS block, banner, exit 1);
+a readable change raises `robots_changed` at once. `docs/STATUS.md` carries a `> **COLLECTION WARNING**` banner
+that is rebuilt from the record every run and removed by the first run in which the file reads.
+
+**4. Tests.** `tests/test_spec024_a1_robots_gate.py` holds E19–E35, written and watched failing (the module
+import failed on `WARNING_LINE_PREFIX`) before the code existed. One pre-existing assertion was widened because
+the approved spec extends the record: `test_fr10_health_record_holds_counters_and_instants_only` now names the
+three new keys — still counters and instants only, still no headline, body or URL.
+
+Rejected: **a second application gate for the walks** (two paths is how the record came to disagree with itself);
+**caching a failed read** (the 2026-12-11 failure would then answer every later question in the same process);
+**writing `absent` for a 4xx** (it makes the file's return a second change and halts Formula for nothing);
+**counting `robots_unreadable` as a failure or a `blocked` outlet** (it is neither a real error nor a refusal —
+FR-A1.8); **retrying a 4xx** (an answer is not a failure, and three attempts is a crawl).
+
+Consequences: the 2026-12-11 refusal can no longer be produced by an unreadable read, and a real Formula change
+still halts exactly as it did. The cost is at most six extra requests per run (6 outlets × 1 retry) against the
+budget's ~10 % headroom, and a run can now end `partial` — a state every reader of the summary and the health file
+has to know about.
+
+has to know about.
+
+---
+
+## D-066: SPEC-025's six-TV outlier share is corrected editorially from 33.7 % to 33.8 %
+
+Status: **Editorial correction by George's instruction** (2026-12-18); `SPEC-025.status` remains `approved`.
+
+**The correction.** In `docs/specs/SPEC-025-pilot-report.md`, §3 (Scope of data) and FR-10 now read **33.8 %**
+instead of 33.7 % for the share of publications not assigned to any topic over the six TV outlets. The data is
+4,319 outliers over 12,797 modelled publications, which is 33.7501 %; under the spec's own §4 display rule
+(percent, one decimal, `Decimal` half-up) that displays as 33.8 %. The 20-named-topic share (4,085 / 12,797 =
+31.9 %) is unchanged.
+
+**Why this is editorial.** FR-10 already required the outlier share to be read from the data and never
+hard-coded, and the generated draft report printed 33.8 %; only the parenthetical prose in §3 and FR-10
+disagreed with the spec's arithmetic. No requirement, threshold, assertion or acceptance criterion changed, and
+the status stays `approved`.
+
+
+---
+
+## D-067: SPEC-025's KA review is applied — KA decimal comma, reviewed strings and seven label corrections
+
+Status: **Approved by George** on 2026-12-18 in `reports/pilot-2026-11/ka-review-output.md` (§1, §2, §3.1
+and §3.4); `SPEC-025.status` remains `approved`.
+
+**The decision.** The approved KA review is applied without weakening FR-11a. The presentation layer
+formats numbers for display: `localise_number(lang, value)` changes the decimal point to a comma only
+for `ka`, so `report.ka.html` shows `33,8 %` and `<0,1 %`, while `report.en.html` and every CSV keep
+the decimal point. Domain number formatters stay language-neutral, and SVG geometry coordinates are
+never touched. The string table takes the approved KA values (placeholders unchanged), the three
+approved EN strings replace their awkward originals, and the seven `label_ka` corrections reach the DB
+only through `gtaf agenda-labels review` as new dated rows (reviewer `george`, reviewed-on
+`2026-12-18`, `label_en` unchanged).
+
+**Why presentation.** Decimal punctuation is a reading convention, not a change to the figure. A
+language-aware formatter at the edge keeps the digestible CSV values machine-readable and keeps
+`domain/pilot_report.py` free of display policy. FR-11 now records the exception explicitly.
+
+**Tests.** E11b covers the KA boundaries (`0,0 %`, `<0,1 %`, `0,1 %`, `12,3 %`) and asserts that the
+rendered KA page uses commas while the EN page and `agenda.csv` keep points. The review strings and
+label rows are checked through the existing FR-11a hash gate and the `agenda-labels review` command.
+
+Rejected: **making the domain formatter language-aware** (presentation policy would leak into
+arithmetic); **decimal commas in CSV** (breaks numeric parsing); **editing `web_topics.label_ka`
+directly** (violates D-062 §4 and D-064); **recording `ka_review.json` before the final review** (the
+hash record follows the approved text, not the draft).
+
+
+---
+
+## D-068: the repository's Low integrity label is reset to Medium
+
+Status: **Recorded by George's instruction** (2026-12-18); no code change.
+
+**The finding.** On 2026-12-18 George found an explicit **Low** integrity label on the repository root,
+inherited by `.venv\Scripts\python.exe` and all files below it. The parent folder and the `-parallel`
+worktree carried no such label; the origin is unknown.
+
+**The reset.** George reset the whole tree to **Medium** with an elevated `icacls` run on 2026-12-18.
+
+**Consequence.** Tomorrow's daily collection run should now exit `0` and update `collection-health.json`.
 

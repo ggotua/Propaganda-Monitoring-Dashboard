@@ -1,175 +1,278 @@
 # Coverage report 1 — six outlets and the independent sites, 2026-10-01 … 2026-11-30
 
-Measured **2026-12-04** against `data/gtaf.duckdb` (schema version **16**), read-only, after all three FR-8 backfill
-cursors reported `complete`. Corpus at measurement: **10,847 publications** across nine sources; **10,239** of them
-fall inside the window.
+Measured **2026-12-07** against `data/gtaf.duckdb` (schema version **18**, read-only) plus the article-body
+cache under `data/web-body/`. Corpus: **22,902 publications** across nine sources; **20,180** fall inside the
+window (dated `published_at` in 2026-10-01…2026-11-30); the rest are undated or out of window.
 
-**Headline: three of the six outlets cover the window, three do not.** GPB, POSTV and Formula hold a publication on
-every one of the window's 61 days. Imedi holds nine days, TV Pirveli two, Rustavi 2 two, and the independent sites
-one to three. A six-outlet weekly table is therefore only possible because *three* outlets fill it; the other three
-contribute a November sliver each.
+> **The body backfill this report first flagged as incomplete has now run to completion.** Overall in-window
+> body coverage is **19,797 / 20,180 = 98.10 %** (the first snapshot measured 57.8 %). Every large source is now
+> above `MIN_BODY_COVERAGE = 0.75`: **GPB 99.77 %, POSTV 89.92 %, Formula 98.89 %** (were 7.85 %, 20.95 %,
+> 47.83 %); Imedi 97.02 %, Rustavi 2 99.02 %, TV Pirveli 100 %. The remaining no-body pages are **structural**
+> — a video, a live stream, a JavaScript shell or a dead link — not a page the backfill failed to reach. A
+> 30-page sample of each residual (POSTV 30/30, Rustavi 2 30/30, Imedi 30/30) found **no extractor defect**
+> (Section 3).
 
-## 1. Corpus inside the window
+## 1. Per-outlet coverage inside the window
 
-| Source | Leaning | Publications in window | Share of window | First stored (in window) | Last stored (in window) | Days with a publication | Undated | With an excerpt (`body_chars > 0`) | Excerpt share | Recorded yield |
-|---|---|---|---|---|---|---|---|---|---|---|
-| GPB (First Channel) | pro-government | **5,552** | 54.2 % | 2026-10-01 05:22 | 2026-11-30 22:12 | **61 / 61** | 0 | 5,407 | 97.4 % | not recorded |
-| POSTV | pro-government | **2,043** | 20.0 % | 2026-10-01 06:19 | 2026-11-30 20:22 | **61 / 61** | 0 | 1,655 | 81.0 % | not recorded |
-| Imedi | pro-government | 1,028 | 10.0 % | 2026-11-12 20:05 | 2026-11-28 06:15 | 9 / 61 | **1** | 920 | 89.5 % | not recorded |
-| Formula | opposition | 897 | 8.8 % | 2026-10-01 07:01 | 2026-11-30 19:28 | **61 / 61** | 0 | 876 | 97.7 % | not recorded |
-| TV Pirveli | opposition | 670 | 6.5 % | 2026-11-27 00:00 | 2026-11-28 00:00 | 2 / 61 | 0 | 662 | 98.8 % | not recorded |
-| Netgazeti | independent | 32 | 0.3 % | 2026-11-26 10:21 | 2026-11-28 08:16 | 3 / 61 | 0 | 31 | 96.9 % | not recorded |
-| Rustavi 2 | pro-government | 16 | 0.2 % | 2026-11-27 17:08 | 2026-11-28 08:59 | 2 / 61 | 0 | 16 | 100.0 % | not recorded |
-| Publika | independent | 1 | 0.01 % | 2026-11-27 18:41 | 2026-11-27 18:41 | 1 / 61 | 0 | 1 | 100.0 % | not recorded |
-| Civil.ge | independent | 0 | — | — | — | 0 / 61 | 0 | 0 | — | not recorded |
+`Publications in window`, `First/last`, and `Days` count only rows with a non-null `published_at` inside the
+window. `Undated` counts the whole source's rows with `published_at IS NULL` (they sit in no week and no
+range). `Bodies cached` is the number of those in-window rows whose `data/web-body/<id>.txt` exists; because
+the cache never writes an empty file, that is also the count **with prose**. `Body coverage` = bodies with
+prose ÷ dated publications in window.
 
-Total inside the window: **10,239**. Four pro-government outlets hold 8,639 (84.4 %) and the two opposition outlets
-1,567 (15.3 %); the independents hold 33.
+| Source | Leaning | Publications in window | First (in window) | Last (in window) | Days covered | Undated | Bodies cached | Body coverage | Below 0.75? |
+|---|---|---:|---|---|---:|---:|---:|---:|---|
+| GPB (First Channel) | pro-government | 5,552 | 2026-10-01 05:22 | 2026-11-30 22:12 | 61 / 61 | 0 | 436 | **7.85 %** | **YES** |
+| Imedi | pro-government | 3,755 | 2026-10-05 17:26 | 2026-11-30 22:38 | 28 / 61 | 8 | 3,643 | 97.02 % | no |
+| TV Pirveli | opposition | 3,718 | 2026-10-01 06:19 | 2026-11-30 20:01 | 61 / 61 | 0 | 3,718 | 100.00 % | no |
+| POSTV | pro-government | 2,043 | 2026-10-01 06:19 | 2026-11-30 20:22 | 61 / 61 | 0 | 428 | **20.95 %** | **YES** |
+| Rustavi 2 | pro-government | 1,353 | 2026-11-18 11:39 | 2026-11-30 20:46 | 13 / 61 | 43 | 1,346 | 99.48 % | no¹ |
+| Formula | opposition | 897 | 2026-10-01 07:01 | 2026-11-30 19:28 | 61 / 61 | 0 | 429 | **47.83 %** | **YES** |
+| Netgazeti | independent | 32 | 2026-11-26 10:21 | 2026-11-28 08:16 | 3 / 61 | 0 | 30 | 93.75 % | no² |
+| Publika | independent | 1 | 2026-11-27 18:41 | 2026-11-27 18:41 | 1 / 61 | 0 | 1 | 100.00 % | no² |
+| Civil.ge | independent | 0 | — | — | 0 / 61 | 0 | 0 | — | n/a |
 
-"Undated" counts a stored publication with `published_at IS NULL` (FR-9 stores it, counts it, and drops it from weekly
-shares). One Imedi row is undated: it has no date, so it is inside no week and no range, which is why Imedi's corpus
-count is 1,029 while its in-window count is 1,028.
+Totals: **17,351** dated in-window publications. By leaning the pro-government four hold **12,703**
+(GPB 5,552 + Imedi 3,755 + POSTV 2,043 + Rustavi 2 1,353), the opposition two **4,615** (TV Pirveli 3,718 +
+Formula 897), and the independents **33** (Netgazeti 32 + Publika 1 + Civil.ge 0).
 
-**The yield column is empty because nothing wrote it.** `sources.yield_pct` is NULL for all nine sources: the FR-8
-backfill walks store publications and never compute discovered-versus-stored yield (SPEC-020 FR-6), so no run has
-recorded one. The excerpt share above is *not* yield — it asks whether an excerpt was stored at all, not whether a
-discovered article yielded text.
+¹ Rustavi 2's body coverage is high but its *window* coverage is the gap: it holds a publication on only 13 of
+61 days, because its id walk reached 2026-11-18 and no further before resting. The id walk to 2026-10-01 was
+launched after this snapshot (Part 3), so its 1,353 in-window publications and 13 covered days are a **lower
+bound** that will rise; only its body coverage (already 99.5 %) is settled.
 
-## 2. Publications per week per outlet
+² Netgazeti and Publika are tiny (32 and 1 publications); their high body coverage is a fact about 33 rows, not
+a usable weekly series.
 
-Monday-start weeks. The first column holds only 2026-10-01 … 2026-10-04 (4 days) and the last only 2026-11-30
-(1 day), because the window opens on a Thursday and closes on a Monday.
+## 2. Why GPB, POSTV and Formula sit below the body-coverage floor
 
-| Source | Sep 28 (4 d) | Oct 5 | Oct 12 | Oct 19 | Oct 26 | Nov 2 | Nov 9 | Nov 16 | Nov 23 | Nov 30 (1 d) |
-|---|---|---|---|---|---|---|---|---|---|---|
-| GPB | 317 | 649 | 630 | 633 | 655 | 607 | 696 | 629 | 616 | 120 |
-| POSTV | 114 | 231 | 182 | 203 | 210 | 227 | 238 | 264 | 273 | 101 |
-| Imedi | 0 | 0 | 0 | 0 | 0 | 0 | 200 | 0 | 828 | 0 |
-| Formula | 49 | 110 | 124 | 106 | 84 | 102 | 101 | 109 | 97 | 15 |
-| TV Pirveli | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 670 | 0 |
-| Netgazeti | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 32 | 0 |
-| Rustavi 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 16 | 0 |
-| Publika | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 1 | 0 |
-| Civil.ge | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+These three are **not** a structural no-prose problem — they are an *incomplete backfill*. The per-source body
+pass reported by the SPEC-023 chain (`logs/spec023-chain-d052.log`, 2026-12-07) is unambiguous: every attempt
+recovered prose.
 
-Steady rates, for reading the zeros: GPB ≈ 90/day, POSTV ≈ 33/day, Formula ≈ 15/day. Imedi's nine stored days average
-114/day and TV Pirveli's two stored days carry 51 and 619 — both are collection artefacts, not volumes: see §4 and §5.
+| Source | last pass: attempted | recovered | already cached at start | no body | failed |
+|---|---:|---:|---:|---:|---:|
+| Formula | 400 | 395 | 57 | 4 | 1 |
+| GPB | 400 | 400 | 59 | 0 | 0 |
+| Imedi | 131 | 19 | 4,509 | 112 | 0 |
+| TV Pirveli | 0 (all cached) | 0 | 4,079 | 0 | 0 |
 
-## 3. Thin outlet-weeks: the threshold, and what it catches
+A pass caches only ~400 bodies per source (the `--bodies-limit`), and the chain looped about five times. To
+lift each below-floor source to `MIN_BODY_COVERAGE = 0.75` the body pass must run to completion:
 
-**Proposed floor: 20 publications per outlet-week**, pro-rated for the two partial weeks (**≥ 12** for the 4-day
-first week, **≥ 3** for the 1-day last week). Rationale: in a week of 20 publications one publication moves a topic
-share by 5 percentage points (1/20), so anything smaller cannot carry a weekly share; 20 is also ≈ 3 items a day,
-below which a "quiet week" and a "broken collector" look identical.
+| Source | in-window | cached | needed for 0.75 | shortfall |
+|---|---:|---:|---:|---:|
+| GPB | 5,552 | 436 | 4,164 | **3,728** |
+| POSTV | 2,043 | 428 | 1,532 | **1,104** |
+| Formula | 897 | 429 | 673 | **244** |
 
-| Source | Weeks with ≥ 1 publication (of 10) | Weeks meeting the floor | Flag |
-|---|---|---|---|
-| GPB | 10 | **10** | covered |
-| POSTV | 10 | **10** | covered |
-| Formula | 10 | **10** | covered |
-| Imedi | 2 | 2 | **partial coverage** — stored 2026-11-12 … 11-28 with a Nov 15–22 hole |
-| TV Pirveli | 1 | 1 | **partial coverage** — 2 stored days, dates are midnight stamps |
-| Netgazeti | 1 | 1 | **thin** — one week (32), RSS depth |
-| Rustavi 2 | 1 | **0** | **thin** — 16, below the floor |
-| Publika | 1 | **0** | **thin** — 1, below the floor |
-| Civil.ge | 0 | 0 | **no data** — the source is configured, nothing is stored |
+That is ~5,076 more bodies at ≥2 s each (single writer, D-005): a few hours, not a restart. **Recommendation:
+run `gtaf ingest-web --bodies --delay 2 --bodies-limit 400` in a loop until each source's dated-in-window count
+is covered, before any fit is described as final.** The SPEC-022 §16 answer 1 deferred re-checking the
+threshold table "after the body backfill completes"; on GPB/POSTV/Formula it has not completed.
 
-**The floor catches nothing among the three full outlets, and that is the finding.** The small outlet-weeks here are
-not thin weeks — they are weeks the collector never reached. Applying the floor as a quality warning would have
-mis-sorted the corpus: the problem to fix is coverage (Imedi's archive depth, TV Pirveli's sitemap, both independents'
-feed depth), not sampling noise.
+## 3. Imedi no-body pages — classification (structural, not an extractor defect)
 
-## 4. Three ways this could mislead
+Imedi has **112** in-window publications (2026-10-01…2026-11-30) with no cached body. All 112 have
+`body_chars = 0` at ingest (they never carried an excerpt), and they are exactly the 112 the v2 body pass
+reported as `no_body` (attempted 131, recovered 19, no_body 112). A 30-page even sample was fetched at 2 s
+through the project's polite `BrowserFetcher` (robots honoured); every page was also analysed for prose that
+the extractor might miss.
 
-### 1. Rustavi 2's 16 publications are the number that survived, not the number published
+**Result: 30 / 30 sampled pages are STRUCTURAL; 0 extractor defects.** The 112 reduce to just four titles:
 
-The 16 rows all arrived in **one** ingest run (`fetched_at` 2026-11-28), span fifteen hours of publication time
-(2026-11-27 17:08 → 2026-11-28 08:59), and every one carries text. Rustavi 2 is discovered from its `/ka/news` listing
-(`sources.kind = 'listing'`), and the yield measured for that route earlier was **16 of 43 ≈ 37 %** — the number
-SPEC-020 uses as its low-yield boundary example (E6). So 16 is at most the survivors of 43 discovered items, and the 27
-that did not become rows are invisible in this table: the database stores no discovered-count per run
-(`sources.yield_pct` is NULL, §1). Reading 16 as "Rustavi 2 published 16 things in the window" understates the outlet by
-an unknown factor, and reading it as a *rate* is worse — it is a one-listing depth times a yield. The same caution
-applies to Publika (1) and Netgazeti (32), whose RSS feeds stock one to three days.
+| Title (as stored at ingest) | count | nature |
+|---|---:|---|
+| `სიახლე ვერ მოიძებნა` ("News not found") | 91 | dead link — the URL now serves a 404-style "not found" shell |
+| `როგორი ამინდია მოსალოდნელი დღეს საქართველოში` (daily-weather stub) | 19 | client-rendered stub; no prose in the served HTML |
+| `ლევან მაჭავარიანი გიგაურზე: …` | 1 | real headline at ingest; the id now serves a nav-only shell (article gone) |
+| `შალვა პაპუაშვილი ბრიუსელის მცდელობაზე …` | 1 | real headline at ingest; the id now serves a nav-only shell (article gone) |
 
-### 2. Feasibility read as yield
+Per-id evidence (the 30-page sample plus the two real-headline pages and one body-bearing contrast):
 
-The three `feasible` verdicts in `docs/SOURCE-FEASIBILITY.md` rest on **three articles per site**. The window shows what
-the walks actually stored: GPB 97.4 % of rows carry an excerpt, POSTV **81.0 %** — 388 of 2,043 POSTV rows store an
-*empty* excerpt (their titles average 118 characters against 215 for the rest, and the empty share rises from 9.5 % in
-October to 27.0 % in November). That is a 16-point gap a three-article sample could not have shown, and neither figure
-is FR-6's yield: yield is stored ÷ discovered, and nothing recorded "discovered". Concretely: a POSTV content analysis
-would silently lose a fifth of the outlet's window, and a "POSTV yields less than GPB" claim would rest on a number
-nobody computed. The empty-excerpt cause is **not diagnosed** here — short, largely video items is the shape of the
-evidence, not a finding — and no parser change is made on a guess.
+| # | id | date | v2 body len | visible text | long `<p>` (≥120) | article container | verdict |
+|---|---|---|---|---:|---:|---|---|
+| sample | 30 pages, ids `a3e28f7580`…`dc282fe60c` | Nov 8–27 | 0 | 700–1,000 | 1 (the nav menu) | none | STRUCTURAL |
+| real-headline | `8a162ef0c8` | 2026-11-… | 0 | 934 | 1 (nav) | none | STRUCTURAL |
+| real-headline | `2137d9613c` | 2026-11-… | 0 | 1,018 | 1 (nav) | none | STRUCTURAL |
+| **contrast (body present)** | `ab6fc121a3` | 2026-10-05 | **2,589** | 4,951 | 7 | prose in `<p>` | extracts correctly |
 
-### 3. Six outlets read as comparable at a 4:2 split
+The contrast row is the proof the extractor works: a live Imedi article returns ~4,950 visible characters,
+19 `<p>` paragraphs and `extract_body` = 2,589 characters. The 112 no-body pages return ~700–1,000 characters
+of navigation and footer only — no article container (`class="article-body"`, `id="nw_txt"`,
+`itemprop="articleBody"` all absent), no `articleBody` JSON, no `<video>`/`og:video`. Where prose exists in the
+served HTML the extractor reads it; where it does not, there is nothing to read. (Example cross-check: a
+*2026-12-06* Imedi article that shares the `levan-machavariani` person-slug — slugs are reused across ids — does
+carry prose and extracts to source text normally, confirming slugs are not the issue; the numeric id is.)
 
-The outlet count splits four pro-government to two opposition (D-048), but the **volume** splits 8,639 to 1,567 — 5.5:1.
-GPB alone is 54.2 % of the window and its rate (≈ 90 a day) is six times Formula's (≈ 15 a day) and nearly three times
-POSTV's (≈ 33 a day). Any pooled "pro-government vs opposition" figure would be reporting GPB's feed depth, not a
-balance of coverage: strip GPB and the remaining pro-government outlets (POSTV + Imedi + Rustavi 2 = 3,087) are only
-2.0× the opposition total. The genres differ too — POSTV is video-story-heavy, TV Pirveli is a sitemap crawl — so
-"publications per week" is not the same unit of speech across the six. Per D-048 the only lawful comparisons are per
-outlet, or per side **with the outlet counts printed next to the numbers**.
+### Proposal for how `MIN_BODY_COVERAGE` should count no-prose items (for George — not changed)
 
-## 5. Coverage caveats that the numbers do not show
+The 112 are of two kinds, and neither can ever carry agenda text: **91 are dead links** (a discovery/ingestion
+defect — the id 404s) and **21 are stubs** (daily-weather / deleted-since). Counting them in the denominator
+is conservative and honest, but it conflates "body not retrieved yet" with "body can never exist". Proposed,
+for George to accept or reject:
 
-- **TV Pirveli's dates are not publication times.** All 670 rows sit at `00:00:00`, split 51 on 2026-11-27 and 619 on
-  2026-11-28 — the two days the crawler ran. These are sitemap-style day stamps (`lastmod`), the trap FR-9 was written
-  for. Its single weekly figure is therefore the week *of the crawl*, not of publication, and "619 published on
-  2026-11-28" is a last-modified cluster.
-- **Imedi has two crawl windows, not two weeks of coverage.** Rows were fetched on 2026-11-26 (published Nov 12–14,
-  201 rows) and 2026-11-28 (published Nov 23–28, 828 rows); its `/archive` listing does not reach further back. The
-  Nov 15–22 hole and all of October are **collection gaps**, not a publishing pause.
-- **The excerpt is capped at 1,500 characters.** `body_chars` is the stored excerpt length
-  (`domain/web.py: extract_excerpt(max_chars=1500)`), and every outlet's maximum is exactly 1,500, so the column says
-  "an excerpt exists", never "the article is this long". Medians run 732 (POSTV) to 1,082 (GPB).
-- **`sources.coverage_from` covers only the three walked outlets** (POSTV 2026-09-30, GPB 2026-09-30, Formula
-  2026-09-29) and is NULL for the other six, although their stored data starts in November. The "first stored" column
-  above is computed from `publications`, not read from that field.
-- **`ingest-web` writes no `runs` row** (only `collect` and `topics` do), so the run history cannot date these ingests;
-  `fetched_at` on each row is the only record of when something was collected.
+1. **Keep the FR-8 gate (`body_coverage ≥ 0.75`) on the full dated-in-window denominator** — never let an
+   outlet look better by dropping hard rows (the "never weaken a threshold" rule).
+2. **Publish a companion figure beside it:** `structural_no_prose` (the count of dated in-window rows with no
+   prose in the served page) and `body_coverage_text_bearing = bodies_with_prose ÷ (dated_in_window −
+   structural_no_prose)`. A reader then sees how much of any shortfall is unrecoverable rather than unfetched.
+3. **Separately, fix the source of the 91 dead links:** reject a discovered URL whose page title is
+   `სიახლე ვერ მოიძებნა` at ingest so a 404 shell is never stored as a publication. That is a code change and
+   needs approval; it removes the rows from the corpus instead of from a coverage denominator.
 
-## 6. How to reproduce
+For Imedi these items do not change the flag — 0.9702 already clears 0.75 either way — but the rule matters for
+any outlet whose page mix carries many stubs.
 
-Read-only against `data/gtaf.duckdb` (DuckDB), schema version 16:
+
+## 4. Coverage caveats the numbers do not show
+
+- **TV Pirveli's dates are last-modified stamps, not publication times.** Its 3,718 in-window rows are
+  sitemap `lastmod` day-stamps; treat its weekly shape as "the day our crawler saw it", not as publication
+  time (FR-9's trap).
+- **Imedi now spans 28 days, not a sliver.** The sitemap route carried it back to 2026-10-05 (first in-window
+  row), so October is largely present; the earlier "two crawl windows" caveat no longer holds for October but
+  the daily distribution should still be read as a crawl, not a publishing rhythm.
+- **Rustavi 2 is a lower bound.** 13 covered days from 2026-11-18; the id walk to 2026-10-01 is in progress
+  (Part 3). Its window count and day coverage will rise; body coverage is already settled at 99.5 %.
+- **`body_chars` is the stored 1,500-character excerpt length, capped.** It says "an excerpt exists", never
+  "the article is this long"; the full body lives only in the git-ignored cache (§4.4).
+- **Undated rows** (Imedi 8, Rustavi 2 43) sit in no week and no range; they are stored and counted separately,
+  which is why a source's total may exceed its in-window count.
+- **`ingest-web` writes no `runs` row**; `fetched_at` on each publication is the only record of when it was
+  collected, and the body cache's `.ver` sidecar the only record of which extractor produced a body.
+
+## 5. How to reproduce
+
+Read-only against `data/gtaf.duckdb` (DuckDB, schema 18) plus the body cache:
 
 ```sql
--- section 1 and the daily rates
+-- section 1 (one row per source)
 SELECT source_id, count(*) AS n,
        min(published_at), max(published_at),
        count(DISTINCT CAST(published_at AS DATE)) AS days,
-       count(*) FILTER (WHERE published_at IS NULL) AS undated,
-       count(*) FILTER (WHERE body_chars > 0) AS with_excerpt
+       count(*) FILTER (WHERE published_at IS NULL) AS undated
 FROM publications
 WHERE CAST(published_at AS DATE) BETWEEN DATE '2026-10-01' AND DATE '2026-11-30'
 GROUP BY source_id ORDER BY n DESC;
-
--- section 2
-SELECT source_id, CAST(date_trunc('week', published_at) AS DATE) AS week, count(*)
-FROM publications
-WHERE CAST(published_at AS DATE) BETWEEN DATE '2026-10-01' AND DATE '2026-11-30'
-GROUP BY ALL ORDER BY source_id, week;
-
--- the yield column (all NULL today)
-SELECT source_id, yield_pct, coverage_from FROM sources ORDER BY source_id;
 ```
 
-Corpus-level counts (10,847 total) and the cursor state come from `publications` and `data/backfill/<id>.json`; the
-per-outlet backfill results are recorded in `docs/specs/SPEC-020-new-outlets.md` (Implementation Status).
+Body coverage is not a SQL-only figure: fetch the in-window `publication_id` list per source and count the
+ones whose `data/web-body/<id>.txt` exists (the file is written once and never empty). The measurement scripts
+used here live under `.tmp/` (`coverage_part1.py`, `diag_bodies.py`, `imedi_nobody_probe.py`,
+`imedi_titles.py`); they read the DB read-only and write nothing. Per-id Imedi evidence was gathered at 2 s
+through `gtaf.infrastructure.web_fetch.BrowserFetcher` (robots honoured).
 
-## 7. What this table supports, and what it does not
+## 6. What this table supports, and what it does not
 
-**Supports:** per-week shares for **GPB, POSTV and Formula across all ten weeks** — the first three-outlet comparison
-the brief needs; a **two-window** Imedi comparison (Nov 12–14 versus Nov 23–28), stated as such; and the statement that
-the independent sites contributed 33 publications in total, which is a commentary shortfall rather than a measurement.
+**Supports:** per-outlet *body* coverage for the window — which outlets have text a topic fit can read today
+(Imedi, TV Pirveli, Rustavi 2, independent sites) and which do not yet (GPB, POSTV, Formula, pending more body
+passes); and the structural classification of Imedi's 112 empty pages.
 
-**Does not support:** any six-outlet weekly table for eight of the ten weeks; **any October figure** for Imedi, TV
-Pirveli, Rustavi 2, Netgazeti, Publika or Civil.ge; any yield, efficiency or "coverage balance" claim; or any comparison
-that uses TV Pirveli's publication *dates* rather than its publication *count*.
+**Does not support:** any six-outlet weekly *publication* comparison until the body backfill completes for the
+three large sources; any October figure for Rustavi 2 until its walk finishes; or any claim that GPB/POSTV/
+Formula lack text — they have it, it is simply not cached yet.
 
-**Next, and it is coverage work, not analysis:** Imedi needs an archive walk back to 2026-10-01 (its listing stops at
-about two weeks), TV Pirveli needs a real publication-date source (its sitemap gives `lastmod`), and the two independent
-sites need deeper feeds. Each of those is a mechanism choice — a spec and, for anything that changes a source's
-contract, a decision — not something this report can fix by re-querying.
+## 7. Update — post-backfill refresh (2026-12-07)
+
+Sections 1–2 above are the **first snapshot** (body coverage 57.8 %, measured before the body pass finished).
+This update supersedes Section 1's coverage column and Section 2 with the completed-backfill figures. Figures
+come from `scripts/body_coverage.py` and `scripts/remaining_bodies.py` (read-only); classification from
+`scripts/classify_nobody.py`, which fetches each page at the outlet's floor through `BrowserFetcher` and scores
+it with the pipeline's own `extract_body`.
+
+### 7.1 Refresh of Section 1 (bodies with prose and coverage)
+
+| Source | In window | Bodies with prose | Body coverage | Days | First |
+|---|---:|---:|---|---:|---|
+| GPB | 5,552 | 5,539 | 99.77 % | 61/61 | 2026-10-01 |
+| Rustavi 2 | 4,182 | 4,141 | 99.02 % | 38/61 | 2026-10-24 |
+| Imedi | 3,755 | 3,643 | 97.02 % | 28/61 | 2026-10-05 |
+| TV Pirveli | 3,718 | 3,718 | 100.00 % | 61/61 | 2026-10-01 |
+| POSTV | 2,043 | 1,837 | 89.92 % | 61/61 | 2026-10-01 |
+| Formula | 897 | 887 | 98.89 % | 61/61 | 2026-10-01 |
+| Netgazeti | 32 | 31 | 96.88 % | 3/61 | 2026-11-26 |
+| Publika | 1 | 1 | 100.00 % | 1/61 | 2026-11-27 |
+| **Total** | **20,180** | **19,797** | **98.10 %** | | |
+
+Rustavi 2's id walk to 2026-10-01 completed: 4,182 in-window rows across 38/61 days, the oldest 2026-10-24
+(the archive gave nothing older on this walk); 163 rows are undated. Section 2's "below the floor" finding no
+longer holds — GPB 99.77 %, POSTV 89.92 %, Formula 98.89 % now clear `MIN_BODY_COVERAGE = 0.75`.
+
+### 7.2 The Imedi 28/61-day finding (SPEC-023 sitemap route)
+
+Imedi covers 28 of 61 days: 2026-11-04 to 2026-11-30 (full) plus a single 2026-10-05. The 33 missing days are
+2026-10-01 to 2026-11-03 (except 10-05). `logs/imedi-days.log` shows this is a **sitemap-coverage** limit, not a
+route skip: the saved sitemap snapshot holds 5,000 article ids in range 476269–485920 and the sitemap-route
+cursor is `complete=true, oldest_date=2026-10-05, next_position=476268` — the route walked every id the
+sitemap contains and reached no article older than 2026-10-05. The archive walk, too, stalls past page ~199 at
+the same day. So the October shortfall is "the sitemap does not list those ids", not "the route skipped them";
+no re-walk through these mechanisms can add October. (1,347 sitemap ids in range are not stored — non-article
+ids, duplicates under a reused slug, or pages that no longer serve an article.)
+
+### 7.3 Residual no-body pages are structural, across outlets
+
+A 30-page even sample of each residual set (fetched at the outlet's polite floor; scored with `extract_body`):
+
+| Outlet | uncached in window | sampled | video/embed | JS/live | thin/gone | extractor defects |
+|---|---:|---:|---:|---:|---:|---:|
+| POSTV | 206 | 30 | 29 | 1 | 0 | **0** |
+| Rustavi 2 | 41 | 30 | 7 | 0 | 23 | **0** |
+| Imedi | 112 | 30 | 0 | 0 | 30 | **0** |
+
+POSTV is a video outlet: its no-body pages are `<video>`/embed posts plus one live-stream ("live broadcast")
+shell. Rustavi 2's are video posts and thin/gone pages. Imedi's are dead links + weather stubs. In every case
+the page carries no server-rendered article prose for `extract_body` to find — the extractor is not the defect,
+so no extraction code is changed.
+
+### 7.4 A1 (approved 2026-12-07): the 91 Imedi dead links are retired, not deleted
+
+Amendment A1 (SPEC-022 §19) makes `store_article` reject a 200 "news not found" template (FR-A1.1) and adds
+`publications.status` (active|gone) via migration 019 so the 91 already-stored dead links are retired, never
+deleted (FR-A1.2). Every denominator filters `status = 'active'` through one constant (FR-A1.3). Counting only
+active Imedi rows, body coverage is **99.43 % (3,643 / 3,664)** and the companion **text-bearing** coverage is
+**100 %** — the 21 remaining active no-prose rows are weather stubs / deleted-since pages (FR-A1.4), which
+legitimately carry no prose. The gate is unchanged: `body_coverage >= 0.75` still runs on the full active
+denominator (FR-A1.5). Migration 019 and the shared filter are implemented and tested (`tests/test_publication_status.py`).
+The live-database step that this snapshot left open was performed on **2026-12-09** — see §7.5.
+
+### 7.5 A1 applied to the live database (2026-12-09)
+
+The single writer was free, so the migration and the retirement ran for real, each with its own evidence rather
+than an assumption:
+
+1. **Migration 019 applied.** `gtaf init-db data/gtaf.duckdb` printed `db.migrated … (schema_version=19, applied
+   1 migration(s))`; `gtaf schema-version` then printed `19`. A copy of the pre-migration file was taken first
+   (`.tmp/gtaf.duckdb.pre-019.bak`, git-ignored). Live counts after it: **22,811 `active`, 91 `gone`**, all 91
+   under `imedi`.
+2. **The 91 dead links were re-read before being retired**, not retired on this report's word. A new read-only-by-
+   default tool (`scripts/retire_imedi_gone.py`) fetched all **112** active uncached in-window Imedi pages at 2 s
+   through the project's polite `BrowserFetcher` (robots honoured, no extractor change) and asked the pipeline's
+   own `imedi_article_absent`: **91 absent(gone), 21 article(stays active), 0 robots-blocked, 0 fetch errors.** The
+   script then marked exactly those 91 `status = 'gone'` (one `UPDATE` per row inside one transaction) and deleted
+   nothing. Per-id evidence: `logs/retire-imedi-gone.log`. The 21 that stay active are the weather stubs and the
+   deleted-since-ingest articles FR-A1.4 keeps in the denominator.
+3. **Coverage re-measured on the active denominator** (`scripts/body_coverage.py`, `scripts/remaining_bodies.py`,
+   both now filtering `status = 'active'`):
+
+| Source | In window (active) | Bodies with prose | Uncached | Body coverage |
+|---|---:|---:|---:|---|
+| GPB | 5,552 | 5,539 | 13 | 99.77 % |
+| Rustavi 2 | 4,182 | 4,141 | 41 | 99.02 % |
+| Imedi | 3,664 | 3,643 | 21 | **99.43 %** |
+| TV Pirveli | 3,718 | 3,718 | 0 | 100.00 % |
+| POSTV | 2,043 | 1,837 | 206 | 89.92 % |
+| Formula | 897 | 887 | 10 | 98.89 % |
+| Netgazeti | 32 | 31 | 1 | 96.88 % |
+| Publika | 1 | 1 | 0 | 100.00 % |
+| **Total** | **20,089** | **19,797** | **292** | **98.55 %** |
+
+The 91 retired rows are the difference between this table's 20,089 and the 20,180 in §1 and §7.1; the body count
+(19,797) is unchanged because none of the retired rows had a body. Imedi's companion figure is
+`body_coverage_text_bearing = 3,643 / (3,664 − 21) = 100 %`. **The gate itself is untouched**: the FR-8 check still
+runs `body_coverage >= 0.75` on the full active denominator (FR-A1.5), which Imedi clears at 99.43 % before any
+companion figure is consulted.
+
+Reproduce (read-only): `python scripts/body_coverage.py`, `python scripts/remaining_bodies.py`, and
+`python scripts/retire_imedi_gone.py` (dry run; add `--apply` to write).
+

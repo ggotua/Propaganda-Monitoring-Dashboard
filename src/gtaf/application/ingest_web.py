@@ -7,17 +7,22 @@ and a listing URL.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from typing import Protocol
 
+from gtaf.application.robots_gate import RobotsGateResult, run_robots_gate
 from gtaf.domain.web import (
+    DISCOVERY_SOURCE_NATIVE,
+    EXTRACTOR_VERSION,
     FEASIBILITY_INGESTIBLE,
-    ROBOTS_ABSENT_HASH,
+    ROBOTS_UNREADABLE,
     HttpBlockedError,
     RawItem,
     RequestTimeoutError,
+    RobotsRead,
     SiteDownError,
     WebFetchError,
     WebSource,
@@ -27,6 +32,7 @@ from gtaf.domain.web import (
     dedupe_key,
     extract_body,
     extract_excerpt,
+    imedi_article_absent,
     looks_like_article,
     newest_first,
     parse_article_date,
@@ -35,8 +41,8 @@ from gtaf.domain.web import (
     parse_sitemap,
     parse_sitemap_dates,
     publication_id,
-    robots_content_hash,
 )
+from gtaf.infrastructure.logging_setup import log_event
 
 # SPEC-020 Defaults: these are proposals George may change at approval, recorded here so the flag and the cap
 # are one named value rather than a magic number in the loop.
@@ -68,6 +74,10 @@ class Fetcher(Protocol):
 
     def robots_text(self, url: str) -> str | None:
         """Return the raw robots.txt body for a URL's origin, or None when absent."""
+        ...
+
+    def robots_read(self, url: str) -> RobotsRead:
+        """Read robots.txt and report which of four things happened (SPEC-024 A1 FR-A1.1)."""
         ...
 
 
@@ -103,7 +113,7 @@ class PublicationStore(Protocol):
 
 
 class PublicationUrlStore(Protocol):
-    """The slice of the store the body backfill reads (SPEC-022 §4.4)."""
+    """The slice of the store the body backfill and the version re-fetch read (SPEC-022 §4.4, SPEC-023)."""
 
     def list_publication_urls(
         self, *, source_id: str, start: date | None = None, end: date | None = None
@@ -111,9 +121,17 @@ class PublicationUrlStore(Protocol):
         """Return ``(publication_id, url, published_on)`` for a source's stored publications."""
         ...
 
+    def undated_publication_urls(self, *, source_id: str) -> tuple[tuple[str, str], ...]:
+        """Return ``(publication_id, url)`` for a source's publications that carry no date."""
+        ...
+
+    def list_publication_topics(self) -> tuple[tuple[str, int], ...]:
+        """Return ``(publication_id, topic_id)`` for every publication a fit has already assigned."""
+        ...
+
 
 class BodyCache(Protocol):
-    """The slice of the body cache the ingest and the backfill write (SPEC-022 §4.4)."""
+    """The slice of the body cache the ingest and the backfill write (SPEC-022 §4.4, SPEC-023 FR-13)."""
 
     def read(self, publication_id: str) -> str | None:
         """Return the cached body, or None when the publication was never cached."""
@@ -121,6 +139,18 @@ class BodyCache(Protocol):
 
     def write_once(self, publication_id: str, text: str) -> bool:
         """Create the body file if it does not exist; False when it was already there."""
+        ...
+
+    def replace(self, publication_id: str, text: str) -> bool:
+        """Replace an existing body — the single path FR-13.2 allows to overwrite one."""
+        ...
+
+    def is_current(self, publication_id: str) -> bool:
+        """Return True when the cached body came from the current extractor version."""
+        ...
+
+    def versions(self) -> dict[str, int]:
+        """Return how many cached bodies carry each extractor version."""
         ...
 
 
@@ -187,12 +217,20 @@ class IngestResult:
         stored: Publications written (new or updated).
         blocked_by_robots: URLs skipped because robots.txt disallowed them.
         failed: Pages that could not be fetched.
-        with_text: Publications whose body text was retrieved.
+        with_text: Publications whose body text was retrieved — a duplicate counts, since its prose is stored
+            under the URL that carried it first (FR-6).
         duplicates: Publications skipped because their body already existed under another URL.
         refused: True when the DL-3 verdict forbids ingest (FR-1).
         refused_reason: The stored verdict, when refused.
         robots_changed: True when the robots.txt hash differs from the stored one (FR-12).
         robots_action: ``halt`` for Formula (ask George), ``honour`` for every other outlet.
+        robots_state: What the read produced — ``unchanged``, ``changed``, ``no_rules`` or
+            ``unreadable`` (SPEC-024 A1, FR-A1.1).
+        robots_unreadable_reason: The failure class when the read was ``unreadable``, else None.
+        robots_status: The HTTP status the origin answered, or None.
+        robots_attempts: Reads spent on robots.txt this run (1, or 2 after one retry).
+        robots_no_rules_lost: True when the origin answered 4xx although a file's hash was held
+            (FR-A1.6 — the one 4xx case that is news).
         stopped: True when an HTTP block or timeout ended this source's run (FR-10).
         stopped_reason: The block that ended the run.
         skipped: True when the site could not be reached (FR-10).
@@ -202,6 +240,7 @@ class IngestResult:
         yield_pct: ``with_text / discovered``, or None when nothing was discovered (FR-6).
         low_yield: True when the yield is below ``min_yield_pct``.
         bodies_cached: Bodies written to the cache this run (SPEC-022 §4.4).
+        holes: Discovered cards whose page was the outlet's "not found" template (SPEC-024 FR-9).
     """
 
     source_id: str
@@ -215,6 +254,11 @@ class IngestResult:
     refused_reason: str | None = None
     robots_changed: bool = False
     robots_action: str | None = None
+    robots_state: str | None = None
+    robots_unreadable_reason: str | None = None
+    robots_status: int | None = None
+    robots_attempts: int = 0
+    robots_no_rules_lost: bool = False
     stopped: bool = False
     stopped_reason: str | None = None
     skipped: bool = False
@@ -224,6 +268,12 @@ class IngestResult:
     yield_pct: float | None = None
     low_yield: bool = False
     bodies_cached: int = 0
+    holes: int = 0
+
+    @property
+    def robots_unreadable(self) -> bool:
+        """Return True when both robots.txt reads failed and the outlet was skipped (FR-A1.2)."""
+        return self.robots_state == ROBOTS_UNREADABLE
 
 
 def backfill_dates(source: WebSource, fetcher: Fetcher, store: PublicationStore) -> int:
@@ -355,12 +405,14 @@ class StoredArticle:
         with_text: True when body text was extracted.
         duplicate: True when the article's body already exists under another URL.
         published_at: The article date — from the listing, else from the page — or None when neither gave one.
+        absent: True when the page was the outlet's "not found" template, so nothing was stored.
     """
 
     stored: int
     with_text: bool
     duplicate: bool
     published_at: datetime | None
+    absent: bool = False
 
 
 def store_article(
@@ -373,6 +425,7 @@ def store_article(
     moment: datetime,
     store: PublicationStore,
     programme: str | None = None,
+    discovery_source: str = DISCOVERY_SOURCE_NATIVE,
 ) -> StoredArticle:
     """Extract and persist one fetched article page.
 
@@ -385,6 +438,8 @@ def store_article(
         moment: Fetch timestamp written on the row.
         store: Publication persistence.
         programme: Programme label when the site exposes one.
+        discovery_source: How the URL was found — the outlet's own mechanism (``native``) or the saved
+            Internet-Archive list (``archive``, SPEC-023 FR-17). It is recorded, never inferred.
 
     Returns:
         The outcome, including the date the page supplied when the listing had none.
@@ -393,8 +448,18 @@ def store_article(
         One function because three callers now fetch an article — the nightly listing ingest, the redate repair
         and the FR-8 backfill walks — and three copies of the extract/dedupe/upsert sequence is how the excerpt
         rules end up drifting between them.
+
+        Provenance travels with the row rather than with the catalogue, because the pilot's denominators are
+        native-only (D-053) and the recovered rows are reported beside them, never inside them (D-054).
     """
+
     canonical = canonical_url(url)
+    if imedi_article_absent(page):
+        # FR-A1.1: a 200 "news not found" template is not a publication. Store nothing; the walk counts
+        # it as a hole in the id space (FR-16.2), exactly as it counts a 404 on the other id walks.
+        return StoredArticle(
+            stored=0, with_text=False, duplicate=False, published_at=published_at, absent=True
+        )
     excerpt = extract_excerpt(page)
     digest: str | None = None
     chars = 0
@@ -434,9 +499,38 @@ def store_article(
             digest,
             chars,
             moment,
+            discovery_source,
         )
     )
     return StoredArticle(created, with_text, False, published_at)
+
+
+def _with_robots(result: IngestResult, gate: RobotsGateResult) -> IngestResult:
+    """Carry the gate's robots facts onto a result that ended before the walk had finished.
+
+    Args:
+        result: The outcome as built by the caller.
+        gate: The robots gate's decision for this outlet.
+
+    Returns:
+        The result with ``robots_state``, ``robots_attempts`` and ``robots_no_rules_lost`` filled in, and
+        the change/action fields folded in when the caller left them unset.
+
+    Notes:
+        One helper rather than five copies: the five early returns exist because an outlet can stop at five
+        different points, and a robots fact that lands on only some of them is a record that disagrees with
+        itself (FR-A1.3).
+    """
+    return replace(
+        result,
+        robots_changed=result.robots_changed or gate.changed,
+        robots_action=result.robots_action or gate.action,
+        robots_state=gate.state,
+        robots_unreadable_reason=gate.outcome.failure,
+        robots_status=gate.outcome.status,
+        robots_attempts=gate.attempts,
+        robots_no_rules_lost=gate.held_file_lost,
+    )
 
 
 def ingest_source(
@@ -451,6 +545,8 @@ def ingest_source(
     end: date | None = None,
     max_pages: int = DEFAULT_MAX_PAGES,
     body_cache: BodyCache | None = None,
+    logger: logging.Logger | None = None,
+    event_prefix: str = "ingest",
 ) -> IngestResult:
     """Ingest one source.
 
@@ -465,6 +561,8 @@ def ingest_source(
         end: Last day to include.
         max_pages: Hard cap on pages fetched per source per run (FR-10).
         body_cache: Cache that keeps each retrieved article's prose (SPEC-022 §4.4); None keeps nothing.
+        logger: Structured logger; None logs nothing.
+        event_prefix: ``collect`` for the daily job, ``ingest`` for a manual ingest (FR-A1.3).
 
     Returns:
         Counts and status for the run.
@@ -490,81 +588,68 @@ def ingest_source(
 
     robots_changed = False
     robots_action: str | None = None
+    gate = run_robots_gate(source, fetcher, store, logger=logger, event_prefix=event_prefix)
+    if gate.skipped:
+        # FR-A1.2/A1.3: both reads failed, so the outlet is skipped for the rest of the run and the last
+        # readable hash stands. This is not a rule change and must never be recorded as one.
+        return IngestResult(
+            source_id=source.source_id,
+            discovered=0,
+            stored=0,
+            blocked_by_robots=0,
+            failed=0,
+            with_text=0,
+            robots_state=gate.state,
+            robots_unreadable_reason=gate.outcome.failure,
+            robots_status=gate.outcome.status,
+            robots_attempts=gate.attempts,
+        )
+    robots_changed = gate.changed
+    robots_action = gate.action
+    if robots_action == "halt":
+        # FR-12: a Formula robots change halts ingest and asks George; the new hash is not recorded yet.
+        return IngestResult(
+            source_id=source.source_id,
+            discovered=0,
+            stored=0,
+            blocked_by_robots=0,
+            failed=0,
+            with_text=0,
+            robots_changed=True,
+            robots_action="halt",
+            robots_state=gate.state,
+            robots_attempts=gate.attempts,
+        )
+
     try:
-        raw = fetcher.robots_text(source.listing_url or source.base_url)
-    except WebFetchError:
-        raw = None
-    current_hash = robots_content_hash(raw) if raw is not None else ROBOTS_ABSENT_HASH
-    if source.robots_hash is not None and source.robots_hash != current_hash:
-        robots_changed = True
-        robots_action = "halt" if source.source_id == "formula" else "honour"
-        if robots_action == "halt":
-            # FR-12: a Formula robots change halts ingest and asks George; the new hash is not recorded yet.
-            return IngestResult(
+        items = discover(source, fetcher, limit=limit, sitemap=sitemap, start=start, end=end)
+    except (HttpBlockedError, RequestTimeoutError) as exc:
+        return _with_robots(
+            IngestResult(
                 source_id=source.source_id,
                 discovered=0,
                 stored=0,
                 blocked_by_robots=0,
                 failed=0,
                 with_text=0,
-                robots_changed=True,
-                robots_action="halt",
-            )
-    store.record_source_run(source_id=source.source_id, robots_hash=current_hash)
-
-    try:
-        items = discover(source, fetcher, limit=limit, sitemap=sitemap, start=start, end=end)
-    except HttpBlockedError as exc:
-        return IngestResult(
-            source_id=source.source_id,
-            discovered=0,
-            stored=0,
-            blocked_by_robots=0,
-            failed=0,
-            with_text=0,
-            stopped=True,
-            stopped_reason=str(exc),
-            robots_changed=robots_changed,
-            robots_action=robots_action,
+                stopped=True,
+                stopped_reason=str(exc),
+            ),
+            gate,
         )
-    except RequestTimeoutError as exc:
-        return IngestResult(
-            source_id=source.source_id,
-            discovered=0,
-            stored=0,
-            blocked_by_robots=0,
-            failed=0,
-            with_text=0,
-            stopped=True,
-            stopped_reason=str(exc),
-            robots_changed=robots_changed,
-            robots_action=robots_action,
-        )
-    except SiteDownError as exc:
-        return IngestResult(
-            source_id=source.source_id,
-            discovered=0,
-            stored=0,
-            blocked_by_robots=0,
-            failed=0,
-            with_text=0,
-            skipped=True,
-            skipped_reason=str(exc),
-            robots_changed=robots_changed,
-            robots_action=robots_action,
-        )
-    except WebFetchError as exc:
-        return IngestResult(
-            source_id=source.source_id,
-            discovered=0,
-            stored=0,
-            blocked_by_robots=0,
-            failed=0,
-            with_text=0,
-            skipped=True,
-            skipped_reason=str(exc),
-            robots_changed=robots_changed,
-            robots_action=robots_action,
+    except (SiteDownError, WebFetchError) as exc:
+        return _with_robots(
+            IngestResult(
+                source_id=source.source_id,
+                discovered=0,
+                stored=0,
+                blocked_by_robots=0,
+                failed=0,
+                with_text=0,
+                skipped=True,
+                skipped_reason=str(exc),
+            ),
+            gate,
         )
 
     stored = 0
@@ -574,6 +659,7 @@ def ingest_source(
     bodies_cached = 0
     duplicates = 0
     undated = 0
+    holes = 0
     pages = 1  # the discovery request already happened
     earliest: date | None = None
     stopped = False
@@ -643,8 +729,16 @@ def ingest_source(
         )
         if outcome.duplicate:
             # Republished under a second URL: it carries the same body as the row already stored, so main's
-            # cache rule (cache what was stored) leaves it alone.
+            # cache rule (cache what was stored) leaves it alone. The prose was still retrieved, so it stays
+            # in the yield numerator — a nightly run that re-reads the same listing would otherwise compute
+            # 0 % and flag every outlet as low-yield (FR-6).
             duplicates += 1
+            with_text += 1
+            continue
+        if outcome.absent:
+            # The card pointed at the outlet's "not found" template: a hole in the id space, not a
+            # publication and not a body (SPEC-024 FR-9, E12).
+            holes += 1
             continue
         if page is not None:
             bodies_cached += _cache_body(
@@ -662,25 +756,29 @@ def ingest_source(
     yield_pct = compute_yield(len(items), with_text)
     store.record_source_run(source_id=source.source_id, coverage_from=earliest, yield_pct=yield_pct)
 
-    return IngestResult(
-        source_id=source.source_id,
-        discovered=len(items),
-        stored=stored,
-        blocked_by_robots=blocked,
-        failed=failed,
-        with_text=with_text,
-        duplicates=duplicates,
-        robots_changed=robots_changed,
-        robots_action=robots_action,
-        stopped=stopped,
-        stopped_reason=stopped_reason,
-        skipped=skipped,
-        skipped_reason=skipped_reason,
-        undated=undated,
-        earliest_date=earliest,
-        yield_pct=yield_pct,
-        low_yield=is_low_yield(yield_pct),
-        bodies_cached=bodies_cached,
+    return _with_robots(
+        IngestResult(
+            source_id=source.source_id,
+            discovered=len(items),
+            stored=stored,
+            blocked_by_robots=blocked,
+            failed=failed,
+            with_text=with_text,
+            duplicates=duplicates,
+            robots_changed=robots_changed,
+            robots_action=robots_action,
+            stopped=stopped,
+            stopped_reason=stopped_reason,
+            skipped=skipped,
+            skipped_reason=skipped_reason,
+            undated=undated,
+            earliest_date=earliest,
+            yield_pct=yield_pct,
+            low_yield=is_low_yield(yield_pct),
+            bodies_cached=bodies_cached,
+            holes=holes,
+        ),
+        gate,
     )
 
 
@@ -717,6 +815,9 @@ class BackfillResult:
         blocked: URLs robots.txt forbade.
         failed: Pages that could not be fetched.
         already_cached: Publications whose body was already in the cache.
+        stale: Cached bodies whose extractor version is not the current one (SPEC-023 FR-13).
+        mixed_versions: True when the cache holds more than one extractor version, which refuses the pass.
+        versions: The version distribution the run read, as ``{version: bodies}``.
 
     Notes:
         ``no_body`` and ``failed`` are reported separately because they mean different things: a page that
@@ -731,6 +832,9 @@ class BackfillResult:
     blocked: int
     failed: int
     already_cached: int
+    stale: int = 0
+    mixed_versions: bool = False
+    versions: dict[str, int] = field(default_factory=dict)
 
 
 def backfill_bodies(
@@ -751,7 +855,9 @@ def backfill_bodies(
         fetcher: Page fetcher, honouring robots and the caller's rate limit.
         store: Publication reads.
         cache: Body cache to fill.
-        limit: Maximum publications to consider this run.
+        limit: Maximum publications to *request* this run. Rows already in the cache do not spend the
+            limit, so a second run continues where the first stopped instead of re-reading the same
+            oldest rows and caching nothing.
         pause: Seconds to wait between requests, so a backfill is not a burst (SPEC-020 FR-5 is per source,
             and the backfill is the one operation that re-requests old pages in volume).
         start: First publication day to include.
@@ -764,8 +870,30 @@ def backfill_bodies(
         Only publications with no cached body are requested, and a disallowed URL never is. Bodies are
         write-once: a second backfill over the same corpus costs nothing and cannot change a published
         figure.
+
+        FR-13.4 gates the pass: if any cached body carries a version other than the current one, this returns
+        with ``mixed_versions=True`` and writes nothing. A corpus half-read by one extractor and half by
+        another is a corpus neither one describes, so the pass refuses rather than produces it.
     """
     import time
+
+    distribution = cache.versions()
+    stale = sum(
+        count for version, count in distribution.items() if version != str(EXTRACTOR_VERSION)
+    )
+    if stale:
+        return BackfillResult(
+            source_id=source.source_id,
+            attempted=0,
+            recovered=0,
+            no_body=0,
+            blocked=0,
+            failed=0,
+            already_cached=0,
+            stale=stale,
+            mixed_versions=True,
+            versions=distribution,
+        )
 
     rows = store.list_publication_urls(source_id=source.source_id, start=start, end=end)
     attempted = 0
@@ -776,7 +904,12 @@ def backfill_bodies(
     already_cached = 0
     requested = 0
 
-    for publication, url, _day in rows[:limit]:
+    for publication, url, _day in rows:
+        if attempted >= limit:
+            # The cap bounds requests, not rows scanned. Bounding rows (`rows[:limit]`) made every run repeat
+            # the same oldest N publications, find them cached and cache nothing, so a corpus larger than the
+            # cap could never be finished (measured 2026-12-05, before the first backfill ran).
+            break
         body = cache.read(publication)
         if body is not None:
             already_cached += 1
@@ -810,6 +943,153 @@ def backfill_bodies(
         blocked=blocked,
         failed=failed,
         already_cached=already_cached,
+        versions=distribution,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class BodyRefetchResult:
+    """Outcome of one source's extractor-version re-fetch (SPEC-023 FR-13.2).
+
+    Attributes:
+        source_id: Source processed.
+        cached: Cached bodies this source has.
+        stale: Of those, the ones whose recorded version is not the current one.
+        refetched: Bodies replaced with text from the current extractor.
+        no_body: Pages the current extractor could not read — the old body is left in place and reported.
+        blocked: URLs robots.txt forbade.
+        failed: Pages that could not be fetched.
+        refused: Bodies a fit has used (a ``publication_topics`` row), which are never replaced (FR-13.3).
+        remaining_stale: How many cached bodies are still not at the current version after this run.
+        versions: The cache's version distribution after the run, as ``{version: bodies}``.
+    """
+
+    source_id: str
+    cached: int
+    stale: int
+    refetched: int
+    no_body: int
+    blocked: int
+    failed: int
+    refused: int
+    remaining_stale: int
+    versions: dict[str, int]
+
+
+def refetch_bodies(
+    source: WebSource,
+    fetcher: Fetcher,
+    store: PublicationUrlStore,
+    cache: BodyCache,
+    *,
+    limit: int = 400,
+    pause: float = 2.0,
+    logger: logging.Logger | None = None,
+) -> BodyRefetchResult:
+    """Replace cached bodies whose extractor version is not the current one (SPEC-023 FR-13.2).
+
+    Args:
+        source: Configured source whose cached bodies are re-read.
+        fetcher: Page fetcher, honouring robots and the caller's rate limit.
+        store: Publication reads, including the ``publication_topics`` lookup FR-13.3 needs.
+        cache: Body cache to re-fetch into.
+        limit: Maximum pages to *request* this run; a body left over is reported and picked up next run.
+        pause: Seconds to wait between requests — the 2 s floor of SPEC-020 FR-5.
+        logger: Structured logger; None logs nothing.
+
+    Returns:
+        Counts for the run, and the cache's version distribution afterwards.
+
+    Notes:
+        This is the only path that overwrites a cached body, and it exists for one reason: the teaser rule of
+        FR-7 changed the text `extract_body` produces for every outlet, so leaving the 333 bodies cached on
+        2026-12-05 in place would give the corpus two extraction rules at once.
+
+        Three things it will not do. It never replaces a body that a fit has used — `publication_topics`
+        holding a row for the publication is that evidence, whatever version the body carries. It never writes
+        an empty body: a page the current extractor cannot read keeps its old text and is counted as
+        `no_body`, which leaves it stale and visible in `remaining_stale`. And it never requests a
+        robots-disallowed URL, not even to refresh text already held.
+    """
+    import time
+
+    fitted = {row[0] for row in store.list_publication_topics()}
+    rows: list[tuple[str, str]] = [
+        (publication, url)
+        for publication, url, _day in store.list_publication_urls(source_id=source.source_id)
+    ]
+    # Undated publications have no body pass of their own (`list_publication_urls` skips them), so they are
+    # added here: a stale body behind an undated row would otherwise keep the whole cache mixed for ever.
+    rows.extend(store.undated_publication_urls(source_id=source.source_id))
+
+    cached = 0
+    stale = 0
+    refetched = 0
+    no_body = 0
+    blocked = 0
+    failed = 0
+    refused = 0
+    requested = 0
+
+    for publication, url in rows:
+        if cache.read(publication) is None:
+            continue
+        cached += 1
+        if cache.is_current(publication):
+            continue
+        stale += 1
+        if requested >= limit:
+            continue  # left for the next run; it stays counted as stale
+        if publication in fitted:
+            refused += 1
+            if logger is not None:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "ingest.body_refetch_refused",
+                    source_id=source.source_id,
+                    publication_id=publication,
+                    reason="publication_topics row (a fit has used this body)",
+                )
+            continue
+        if not fetcher.allowed(url):
+            blocked += 1
+            continue
+        if requested and pause > 0:
+            time.sleep(pause)
+        requested += 1
+        try:
+            page = fetcher.get(url)
+        except WebFetchError:
+            failed += 1
+            continue
+        text = extract_body(page)
+        if not text:
+            no_body += 1
+            continue
+        if cache.replace(publication, text):
+            refetched += 1
+            if logger is not None:
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "ingest.body_refetch",
+                    source_id=source.source_id,
+                    publication_id=publication,
+                    to_version=EXTRACTOR_VERSION,
+                )
+
+    return BodyRefetchResult(
+        source_id=source.source_id,
+        cached=cached,
+        stale=stale,
+        refetched=refetched,
+        no_body=no_body,
+        blocked=blocked,
+        failed=failed,
+        refused=refused,
+        remaining_stale=stale - refetched,
+        versions=cache.versions(),
     )
 
 

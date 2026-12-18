@@ -211,6 +211,35 @@ def test_backfill_reports_the_bodies_it_could_not_recover(tmp_path: Path) -> Non
     assert cache.missing((missing,)) == (missing,)
 
 
+def test_backfill_limit_bounds_requests_not_cached_rows(tmp_path: Path) -> None:
+    """§4.4: a second run with the same limit advances, because a cached row does not spend the limit.
+
+    The first version applied `rows[:limit]` *before* consulting the cache, so every run re-read the same
+    oldest N rows, found them cached and cached nothing — a corpus larger than the limit could never be
+    backfilled, and the "resumable" claim was false.
+    """
+    urls = [f"https://imedi.ge/news/{n}" for n in range(10, 15)]
+    published = tuple(
+        (publication_id("imedi", url), url, date(2026, 11, 20 + index))
+        for index, url in enumerate(urls)
+    )
+    pages = {url: f"<html><body>{ARTICLE}</body></html>" for url in urls}
+    cache = WebBodyCache(tmp_path / "web-body")
+
+    first = backfill_bodies(
+        _source(), FakeFetcher(pages), FakeStore(published), cache, limit=2, pause=0.0
+    )
+    second = backfill_bodies(
+        _source(), FakeFetcher(pages), FakeStore(published), cache, limit=2, pause=0.0
+    )
+
+    assert first.recovered == 2
+    assert second.attempted == 2
+    assert second.recovered == 2
+    still_missing = cache.missing(tuple(publication_id("imedi", url) for url in urls))
+    assert len(still_missing) == 1
+
+
 def test_backfill_never_requests_a_disallowed_url(tmp_path: Path) -> None:
     """SPEC-020 FR-5: the backfill re-requests pages under robots.txt, one source at a time."""
 

@@ -7,16 +7,28 @@ transaction so a re-run converges instead of accumulating.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
+from array import array
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
+from pathlib import Path
 
 import duckdb
 
 from gtaf.domain.agenda import (
     AgendaRunInfo,
+    CoherenceHeadline,
+    EmbeddingKey,
     OutletCounts,
     RunMetrics,
+    StoredAgendaRun,
+    StoredEmbedding,
+    StoredVectors,
+    StoredWebTopic,
+    TopicDocument,
+    TopicLabelReview,
     WebPublication,
     WebTopicAssignment,
     WebTopicRow,
@@ -26,12 +38,26 @@ from gtaf.domain.framing import ClusterRecord, EntmanFunctions, FrameRow, TopicP
 from gtaf.domain.models import Channel, Programme, Video
 from gtaf.domain.segment import SegmentDraft
 from gtaf.domain.topics import TopicAssignment, TopicSummary
-from gtaf.domain.web import WebSource
+from gtaf.domain.web import (
+    DISCOVERY_SOURCE_ARCHIVE,
+    PILOT_SHARE_SOURCES,
+    PUBLICATION_ACTIVE_STATUS,
+    WebSource,
+)
 
 
 def _utc_now() -> datetime:
     """Return the current UTC instant as a naive datetime (storage convention)."""
     return datetime.now(UTC).replace(tzinfo=None)
+
+
+BOILERPLATE_ROOT = Path("data/boilerplate")
+"""Where an agenda run's frozen phrase list is kept (SPEC-022 §A5.5).
+
+Git-ignored runtime evidence, like the body cache: the list a run stripped is data about a window, not code. The
+file name is the first 16 hex characters of its sha256, so two runs that measured the same list share one file and
+a run whose file is missing is noticed by hashing it again against ``params_json``.
+"""
 
 
 def _as_int(value: object) -> int:
@@ -49,13 +75,21 @@ def _as_int(value: object) -> int:
 class DuckDBRepository:
     """Repository implementation backed by an open DuckDB connection."""
 
-    def __init__(self, conn: duckdb.DuckDBPyConnection) -> None:
+    def __init__(
+        self,
+        conn: duckdb.DuckDBPyConnection,
+        *,
+        boilerplate_root: Path = BOILERPLATE_ROOT,
+    ) -> None:
         """Initialise the repository.
 
         Args:
             conn: An open read-write connection (D-005: exactly one writer).
+            boilerplate_root: Where a run's frozen phrase list is written (SPEC-022 §A5.5); overridable so a
+                test can freeze into a temporary directory instead of the workspace's ``data/``.
         """
         self._conn = conn
+        self._boilerplate_root = boilerplate_root
 
     def upsert_channel(self, channel: Channel) -> None:
         """Insert or update one channel.
@@ -796,7 +830,9 @@ class DuckDBRepository:
             "SELECT p.source_id, s.leaning, count(*), count(p.published_at), "
             "CAST(min(p.published_at) AS DATE), CAST(max(p.published_at) AS DATE) "
             "FROM publications p JOIN sources s ON s.source_id = p.source_id "
-            "GROUP BY 1, 2 ORDER BY 1"
+            "WHERE p.status = ? "
+            "GROUP BY 1, 2 ORDER BY 1",
+            [PUBLICATION_ACTIVE_STATUS],
         ).fetchall()
         return tuple(
             (
@@ -826,8 +862,8 @@ class DuckDBRepository:
         rows = self._conn.execute(
             "SELECT publication_id, title, coalesce(excerpt, '') FROM publications "
             "WHERE source_id = ? AND published_at IS NOT NULL "
-            "AND CAST(published_at AS DATE) BETWEEN ? AND ?",
-            [source_id, start, end],
+            "AND CAST(published_at AS DATE) BETWEEN ? AND ? AND status = ?",
+            [source_id, start, end, PUBLICATION_ACTIVE_STATUS],
         ).fetchall()
         return tuple((str(row[0]), str(row[1]), str(row[2])) for row in rows)
 
@@ -912,6 +948,13 @@ class DuckDBRepository:
             robots_hash: Content hash of the robots.txt just read, or None to leave unchanged.
             coverage_from: Earliest publication date reached; only moves backwards.
             yield_pct: Latest per-run yield, or None to leave unchanged.
+
+        Notes:
+            Every field is coalesced onto the stored value, and ``yield_pct`` is why that matters: one run
+            writes robots and coverage, another writes the yield, so an unconditional assignment would erase
+            a measured yield with NULL — which is exactly how the smoke-run yields in SPEC-020 were lost
+            before 2026-12-05 (FR-6). A caller that means "no yield this run" passes None and keeps the last
+            measurement; the column records the latest measurement, not the latest run.
         """
         self._conn.execute(
             "UPDATE sources SET robots_hash = coalesce(?, robots_hash), "
@@ -920,7 +963,7 @@ class DuckDBRepository:
             "  WHEN coverage_from IS NULL THEN ? "
             "  WHEN ? < coverage_from THEN ? "
             "  ELSE coverage_from END, "
-            "yield_pct = ? "
+            "yield_pct = coalesce(?, yield_pct) "
             "WHERE source_id = ?",
             [
                 robots_hash,
@@ -956,11 +999,13 @@ class DuckDBRepository:
 
         Returns:
             Rows whose ``published_at`` is NULL, so a re-date pass can fetch each article page once.
+            Retired (``status = 'gone'``) rows are skipped: the pass exists to fetch the page, and a
+            retired page is the outlet's "not found" template rather than an article (FR-A1.3).
         """
         rows = self._conn.execute(
             "SELECT publication_id, url FROM publications "
-            "WHERE source_id = ? AND published_at IS NULL",
-            [source_id],
+            "WHERE source_id = ? AND published_at IS NULL AND status = ?",
+            [source_id, PUBLICATION_ACTIVE_STATUS],
         ).fetchall()
         return tuple((str(row[0]), str(row[1])) for row in rows)
 
@@ -969,7 +1014,7 @@ class DuckDBRepository:
 
         Args:
             row: ``(publication_id, source_id, url, title, published_at, programme, excerpt, body_hash,
-                body_chars, fetched_at)``.
+                body_chars, fetched_at, discovery_source)``.
 
         Returns:
             Number of rows written.
@@ -977,6 +1022,11 @@ class DuckDBRepository:
         Notes:
             The update path exists so a re-fetch refreshes the title or excerpt without creating a second row;
             a publication's identity is its URL within its source.
+
+            ``discovery_source`` is written on insert and **never rewritten** by an update: a row recovered from
+            the saved archive list stays archive-discovered even when a later native walk re-fetches the same
+            URL, because the fact that matters (how this row first entered the corpus, SPEC-023 FR-17.3) is
+            history, not current state.
         """
         self._conn.execute("BEGIN TRANSACTION")
         try:
@@ -1003,8 +1053,8 @@ class DuckDBRepository:
             else:
                 self._conn.execute(
                     "INSERT INTO publications (publication_id, source_id, url, title, published_at, "
-                    "programme, excerpt, body_hash, body_chars, fetched_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "programme, excerpt, body_hash, body_chars, fetched_at, discovery_source) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     list(row),
                 )
             # Labels computed on the previous text are stale: measured 2026-11-28, a `critical` label for
@@ -1376,6 +1426,29 @@ class DuckDBRepository:
             [status, _utc_now(), n_items, watermark, error, run_id],
         )
 
+    def freeze_boilerplate(self, payload: str) -> tuple[str, str]:
+        """Write one window's phrase list and return ``(path, sha256)`` of the file (SPEC-022 §A5.5).
+
+        Args:
+            payload: The deterministic JSON :func:`gtaf.application.agenda.boilerplate_payload` produced.
+
+        Returns:
+            The path written, as a POSIX-style string for the run parameters, and the digest of the bytes.
+
+        Notes:
+            The name is content-addressed, so re-running the same window rewrites identical bytes instead of growing
+            a new file per attempt, and a run row can never cite a list that a later measurement overwrote.
+
+            The bytes are written as they were hashed. `Path.write_text` would translate ``\\n`` to ``\\r\\n`` on
+            Windows, so the file on disk would not hash to the digest the run records and every outside check
+            of the citation would fail (SPEC-022 A5.7).
+        """
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        path = self._boilerplate_root / f"{digest[:16]}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(payload.encode("utf-8"))
+        return path.as_posix(), digest
+
     def list_topic_publications(self) -> tuple[TopicPublication, ...]:
         """Return every publication that carries a topic, oldest first (SPEC-014 FR-1).
 
@@ -1527,12 +1600,20 @@ class DuckDBRepository:
         )
         return len(rows)
 
-    def list_window_publications(self, *, start: date, end: date) -> tuple[WebPublication, ...]:
-        """Return every stored publication dated inside the window, oldest first (SPEC-022 FR-1).
+    def list_window_publications(
+        self,
+        *,
+        start: date,
+        end: date,
+        sources: Sequence[str] | None = PILOT_SHARE_SOURCES,
+    ) -> tuple[WebPublication, ...]:
+        """Return the window's stored publications that belong in a pilot figure, oldest first (SPEC-022 FR-1).
 
         Args:
             start: First day of the window.
             end: Last day, inclusive.
+            sources: Provenance values to include (``discovery_source``). Defaults to the pilot's native rows;
+                pass ``None`` to read every provenance, which only a coverage count should do (FR-17.3).
 
         Returns:
             One record per publication. Publications without a stored date are excluded: a publication
@@ -1542,18 +1623,27 @@ class DuckDBRepository:
         Notes:
             ``body_chars`` is the excerpt length the database knows; the agenda reads the full body from
             the cache and never trusts this column as body text (FR-5).
+
+            The provenance filter is **on by default**, and that is the point: SPEC-023 §10.2.6 asks that no
+            query include archive-discovered rows in a pilot share by accident. A caller that wants the
+            recovered rows as well says so, and reads them as a separate count beside the pilot's (D-053).
         """
-        rows = self._conn.execute(
-            """
-            SELECT publication_id, source_id, CAST(published_at AS DATE), title,
-                   body_chars, body_hash
-              FROM publications
-             WHERE published_at IS NOT NULL
-               AND CAST(published_at AS DATE) BETWEEN ? AND ?
-             ORDER BY published_at, publication_id
-            """,
-            [start, end],
-        ).fetchall()
+        query = (
+            "SELECT publication_id, source_id, CAST(published_at AS DATE), title, "
+            "body_chars, body_hash "
+            "FROM publications "
+            "WHERE published_at IS NOT NULL "
+            "AND CAST(published_at AS DATE) BETWEEN ? AND ? "
+            "AND status = ?"
+        )
+        parameters: list[object] = [start, end, PUBLICATION_ACTIVE_STATUS]
+        if sources is not None:
+            placeholders = ", ".join("?" for _ in sources)
+            query += f" AND discovery_source IN ({placeholders})"
+            parameters.extend(sources)
+        query += " ORDER BY published_at, publication_id"
+        rows = self._conn.execute(query, parameters).fetchall()
+
         return tuple(
             WebPublication(
                 publication_id=str(row[0]),
@@ -1564,6 +1654,48 @@ class DuckDBRepository:
                 body_hash=None if row[5] is None else str(row[5]),
             )
             for row in rows
+        )
+
+    def discovery_source_counts(
+        self,
+        *,
+        source_id: str | None = None,
+        start: date | None = None,
+        end: date | None = None,
+    ) -> tuple[tuple[str, str, int], ...]:
+        """Return ``(source_id, discovery_source, count)`` over active dated rows (SPEC-023 FR-17.3).
+
+        Args:
+            source_id: Restrict to one outlet, or None for every outlet.
+            start: First publication day to include, or None for no lower bound.
+            end: Last publication day to include, or None for no upper bound.
+
+        Returns:
+            One row per outlet and provenance, ordered by outlet then provenance.
+
+        Notes:
+            FR-17.3 asks for the recovered rows to be *counted and reported separately* from the pilot's. This is
+            the count that does it: the pilot's denominators are the native rows, and the archive rows sit beside
+            them, never inside them (D-053).
+        """
+        query = (
+            "SELECT source_id, discovery_source, count(*) FROM publications "
+            "WHERE status = ? AND published_at IS NOT NULL"
+        )
+        parameters: list[object] = [PUBLICATION_ACTIVE_STATUS]
+        if source_id is not None:
+            query += " AND source_id = ?"
+            parameters.append(source_id)
+        if start is not None:
+            query += " AND CAST(published_at AS DATE) >= ?"
+            parameters.append(start)
+        if end is not None:
+            query += " AND CAST(published_at AS DATE) <= ?"
+            parameters.append(end)
+        query += " GROUP BY source_id, discovery_source ORDER BY source_id, discovery_source"
+        return tuple(
+            (str(row[0]), str(row[1]), _as_int(row[2]))
+            for row in self._conn.execute(query, parameters).fetchall()
         )
 
     def list_publication_urls(
@@ -1579,12 +1711,20 @@ class DuckDBRepository:
         Returns:
             One triple per dated publication, oldest first. Undated publications are excluded: the
             backfill is bounded by publication day, and a publication with no day cannot be placed.
+            Retired (``status = 'gone'``) rows are excluded too: their page is still the outlet's
+            "not found" template, so a pass that listed them would spend a request per row for ever and
+            its work list would not match the denominator the coverage report quotes (FR-A1.3).
 
         Notes:
             Only the URL is read — the body lives in the file cache, never in the database (FR-5).
         """
-        clauses = ["source_id = ?", "published_at IS NOT NULL", "url IS NOT NULL"]
-        params: list[object] = [source_id]
+        clauses = [
+            "source_id = ?",
+            "published_at IS NOT NULL",
+            "url IS NOT NULL",
+            "status = ?",
+        ]
+        params: list[object] = [source_id, PUBLICATION_ACTIVE_STATUS]
         if start is not None:
             clauses.append("CAST(published_at AS DATE) >= ?")
             params.append(start)
@@ -1597,6 +1737,30 @@ class DuckDBRepository:
             params,
         ).fetchall()
         return tuple((str(row[0]), str(row[1]), row[2]) for row in rows)
+
+    def latest_publication_date(self, *, source_id: str) -> datetime | None:
+        """Return the newest stored publication instant for a source (SPEC-024 FR-3).
+
+        Args:
+            source_id: Source whose newest publication is asked about.
+
+        Returns:
+            The newest ``published_at`` among the source's active publications, or None when it holds
+            none.
+
+        Notes:
+            Retired (``status = 'gone'``) rows are excluded for the same reason
+            :meth:`list_publication_urls` excludes them: a dead link is not coverage, and counting it
+            would tell the daily run it had reached a day it never read (SPEC-024 FR-3).
+        """
+        row = self._conn.execute(
+            "SELECT max(published_at) FROM publications WHERE source_id = ? AND status = ?",
+            [source_id, PUBLICATION_ACTIVE_STATUS],
+        ).fetchone()
+        if row is None or row[0] is None:
+            return None
+        value = row[0]
+        return value if isinstance(value, datetime) else None
 
     def replace_publication_topics(
         self,
@@ -1672,8 +1836,9 @@ class DuckDBRepository:
             return 0
         self._conn.executemany(
             "INSERT INTO web_topics "
-            "(run_id, topic_id, label_ka, label_en, keywords, n_publications, method_version) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "(run_id, topic_id, label_ka, label_en, keywords, n_publications, n_fit_sample, "
+            " method_version) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             [
                 (
                     run_id,
@@ -1682,6 +1847,7 @@ class DuckDBRepository:
                     row.label_en,
                     list(row.keywords),
                     row.n_publications,
+                    row.n_fit_sample,
                     row.method_version,
                 )
                 for row in rows
@@ -1755,21 +1921,402 @@ class DuckDBRepository:
         )
         return len(rows)
 
-    def latest_agenda_run(self) -> AgendaRunInfo | None:
-        """Return the newest stored agenda figures, or None when the stage never ran."""
+    def load_embeddings(self, keys: Sequence[EmbeddingKey]) -> dict[str, tuple[float, ...]]:
+        """Return the vectors already stored for these keys (SPEC-022 A3).
+
+        Args:
+            keys: Cache keys to look for.
+
+        Returns:
+            ``publication_id -> vector``, containing only the keys that are stored.
+
+        Notes:
+            Rows keyed by another model, strategy or chunker version are never returned: a vector is
+            only valid for the text and rule that produced it. A missing row is not an error — it is
+            work the caller still has to do.
+        """
+        if not keys:
+            return {}
+        found: dict[str, tuple[float, ...]] = {}
+        triples = {(key.model_id, key.strategy, key.chunker_version) for key in keys}
+        for model_id, strategy, chunker_version in sorted(triples):
+            wanted = [
+                key.publication_id
+                for key in keys
+                if (key.model_id, key.strategy, key.chunker_version)
+                == (model_id, strategy, chunker_version)
+            ]
+            placeholders = ", ".join("?" for _ in wanted)
+            rows = self._conn.execute(
+                "SELECT publication_id, vector FROM publication_embeddings"
+                " WHERE model_id = ? AND strategy = ? AND chunker_version = ?"
+                f" AND publication_id IN ({placeholders})",
+                [model_id, strategy, chunker_version, *wanted],
+            ).fetchall()
+            for row in rows:
+                found.setdefault(str(row[0]), tuple(float(value) for value in (row[1] or ())))
+        return found
+
+    def store_embeddings(
+        self, rows: Sequence[StoredEmbedding], *, created_at: datetime | None = None
+    ) -> int:
+        """Write embedded vectors, replacing a row with the same key (SPEC-022 A3).
+
+        Args:
+            rows: One key and vector per publication.
+            created_at: When the vectors were produced; defaults to now.
+
+        Returns:
+            Number of rows written.
+
+        Notes:
+            Delete-then-insert inside one transaction: DuckDB refuses an upsert that touches a
+            referenced table, and ``publications`` is referenced by every child here (the same reason
+            :meth:`replace_publication_topics` is written in two steps).
+        """
+        if not rows:
+            return 0
+        moment = created_at or _utc_now()
+        self._conn.execute("BEGIN TRANSACTION")
+        try:
+            self._conn.executemany(
+                "DELETE FROM publication_embeddings"
+                " WHERE publication_id = ? AND model_id = ? AND strategy = ?"
+                " AND chunker_version = ?",
+                [
+                    (
+                        row.key.publication_id,
+                        row.key.model_id,
+                        row.key.strategy,
+                        row.key.chunker_version,
+                    )
+                    for row in rows
+                ],
+            )
+            self._conn.executemany(
+                "INSERT INTO publication_embeddings"
+                " (publication_id, model_id, strategy, chunker_version, dims, vector, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        row.key.publication_id,
+                        row.key.model_id,
+                        row.key.strategy,
+                        row.key.chunker_version,
+                        len(row.vector),
+                        list(row.vector),
+                        moment,
+                    )
+                    for row in rows
+                ],
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+        return len(rows)
+
+    def update_web_topic_labels(
+        self, run_id: str, labels: Mapping[int, tuple[str | None, str | None]]
+    ) -> int:
+        """Complete a staged run's topic rows with their labels (SPEC-022 A3).
+
+        Args:
+            run_id: Run whose topics were staged unlabelled.
+            labels: ``topic_id -> (label_ka, label_en)``.
+
+        Returns:
+            Number of rows updated.
+        """
+        if not labels:
+            return 0
+        self._conn.execute("BEGIN TRANSACTION")
+        try:
+            self._conn.executemany(
+                "UPDATE web_topics SET label_ka = ?, label_en = ? WHERE run_id = ? AND topic_id = ?",
+                [
+                    (label_ka, label_en, run_id, topic_id)
+                    for topic_id, (label_ka, label_en) in labels.items()
+                ],
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+        return len(labels)
+
+    def insert_web_topic_label_reviews(
+        self,
+        run_id: str,
+        reviews: Sequence[TopicLabelReview],
+        *,
+        reviewed_on: date,
+        reviewer: str,
+        source: str,
+    ) -> int:
+        """Record human verdicts on a run's topic labels (D-062 §4, D-064).
+
+        Args:
+            run_id: The run the verdicts judge.
+            reviews: One entry per judged topic.
+            reviewed_on: The date the verdicts carry; the primary key includes it, so a re-review on a
+                later date is a new row and an earlier verdict stays readable.
+            reviewer: Who recorded them.
+            source: The document the verdicts were copied from.
+
+        Returns:
+            How many rows were new. A verdict already stored for that run, topic and date is left
+            untouched and not counted, which is what makes a repeated pass idempotent.
+
+        Notes:
+            Append-only, as D-062 §4 requires: there is no ``UPDATE`` here and no ``ON CONFLICT``
+            clause, so nothing can overwrite an existing verdict. The proposals in ``web_topics`` are
+            never touched either — they are the record D-062 §3 measured.
+        """
+        if not reviews:
+            return 0
+        existing = {
+            _as_int(row[0])
+            for row in self._conn.execute(
+                "SELECT topic_id FROM web_topic_label_reviews WHERE run_id = ? AND reviewed_on = ?",
+                [run_id, reviewed_on],
+            ).fetchall()
+        }
+        pending = [review for review in reviews if review.topic_id not in existing]
+        if not pending:
+            return 0
+        self._conn.execute("BEGIN TRANSACTION")
+        try:
+            self._conn.executemany(
+                "INSERT INTO web_topic_label_reviews"
+                " (run_id, topic_id, reviewed_on, reviewer, verdict, label_ka, label_en,"
+                " review_source) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        run_id,
+                        review.topic_id,
+                        reviewed_on,
+                        reviewer,
+                        review.verdict,
+                        review.label_ka,
+                        review.label_en,
+                        source,
+                    )
+                    for review in pending
+                ],
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+        return len(pending)
+
+    def update_publication_topic_labels(
+        self, method_version: str, labels: Mapping[int, str | None]
+    ) -> int:
+        """Replace the placeholder labels the staged assignment wrote (SPEC-022 A3).
+
+        Args:
+            method_version: The generation that was staged.
+            labels: ``topic_id -> label_ka``; a ``None`` label becomes ``topic <id>`` (FR-16).
+
+        Returns:
+            Number of topic labels applied (the rows they cover are not counted; DuckDB does not
+            report a reliable row count for an ``UPDATE``).
+        """
+        if not labels:
+            return 0
+        self._conn.execute("BEGIN TRANSACTION")
+        try:
+            for topic_id, label_ka in labels.items():
+                self._conn.execute(
+                    "UPDATE publication_topics SET topic_label = ?"
+                    " WHERE method_version = ? AND topic_id = ?",
+                    [label_ka or f"topic {topic_id}", method_version, topic_id],
+                )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+        return len(labels)
+
+    def update_web_topic_label_validation(
+        self, run_id: str, *, agreement: float | None, validator_model: str | None
+    ) -> None:
+        """Record the cross-vendor agreement on a staged run's metrics row (SPEC-022 A3, FR-17).
+
+        Args:
+            run_id: The staged run.
+            agreement: Share of topics whose labels the two vendors agreed on, or None (E27).
+            validator_model: The second vendor's model id, or None.
+        """
+        self._conn.execute(
+            "UPDATE web_topic_metrics SET label_agreement = ?, label_validator_model = ?"
+            " WHERE run_id = ?",
+            [agreement, validator_model, run_id],
+        )
+
+    def stored_topic_members(self, run_id: str) -> dict[int, tuple[TopicDocument, ...]]:
+        """Return ``topic_id -> its assigned publications`` from a stored run (FR-A4.6).
+
+        Args:
+            run_id: The run whose window and method version the membership is read in.
+
+        Returns:
+            Per topic, the publications its assignments cover inside the run's window; empty when the run
+            is unknown or its assignments are no longer stored.
+
+        Notes:
+            The bodies are not read: a sample prints headlines and dates, and a rebuild must not touch the
+            body cache to do so. ``body`` is empty for that reason, never a substitute for text.
+        """
+        info = self.stored_agenda_run(run_id)
+        if info is None:
+            return {}
         rows = self._conn.execute(
             """
-            SELECT m.run_id, t.method_version, m.window_start, m.window_end, m.n_stored,
-                   m.n_with_body, m.n_modelled, m.n_outliers, m.outlier_rate, m.body_coverage,
-                   m.reportable
-              FROM web_topic_metrics m
-              JOIN (SELECT run_id, min(method_version) AS method_version
-                      FROM web_topics GROUP BY run_id) t
-                ON t.run_id = m.run_id
-             ORDER BY m.window_end DESC, m.run_id DESC
-             LIMIT 1
-            """
+            SELECT p.topic_id, p.publication_id, pub.source_id, pub.title,
+                   CAST(pub.published_at AS DATE)
+              FROM publication_topics p
+              JOIN publications pub ON pub.publication_id = p.publication_id
+             WHERE p.method_version = ?
+               AND pub.status = ?
+               AND pub.published_at IS NOT NULL
+               AND CAST(pub.published_at AS DATE) BETWEEN ? AND ?
+             ORDER BY p.topic_id, p.publication_id
+            """,
+            [info.method_version, PUBLICATION_ACTIVE_STATUS, info.window_start, info.window_end],
         ).fetchall()
+        members: dict[int, list[TopicDocument]] = {}
+        for row in rows:
+            members.setdefault(_as_int(row[0]), []).append(
+                TopicDocument(
+                    publication_id=str(row[1]),
+                    source_id=str(row[2]),
+                    title=str(row[3]),
+                    body="",
+                    published_on=row[4],
+                )
+            )
+        return {topic_id: tuple(found) for topic_id, found in members.items()}
+
+    def stored_topic_vectors(self, run_id: str) -> StoredVectors | None:
+        """Return the vectors a run was fitted with, per topic, or None when they cannot be attributed (A3).
+
+        Args:
+            run_id: The run whose vectors the sample rebuild judges with.
+
+        Returns:
+            ``topic_id -> {publication_id: vector}`` plus the model and chunking rule they belong to, or
+            None when no generation can be attributed to this run.
+
+        Notes:
+            The generation is named in the run's parameters when it was recorded there (``model_id`` and
+            ``chunker_version``). An older run that recorded neither is resolved by evidence: the generation
+            whose rows were written **inside that run's own hours**. Two generations written inside one run,
+            or none, leaves the answer unknown, and unknown returns None rather than the newest generation:
+            judging a sample with the vectors of another text rule would describe a corpus this run never
+            fitted (never guess, FR-A4.7).
+        """
+        info = self.stored_agenda_run(run_id)
+        if info is None:
+            return None
+        row = self._conn.execute(
+            "SELECT params_json, started_at, finished_at FROM runs WHERE run_id = ?", [run_id]
+        ).fetchone()
+        if row is None or row[2] is None:
+            return None
+        params = json.loads(str(row[0]) or "{}")
+        strategy = params.get("strategy")
+        if not isinstance(strategy, str) or not strategy:
+            return None
+        model_id = params.get("model_id")
+        chunker_version = params.get("chunker_version")
+        if not (isinstance(model_id, str) and isinstance(chunker_version, int)):
+            candidates = self._conn.execute(
+                """
+                SELECT e.model_id, e.chunker_version
+                  FROM publication_embeddings e
+                  JOIN publications pub ON pub.publication_id = e.publication_id
+                 WHERE e.strategy = ?
+                   AND pub.status = ?
+                   AND pub.published_at IS NOT NULL
+                   AND CAST(pub.published_at AS DATE) BETWEEN ? AND ?
+                   AND e.created_at BETWEEN ? AND ?
+                 GROUP BY 1, 2
+                 ORDER BY 1, 2
+                """,
+                [
+                    strategy,
+                    PUBLICATION_ACTIVE_STATUS,
+                    info.window_start,
+                    info.window_end,
+                    row[1],
+                    row[2],
+                ],
+            ).fetchall()
+            if len(candidates) != 1:
+                return None
+            model_id, chunker_version = str(candidates[0][0]), _as_int(candidates[0][1])
+        rows = self._conn.execute(
+            """
+            SELECT p.topic_id, p.publication_id, e.vector
+              FROM publication_topics p
+              JOIN publications pub ON pub.publication_id = p.publication_id
+              JOIN publication_embeddings e ON e.publication_id = p.publication_id
+             WHERE p.method_version = ?
+               AND pub.status = ?
+               AND pub.published_at IS NOT NULL
+               AND CAST(pub.published_at AS DATE) BETWEEN ? AND ?
+               AND e.model_id = ?
+               AND e.strategy = ?
+               AND e.chunker_version = ?
+            """,
+            [
+                info.method_version,
+                PUBLICATION_ACTIVE_STATUS,
+                info.window_start,
+                info.window_end,
+                model_id,
+                strategy,
+                chunker_version,
+            ],
+        ).fetchall()
+        by_topic: dict[int, dict[str, Sequence[float]]] = {}
+        for row in rows:
+            if not row[2]:
+                continue
+            by_topic.setdefault(_as_int(row[0]), {})[str(row[1])] = array("f", row[2])
+        return StoredVectors(model_id=model_id, chunker_version=chunker_version, by_topic=by_topic)
+
+    def latest_agenda_run(self) -> AgendaRunInfo | None:
+        """Return the newest stored agenda figures, or None when the stage never ran."""
+        return self.agenda_run(None)
+
+    def agenda_run(self, run_id: str | None) -> AgendaRunInfo | None:
+        """Return one stored agenda run's figures, or None when that run (or any) is absent (D-061).
+
+        Args:
+            run_id: The run to read; None reads the newest stored run.
+
+        Returns:
+            The run's figures, or None.
+        """
+        query = (
+            "SELECT m.run_id, t.method_version, m.window_start, m.window_end, m.n_stored,"
+            " m.n_with_body, m.n_modelled, m.n_outliers, m.outlier_rate, m.body_coverage,"
+            " m.reportable"
+            "  FROM web_topic_metrics m"
+            "  JOIN (SELECT run_id, min(method_version) AS method_version"
+            "          FROM web_topics GROUP BY run_id) t"
+            "    ON t.run_id = m.run_id"
+        )
+        parameters: list[object] = []
+        if run_id is not None:
+            query += " WHERE m.run_id = ?"
+            parameters.append(run_id)
+        query += " ORDER BY m.window_end DESC, m.run_id DESC LIMIT 1"
+        rows = self._conn.execute(query, parameters).fetchall()
         if not rows:
             return None
         row = rows[0]
@@ -1788,12 +2335,212 @@ class DuckDBRepository:
         )
 
     def agenda_topic_labels(self, run_id: str) -> dict[int, str | None]:
-        """Return ``topic_id -> label_ka`` for one run's topics (``None`` where no label survived)."""
+        """Return ``topic_id -> label_ka`` for one run's topics (``None`` where no label survived).
+
+        Notes:
+            A reviewed name wins over the labeller's proposal (D-062 §4): the newest
+            ``web_topic_label_reviews`` row for the topic is printed where one exists, and
+            ``web_topics.label_ka`` otherwise. The proposal stays in its column untouched, so the two
+            can always be told apart (D-064).
+        """
         rows = self._conn.execute(
-            "SELECT topic_id, label_ka FROM web_topics WHERE run_id = ? ORDER BY topic_id",
+            "SELECT t.topic_id, coalesce("
+            "        (SELECT v.label_ka FROM web_topic_label_reviews v"
+            "          WHERE v.run_id = t.run_id AND v.topic_id = t.topic_id"
+            "          ORDER BY v.reviewed_on DESC LIMIT 1), t.label_ka)"
+            "  FROM web_topics t"
+            " WHERE t.run_id = ? ORDER BY t.topic_id",
             [run_id],
         ).fetchall()
         return {_as_int(row[0]): (None if row[1] is None else str(row[1])) for row in rows}
+
+    def stored_agenda_run(self, run_id: str | None = None) -> StoredAgendaRun | None:
+        """Return one stored agenda run's identity and window, or None when it is absent (A1).
+
+        Args:
+            run_id: The run to read; None reads the newest run that has metrics and topics.
+
+        Returns:
+            The run's id, method version, window and topic count, or None.
+
+        Notes:
+            The method version is read from ``web_topics`` rather than from ``runs.params_json``: the
+            version is what a rebuilt sample must quote (G-6), and parsing JSON for it would be a
+            second definition.
+        """
+        query = (
+            "SELECT m.run_id, min(t.method_version), m.window_start, m.window_end,"
+            " count(DISTINCT t.topic_id) "
+            "  FROM web_topic_metrics m JOIN web_topics t ON t.run_id = m.run_id "
+        )
+        parameters: list[object] = []
+        if run_id is not None:
+            query += " WHERE m.run_id = ? "
+            parameters.append(run_id)
+        query += " GROUP BY m.run_id, m.window_start, m.window_end "
+        query += " ORDER BY m.window_end DESC, m.run_id DESC LIMIT 1"
+        rows = self._conn.execute(query, parameters).fetchall()
+        if not rows:
+            return None
+        row = rows[0]
+        return StoredAgendaRun(
+            run_id=str(row[0]),
+            method_version=str(row[1]),
+            window_start=row[2],
+            window_end=row[3],
+            n_topics=_as_int(row[4]),
+        )
+
+    def stored_web_topics(self, run_id: str) -> tuple[StoredWebTopic, ...]:
+        """Return a run's topics with their window size and their fit-sample size (SPEC-022 A1).
+
+        Args:
+            run_id: The run to read.
+
+        Returns:
+            One row per stored topic, ordered by topic id; empty when the run is unknown.
+
+        Notes:
+            ``n_assignments`` is counted from ``publication_topics`` joined to the run's window, not
+            copied from ``web_topics.n_publications``. That is deliberate: the pilot stored the fit
+            sample there, and a rebuild must not repeat a stored mistake (A1).
+
+            ``label`` is the newest reviewed name where one exists and the labeller's proposal
+            otherwise (D-062 §4, D-064), so the sample and the report print the name a person judged.
+        """
+        info = self.stored_agenda_run(run_id)
+        if info is None:
+            return ()
+        rows = self._conn.execute(
+            """
+            SELECT t.topic_id,
+                   coalesce(
+                       (SELECT v.label_ka FROM web_topic_label_reviews v
+                         WHERE v.run_id = t.run_id AND v.topic_id = t.topic_id
+                         ORDER BY v.reviewed_on DESC LIMIT 1),
+                       t.label_ka),
+                   t.keywords, coalesce(c.n, 0), t.n_fit_sample
+              FROM web_topics t
+              LEFT JOIN (
+                    SELECT p.topic_id, count(*) AS n
+                      FROM publication_topics p
+                      JOIN publications pub ON pub.publication_id = p.publication_id
+                     WHERE p.method_version = ?
+                       AND pub.status = ?
+                       AND pub.published_at IS NOT NULL
+                       AND CAST(pub.published_at AS DATE) BETWEEN ? AND ?
+                     GROUP BY p.topic_id
+                   ) c ON c.topic_id = t.topic_id
+             WHERE t.run_id = ?
+             ORDER BY t.topic_id
+            """,
+            [
+                info.method_version,
+                PUBLICATION_ACTIVE_STATUS,
+                info.window_start,
+                info.window_end,
+                info.run_id,
+            ],
+        ).fetchall()
+        return tuple(
+            StoredWebTopic(
+                topic_id=_as_int(row[0]),
+                label=None if row[1] is None else str(row[1]),
+                keywords=tuple(str(term) for term in row[2] or ()),
+                n_assignments=_as_int(row[3]),
+                n_fit_sample=None if row[4] is None else _as_int(row[4]),
+            )
+            for row in rows
+        )
+
+    def stored_topic_headlines(
+        self, run_id: str, *, limit_per_topic: int
+    ) -> dict[int, tuple[CoherenceHeadline, ...]]:
+        """Return each topic's example headlines from the stored assignments (SPEC-022 A1).
+
+        Args:
+            run_id: The run whose window and method version the headlines are read in.
+            limit_per_topic: Headlines kept per topic, newest first.
+
+        Returns:
+            ``topic_id -> headlines``; topics with no dated headline are absent.
+
+        Notes:
+            The window comes from ``web_topic_metrics`` and the method version from ``web_topics``, so
+            an older run's sample describes its own corpus rather than the current generation's.
+        """
+        info = self.stored_agenda_run(run_id)
+        if info is None:
+            return {}
+        rows = self._conn.execute(
+            """
+            SELECT p.topic_id, CAST(pub.published_at AS DATE), pub.source_id, pub.title
+              FROM publication_topics p
+              JOIN publications pub ON pub.publication_id = p.publication_id
+             WHERE p.method_version = ?
+               AND pub.status = ?
+               AND pub.published_at IS NOT NULL
+               AND CAST(pub.published_at AS DATE) BETWEEN ? AND ?
+             ORDER BY p.topic_id, pub.published_at DESC, pub.source_id, pub.title
+            """,
+            [info.method_version, PUBLICATION_ACTIVE_STATUS, info.window_start, info.window_end],
+        ).fetchall()
+        headlines: dict[int, list[CoherenceHeadline]] = {}
+        for row in rows:
+            topic_id = _as_int(row[0])
+            bucket = headlines.setdefault(topic_id, [])
+            if len(bucket) >= limit_per_topic:
+                continue
+            bucket.append(
+                CoherenceHeadline(
+                    published_on=row[1],
+                    source_id=str(row[2]),
+                    title=str(row[3]),
+                )
+            )
+        return {topic_id: tuple(found) for topic_id, found in headlines.items()}
+
+    def stored_topic_outlets(self, run_id: str) -> dict[int, dict[str, int]]:
+        """Return ``topic_id -> {source_id: publications}`` from a run's stored assignments (D-057).
+
+        Args:
+            run_id: The run whose window and method version the counts are read in.
+
+        Returns:
+            Per topic, how many of its window assignments each outlet contributed; empty when the run
+            is unknown or its assignments are no longer stored.
+
+        Notes:
+            ``publication_topics`` holds one generation at a time, keyed by ``method_version`` — the same
+            figure the run's topics were written with. Reading it through the run's own window keeps a
+            rebuild inside the corpus the run described, so the G3 single-outlet count costs no refit.
+        """
+        info = self.stored_agenda_run(run_id)
+        if info is None:
+            return {}
+        rows = self._conn.execute(
+            """
+            SELECT p.topic_id, pub.source_id, count(*)
+              FROM publication_topics p
+              JOIN publications pub ON pub.publication_id = p.publication_id
+             WHERE p.method_version = ?
+               AND pub.status = ?
+               AND pub.published_at IS NOT NULL
+               AND CAST(pub.published_at AS DATE) BETWEEN ? AND ?
+             GROUP BY p.topic_id, pub.source_id
+             ORDER BY p.topic_id, count(*) DESC, pub.source_id
+            """,
+            [
+                info.method_version,
+                PUBLICATION_ACTIVE_STATUS,
+                info.window_start,
+                info.window_end,
+            ],
+        ).fetchall()
+        mixes: dict[int, dict[str, int]] = {}
+        for row in rows:
+            mixes.setdefault(_as_int(row[0]), {})[str(row[1])] = _as_int(row[2])
+        return mixes
 
     def list_publication_topics(self) -> tuple[tuple[str, int], ...]:
         """Return ``(publication_id, topic_id)`` for every publication that carries a topic."""
@@ -1801,6 +2548,171 @@ class DuckDBRepository:
             "SELECT publication_id, topic_id FROM publication_topics ORDER BY publication_id"
         ).fetchall()
         return tuple((str(row[0]), _as_int(row[1])) for row in rows)
+
+    def web_topic_stored_counts(self, run_id: str) -> dict[int, int]:
+        """Return ``topic_id -> web_topics.n_publications`` for one run (SPEC-025 FR-2a).
+
+        This is the count the fit recorded; the report compares it with the assignments read
+        through the run's ``method_version`` and window before publishing a figure.
+        """
+        rows = self._conn.execute(
+            "SELECT topic_id, n_publications FROM web_topics WHERE run_id = ? ORDER BY topic_id",
+            [run_id],
+        ).fetchall()
+        return {_as_int(row[0]): _as_int(row[1]) for row in rows}
+
+    def web_topic_outlet_counts(self, run_id: str) -> tuple[OutletCounts, ...]:
+        """Return a run's ``web_topic_outlet_metrics`` rows, ordered by source (FR-10)."""
+        rows = self._conn.execute(
+            "SELECT source_id, n_stored, n_with_body, n_modelled, n_outliers"
+            " FROM web_topic_outlet_metrics WHERE run_id = ? ORDER BY source_id",
+            [run_id],
+        ).fetchall()
+        return tuple(
+            OutletCounts(
+                source_id=str(row[0]),
+                n_stored=_as_int(row[1]),
+                n_with_body=_as_int(row[2]),
+                n_modelled=_as_int(row[3]),
+                n_outliers=_as_int(row[4]),
+            )
+            for row in rows
+        )
+
+    def web_topic_label_reviews_latest(self, run_id: str) -> dict[int, TopicLabelReview]:
+        """Return the newest review row per topic for one run (D-064, SPEC-025 FR-1).
+
+        The newest ``reviewed_on`` wins, exactly as :meth:`agenda_topic_labels` reads it, so a
+        corrected label recorded as a new dated row is the one the report prints.
+        """
+        rows = self._conn.execute(
+            "SELECT v.topic_id, v.verdict, v.label_ka, v.label_en"
+            "  FROM web_topic_label_reviews v"
+            " WHERE v.run_id = ?"
+            "   AND v.reviewed_on = (SELECT max(w.reviewed_on) FROM web_topic_label_reviews w"
+            "                        WHERE w.run_id = v.run_id AND w.topic_id = v.topic_id)"
+            " ORDER BY v.topic_id",
+            [run_id],
+        ).fetchall()
+        return {
+            _as_int(row[0]): TopicLabelReview(
+                topic_id=_as_int(row[0]),
+                verdict=str(row[1]),
+                label_ka=str(row[2]),
+                label_en=None if row[3] is None else str(row[3]),
+            )
+            for row in rows
+        }
+
+    def run_params(self, run_id: str) -> dict[str, object]:
+        """Return one run's stored ``params_json`` as a mapping (FR-15), or ``{}``."""
+        row = self._conn.execute(
+            "SELECT params_json FROM runs WHERE run_id = ?", [run_id]
+        ).fetchone()
+        if row is None:
+            return {}
+        params = json.loads(str(row[0]) or "{}")
+        return params if isinstance(params, dict) else {}
+
+    def pilot_topic_daily_counts(self, run_id: str) -> tuple[tuple[int, date, str, int], ...]:
+        """Return ``(topic_id, date, source_id, n)`` assignments for the report (FR-3, FR-6).
+
+        Rows excluded from every figure by §3 are excluded here too: only ``status = active``,
+        ``discovery_source <> archive`` and dated inside the run's window count.
+        """
+        info = self.stored_agenda_run(run_id)
+        if info is None:
+            return ()
+        rows = self._conn.execute(
+            """
+            SELECT p.topic_id, CAST(pub.published_at AS DATE), pub.source_id, count(*)
+              FROM publication_topics p
+              JOIN publications pub ON pub.publication_id = p.publication_id
+             WHERE p.method_version = ?
+               AND pub.status = ?
+               AND pub.discovery_source <> ?
+               AND pub.published_at IS NOT NULL
+               AND CAST(pub.published_at AS DATE) BETWEEN ? AND ?
+             GROUP BY 1, 2, 3
+             ORDER BY 1, 2, 3
+            """,
+            [
+                info.method_version,
+                PUBLICATION_ACTIVE_STATUS,
+                DISCOVERY_SOURCE_ARCHIVE,
+                info.window_start,
+                info.window_end,
+            ],
+        ).fetchall()
+        return tuple((_as_int(row[0]), row[1], str(row[2]), _as_int(row[3])) for row in rows)
+
+    def pilot_topic_documents(self, run_id: str) -> dict[int, tuple[TopicDocument, ...]]:
+        """Return ``topic_id -> assigned publications`` for the latest headline candidates (FR-7).
+
+        Bodies are not read: the report shows headlines and dates. ``archive`` and ``gone`` rows are
+        excluded so a headline never comes from a row no figure counts.
+        """
+        info = self.stored_agenda_run(run_id)
+        if info is None:
+            return {}
+        rows = self._conn.execute(
+            """
+            SELECT p.topic_id, p.publication_id, pub.source_id, pub.title,
+                   CAST(pub.published_at AS DATE)
+              FROM publication_topics p
+              JOIN publications pub ON pub.publication_id = p.publication_id
+             WHERE p.method_version = ?
+               AND pub.status = ?
+               AND pub.discovery_source <> ?
+               AND pub.published_at IS NOT NULL
+               AND CAST(pub.published_at AS DATE) BETWEEN ? AND ?
+             ORDER BY p.topic_id, p.publication_id
+            """,
+            [
+                info.method_version,
+                PUBLICATION_ACTIVE_STATUS,
+                DISCOVERY_SOURCE_ARCHIVE,
+                info.window_start,
+                info.window_end,
+            ],
+        ).fetchall()
+        members: dict[int, list[TopicDocument]] = {}
+        for row in rows:
+            members.setdefault(_as_int(row[0]), []).append(
+                TopicDocument(
+                    publication_id=str(row[1]),
+                    source_id=str(row[2]),
+                    title=str(row[3]),
+                    body="",
+                    published_on=row[4],
+                )
+            )
+        return {topic_id: tuple(found) for topic_id, found in members.items()}
+
+    def pilot_first_publication_dates(self, run_id: str) -> dict[str, date]:
+        """Return ``source_id -> earliest active non-archive date`` in the window (FR-10)."""
+        info = self.stored_agenda_run(run_id)
+        if info is None:
+            return {}
+        rows = self._conn.execute(
+            """
+            SELECT source_id, min(CAST(published_at AS DATE))
+              FROM publications
+             WHERE status = ?
+               AND discovery_source <> ?
+               AND published_at IS NOT NULL
+               AND CAST(published_at AS DATE) BETWEEN ? AND ?
+             GROUP BY source_id
+             ORDER BY source_id
+            """,
+            [
+                PUBLICATION_ACTIVE_STATUS,
+                DISCOVERY_SOURCE_ARCHIVE,
+                info.window_start,
+                info.window_end,
+            ],
+        ).fetchall()
+        return {str(row[0]): row[1] for row in rows}
 
     def assign_frame_clusters(self, rows: Sequence[tuple[str, int]], *, run_id: str) -> int:
         """Write ``(publication_id, cluster_id)`` for every framed publication.

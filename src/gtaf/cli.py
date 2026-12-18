@@ -15,14 +15,19 @@ the contract and are asserted by tests:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import json
+import logging
+import os
 import platform
+import subprocess
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import TypedDict
 
 from gtaf.application.actors import (
     audit_sample,
@@ -35,17 +40,38 @@ from gtaf.application.agenda import (
     InsufficientPublicationsError,
     NotReportableError,
     agenda_shares,
+    cleaning_examples,
+    coherence_from_store,
+    label_stored_topics,
+    measure_outlet_boilerplate,
     run_agenda,
 )
-from gtaf.application.backfill import DEFAULT_COVERAGE_START, backfill_source, cursor_file
+from gtaf.application.agenda import BudgetExceededError as AgendaBudgetExceededError
+from gtaf.application.backfill import (
+    DEFAULT_COVERAGE_START,
+    DEFAULT_GRACE_STOP,
+    IMEDI_ARCHIVE_LIST_PATH,
+    BackfillProgress,
+    backfill_source,
+    cursor_file,
+    cursor_name,
+)
 from gtaf.application.collect import (
     ClientBlockedError,
     CollectPlan,
     VideoUnavailableError,
     run_collection,
 )
+from gtaf.application.collection_health import conclude_run, record_locked_run
 from gtaf.application.concordance import compare
 from gtaf.application.config import ConfigError
+from gtaf.application.daily_web import (
+    DAILY_LISTING_LIMIT,
+    DEFAULT_MAX_REQUESTS_PER_RUN,
+    MIN_DAILY_DELAY,
+    daily_exit_code,
+    run_daily,
+)
 from gtaf.application.framing import (
     FramingBudgetRefusedError,
     FramingError,
@@ -61,6 +87,7 @@ from gtaf.application.ingest_web import (
     backfill_bodies,
     ingest_all,
     redate_undated,
+    refetch_bodies,
 )
 from gtaf.application.initialize import (
     SchemaVersionError,
@@ -69,6 +96,15 @@ from gtaf.application.initialize import (
 )
 from gtaf.application.methods import ACTIVE_SEG_METHOD, EMBED_STRATEGY, FIT_SAMPLE
 from gtaf.application.networks import build_network
+from gtaf.application.pilot_report import (
+    PilotRefusedError,
+    build_ka_review_record,
+    build_pilot_report,
+    ka_review_json,
+)
+from gtaf.application.pilot_strings import STRING_TABLE as PILOT_STRINGS
+from gtaf.application.pilot_strings import STRING_TABLE_KA as PILOT_STRINGS_KA
+from gtaf.application.politeness import delay_for
 from gtaf.application.report import build_report
 from gtaf.application.report_public import build_public_report
 from gtaf.application.report_web import ConcordanceBlock, build_web_report
@@ -92,11 +128,26 @@ from gtaf.application.stance import label_stance, review_sample
 from gtaf.application.stance_web import label_publication_stance
 from gtaf.application.text import sentences_for_video
 from gtaf.application.timeline import actor_timeline, topic_timeline
+from gtaf.application.topic_label_review import (
+    ReviewDocumentError,
+    record_label_reviews,
+)
 from gtaf.application.topic_labels import label_topics
 from gtaf.application.topics import InsufficientDataError, run_topics
 from gtaf.application.validation import cumulative_agreement, validate_stance
 from gtaf.domain.actors import MATCHER_VERSION, Actor
-from gtaf.domain.agenda import EMBED_STRATEGIES, FIT_SAMPLES, MIN_TOPIC_SIZE_WEB, CoherenceEntry
+from gtaf.domain.agenda import (
+    BOILERPLATE_MIN_OUTLET_DOCUMENTS,
+    CLEANING_REPORT_EXAMPLES,
+    EMBED_STRATEGIES,
+    FIT_SAMPLES,
+    MIN_TOPIC_SIZE_WEB,
+    SINGLE_OUTLET_SHARE,
+    CoherenceEntry,
+    HeadlineProvenance,
+    OutletDominance,
+    recorded_g3_verdict,
+)
 from gtaf.domain.agenda import MIN_BODY_COVERAGE as MIN_AGENDA_BODY_COVERAGE
 from gtaf.domain.agenda import MIN_PUBLICATIONS as MIN_AGENDA_PUBLICATIONS
 from gtaf.domain.framing import MIN_FRAME_SIZE, MIN_VALIDATION_SAMPLE
@@ -135,9 +186,12 @@ from gtaf.infrastructure.topics_bertopic import BertopicEngine
 from gtaf.infrastructure.web_body_cache import WebBodyCache
 from gtaf.infrastructure.web_fetch import BrowserFetcher
 from gtaf.infrastructure.web_labeller import GatewayTopicLabeller
-from gtaf.infrastructure.web_topics import WebTopicsEngine
+from gtaf.infrastructure.web_topics import CHUNKER_VERSION, WebTopicsEngine
 from gtaf.infrastructure.youtube import YtDlpSource, list_uploads_rss
-from gtaf.presentation.agenda_md import render_coherence_markdown
+from gtaf.presentation.agenda_md import g3_status_lines, render_coherence_markdown
+from gtaf.presentation.cleaning_md import render_cleaning_markdown
+from gtaf.presentation.daily_summary import render_daily_summary
+from gtaf.presentation.pilot_report import render_pilot_outputs
 from gtaf.presentation.report_html import render_html
 from gtaf.presentation.report_public import render_public_report
 from gtaf.presentation.report_web import render_web_report
@@ -153,6 +207,27 @@ _REQUIRED_IMPORTS: tuple[str, ...] = ("duckdb", "pydantic", "yaml")
 
 BODY_CACHE_ROOT = Path("data/web-body")
 """Where `ingest-web` keeps article prose for the agenda (SPEC-022 §4.4); git-ignored, outside DuckDB."""
+
+DAILY_HEALTH_FILE = Path("data/collection-health.json")
+"""The daily job's failure state (SPEC-024 FR-10); git-ignored runtime state."""
+
+DAILY_ALERT_MARKER = Path("data/COLLECTION-ALERT.txt")
+"""Marker a standing alert leaves behind (SPEC-024 FR-10); git-ignored, checkable."""
+
+DAILY_ALERTS_MD = Path("ALERTS.md")
+"""Alert history at the repository root (SPEC-024 FR-10.1)."""
+
+DAILY_STATUS_DOC = Path("docs/STATUS.md")
+"""Status page whose top line carries a standing alert (SPEC-024 FR-10.1)."""
+
+
+class DailyDocuments(TypedDict):
+    """The four runtime documents a daily run reads and writes (FR-10, FR-10.1)."""
+
+    health_path: Path
+    marker_path: Path
+    alerts_md: Path
+    status_doc: Path
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -439,7 +514,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--bodies-limit",
         type=int,
         default=200,
-        help="maximum publications to consider per source when back-filling bodies",
+        help=(
+            "maximum publications to request per source when back-filling bodies; a row already in "
+            "the cache does not spend the limit, so a re-run continues where the last one stopped"
+        ),
     )
     ingest.add_argument(
         "--backfill",
@@ -447,10 +525,21 @@ def _build_parser() -> argparse.ArgumentParser:
         help="walk one outlet's own discovery mechanism back to --start (SPEC-020 FR-8)",
     )
     ingest.add_argument(
+        "--daily",
+        action="store_true",
+        help=(
+            "the scheduled daily collection (SPEC-024): every active outlet, bodies cached at "
+            "discovery, one shared request budget, a lock treated as a normal outcome"
+        ),
+    )
+    ingest.add_argument(
         "--max-requests",
         type=int,
         default=None,
-        help="hard cap on requests spent by a --backfill run (FR-10); default 200",
+        help=(
+            "hard cap on requests spent by a --backfill run (FR-10) or by a --daily run "
+            f"(SPEC-024 FR-4, default {DEFAULT_MAX_REQUESTS_PER_RUN}); default 200 for --backfill"
+        ),
     )
     ingest.add_argument(
         "--cursor-dir",
@@ -458,6 +547,38 @@ def _build_parser() -> argparse.ArgumentParser:
         default=Path("data/backfill"),
         help="directory holding resumable --backfill cursors",
     )
+    ingest.add_argument(
+        "--grace-stop",
+        type=int,
+        default=DEFAULT_GRACE_STOP,
+        help="consecutive articles older than --start that end a --backfill walk (SPEC-023 FR-3)",
+    )
+    ingest.add_argument(
+        "--mechanism",
+        default=None,
+        help=(
+            "explicit walk for --backfill when an outlet has more than one (SPEC-023 FR-16, e.g. "
+            "imedi-sitemap-route); default is the outlet's own"
+        ),
+    )
+    ingest.add_argument(
+        "--archive-list",
+        type=Path,
+        default=IMEDI_ARCHIVE_LIST_PATH,
+        help=(
+            "saved Internet-Archive CDX list for --mechanism imedi-archive-list (SPEC-023 FR-17, D-054); "
+            "a file on disk, never a live index query"
+        ),
+    )
+    ingest.add_argument(
+        "--refetch-bodies",
+        action="store_true",
+        help=(
+            "replace cached bodies whose extractor version is not the current one (SPEC-023 FR-13); "
+            "refuses any publication that already carries a topic"
+        ),
+    )
+    ingest.add_argument("--log-dir", type=Path, default=Path("logs"))
 
     stance_web = sub.add_parser("stance-web", help="label stance on web publications (SPEC-018)")
     stance_web.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
@@ -516,6 +637,41 @@ def _build_parser() -> argparse.ArgumentParser:
     report_public.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
     report_public.add_argument("--out", type=Path, default=Path("site/index.html"))
 
+    report_pilot = sub.add_parser(
+        "report-pilot", help="build the pilot agenda report, EN/KA (SPEC-025)"
+    )
+    report_pilot.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
+    report_pilot.add_argument("--run", required=True, help="the stored agenda run to read by id")
+    report_pilot.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="output folder; findings.en.md and findings.ka.md live here",
+    )
+    report_pilot.add_argument(
+        "--generated-on", dest="generated_on", required=True, help="build date (ISO)"
+    )
+    report_pilot.add_argument(
+        "--draft",
+        action="store_true",
+        help="allow missing findings or ka_review.json; banners every page DRAFT",
+    )
+    report_pilot.add_argument("--log-dir", type=Path, default=Path("logs"))
+
+    pilot_ka_review = sub.add_parser(
+        "report-pilot-ka-review",
+        help="record the FR-11a Georgian review hashes for a report folder (SPEC-025)",
+    )
+    pilot_ka_review.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
+    pilot_ka_review.add_argument("--run", required=True, help="the stored agenda run")
+    pilot_ka_review.add_argument(
+        "--out", type=Path, required=True, help="the report output folder holding findings.ka.md"
+    )
+    pilot_ka_review.add_argument(
+        "--reviewed-on", dest="reviewed_on", required=True, help="review date (ISO)"
+    )
+    pilot_ka_review.add_argument("--log-dir", type=Path, default=Path("logs"))
+
     agenda = sub.add_parser("agenda", help="fit one web topic model over a window (SPEC-022)")
     agenda.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
     agenda.add_argument("--start", required=True, help="first day of the window (ISO date)")
@@ -555,12 +711,104 @@ def _build_parser() -> argparse.ArgumentParser:
         default=Path("docs/WEB-TOPIC-COHERENCE.md"),
         help="where to write the G3 coherence sample (FR-18)",
     )
+    agenda.add_argument("--log-dir", type=Path, default=Path("logs"))
 
     agenda_shares = sub.add_parser(
         "agenda-shares", help="print one week's per-outlet topic shares (SPEC-022, read-only)"
     )
     agenda_shares.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
     agenda_shares.add_argument("--week", required=True, help="any day of the week (ISO date)")
+    agenda_shares.add_argument(
+        "--run", default=None, help="the stored agenda run to read (default: the newest)"
+    )
+
+    agenda_coherence = sub.add_parser(
+        "agenda-coherence",
+        help="rebuild the G3 coherence sample from a stored run, with no refit (SPEC-022 A1)",
+    )
+    agenda_coherence.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
+    agenda_coherence.add_argument(
+        "--run", default=None, help="the stored agenda run to rebuild (default: the newest)"
+    )
+    agenda_coherence.add_argument(
+        "--out",
+        type=Path,
+        default=Path("docs/WEB-TOPIC-COHERENCE.md"),
+        help="where to write the sample (FR-18)",
+    )
+    agenda_coherence.add_argument("--log-dir", type=Path, default=Path("logs"))
+
+    agenda_labels = sub.add_parser(
+        "agenda-labels",
+        help="name a stored run's topics through the gateway, without a refit (SPEC-022 §10)",
+    )
+    agenda_labels.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
+    agenda_labels.add_argument(
+        "--run", default=None, help="the stored agenda run to label (default: the newest)"
+    )
+    agenda_labels.add_argument(
+        "--provider", default="deepseek", help="provider key to call (default: deepseek)"
+    )
+    agenda_labels.add_argument(
+        "--validator-provider",
+        default=None,
+        help="second vendor re-labelling the largest topics (FR-17)",
+    )
+    agenda_labels.add_argument(
+        "--relabel",
+        action="store_true",
+        help="ask again for topics that already carry a label",
+    )
+    agenda_labels.add_argument("--env-file", type=Path, default=Path(".env"))
+    agenda_labels.add_argument(
+        "--budget", type=float, default=None, help="monthly cap in USD, overriding .env"
+    )
+    agenda_labels_sub = agenda_labels.add_subparsers(dest="label_action")
+    agenda_labels_review = agenda_labels_sub.add_parser(
+        "review",
+        help="record George's verdicts from a review document, with no model call (D-062 §4)",
+    )
+    agenda_labels_review.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
+    agenda_labels_review.add_argument(
+        "--run", default=None, help="the stored agenda run the verdicts judge"
+    )
+    agenda_labels_review.add_argument(
+        "--from",
+        dest="from_file",
+        type=Path,
+        required=True,
+        help="the review document whose verdict lines are copied (e.g. docs/WEB-TOPIC-LABELS-REVIEW.md)",
+    )
+    agenda_labels_review.add_argument("--reviewer", required=True, help="who recorded the verdicts")
+    agenda_labels_review.add_argument(
+        "--reviewed-on",
+        dest="reviewed_on",
+        required=True,
+        help="the date the verdicts carry (ISO); a re-review is a new date, never an update",
+    )
+    agenda_labels_review.add_argument("--log-dir", type=Path, default=Path("logs"))
+
+    agenda_cleaning = sub.add_parser(
+        "agenda-cleaning",
+        help="show before/after text-cleaning pairs from the stored window (SPEC-022 A4, read-only)",
+    )
+    agenda_cleaning.add_argument("--db", type=Path, default=Path("data/gtaf.duckdb"))
+    agenda_cleaning.add_argument(
+        "--start", required=True, help="first day of the window (ISO date)"
+    )
+    agenda_cleaning.add_argument("--end", required=True, help="last day, inclusive (ISO date)")
+    agenda_cleaning.add_argument(
+        "--limit",
+        type=int,
+        default=CLEANING_REPORT_EXAMPLES,
+        help="how many changed publications to show (A4 asks for 20)",
+    )
+    agenda_cleaning.add_argument(
+        "--out",
+        type=Path,
+        default=Path("docs/WEB-TEXT-CLEANING.md"),
+        help="where to write the before/after report",
+    )
 
     return parser
 
@@ -2045,6 +2293,38 @@ def _cmd_probe(
     return EXIT_OK
 
 
+def _describe_versions(distribution: dict[str, int]) -> str:
+    """Render a body cache's extractor-version distribution for one console line (SPEC-023 FR-13.4).
+
+    Args:
+        distribution: ``{version: bodies}``, as the cache reports it.
+
+    Returns:
+        A human-readable summary, or ``"no bodies"`` when the cache is empty.
+    """
+    if not distribution:
+        return "no bodies"
+    return ", ".join(f"{version}: {count}" for version, count in distribution.items())
+
+
+def _print_backfill_progress(progress: BackfillProgress) -> None:
+    """Print one line while a walk is still running (SPEC-023 FR-11).
+
+    A capped walk spends more than ten minutes per run, so a step that reports only at the end is
+    indistinguishable from one that hung. Flushed, because the line exists to be read live in a log or a
+    terminal — never a title or a body, only counts, a position and a date.
+
+    Args:
+        progress: Where the walk is, as the walk reports it.
+    """
+    oldest = progress.oldest_date.isoformat() if progress.oldest_date else "-"
+    print(
+        f"  {progress.source_id}: request {progress.requests}/{progress.max_requests} | "
+        f"next position {progress.next_position} | oldest {oldest}",
+        flush=True,
+    )
+
+
 def _run_backfill(
     *,
     source: WebSource | None,
@@ -2053,8 +2333,13 @@ def _run_backfill(
     max_requests: int | None,
     cursor_dir: Path,
     store: DuckDBRepository,
+    grace_stop: int = DEFAULT_GRACE_STOP,
+    mechanism: str | None = None,
+    body_cache: WebBodyCache | None = None,
+    logger: logging.Logger | None = None,
+    archive_list: Path = IMEDI_ARCHIVE_LIST_PATH,
 ) -> int:
-    """Walk one outlet's discovery mechanism back to the coverage window (SPEC-020 FR-8).
+    """Walk one outlet's discovery mechanism back to the coverage window (SPEC-020 FR-8, SPEC-023 FR-1).
 
     Args:
         source: The single source to walk, or None when ``--source`` was not given.
@@ -2063,6 +2348,11 @@ def _run_backfill(
         max_requests: Request cap for this run (FR-10), or None for the default.
         cursor_dir: Directory holding resumable cursors.
         store: Publication persistence.
+        grace_stop: Consecutive old articles that end the walk (SPEC-023 FR-3).
+        mechanism: Explicit walk when an outlet has more than one (SPEC-023 FR-16).
+        body_cache: Cache that keeps each walked article's prose (SPEC-023 FR-8).
+        logger: Structured logger for the ``ingest.*`` events (SPEC-023 FR-11).
+        archive_list: Route A's saved CDX list (SPEC-023 FR-17); unused by the other walks.
 
     Returns:
         Process exit code — ``EXIT_CONFIG`` when the request is incoherent, else ``EXIT_OK``.
@@ -2077,14 +2367,23 @@ def _run_backfill(
     if max_requests is not None and max_requests <= 0:
         print("--max-requests must be positive", file=sys.stderr)
         return EXIT_CONFIG
+    if grace_stop <= 0:
+        print("--grace-stop must be positive", file=sys.stderr)
+        return EXIT_CONFIG
 
     result = backfill_source(
         source,
-        BrowserFetcher(delay_s=fetcher_delay),
+        BrowserFetcher(delay_s=delay_for(source.source_id, fetcher_delay)),
         store,
         start=date.fromisoformat(start) if start else DEFAULT_COVERAGE_START,
         max_requests=max_requests if max_requests is not None else DEFAULT_MAX_PAGES,
-        cursor_path=cursor_file(cursor_dir, source.source_id),
+        cursor_path=cursor_file(cursor_dir, cursor_name(source.source_id, mechanism)),
+        body_cache=body_cache,
+        grace_stop=grace_stop,
+        logger=logger,
+        on_progress=_print_backfill_progress,
+        mechanism=mechanism,
+        list_path=archive_list,
     )
 
     if result.refused_reason is not None:
@@ -2097,25 +2396,157 @@ def _run_backfill(
     status = "ok"
     if result.robots_action == "halt":
         status = "robots changed — ask George (walk not started)"
+    elif result.rate_limited_until is not None:
+        retry = f", Retry-After {result.retry_after}s" if result.retry_after is not None else ""
+        status = (
+            f"rate-limited by the outlet{retry} — resting it; do not walk before "
+            f"{result.rate_limited_until.isoformat()}Z, move to the next step (D-052)"
+        )
     elif result.complete:
         status = "complete — reached the coverage start"
+    elif result.stalled_reason is not None:
+        status = f"stalled ({result.stalled_reason}) — this mechanism cannot go further"
     elif result.stopped:
         status = f"stopped ({result.stopped_reason})"
     elif result.robots_changed:
         status = "robots changed (honoured)"
+    if result.low_yield:
+        status += " · low yield"
 
     earliest = result.earliest.isoformat() if result.earliest else "-"
+    yield_text = f"{result.yield_pct:.0f}%" if result.yield_pct is not None else "-"
     print(f"backfill {source.source_id} via {result.mechanism}")
+    if result.archive_probe:
+        # FR-17.4: the pre-walk probe's outcome, printed before the walk's own counts so a reader sees what the
+        # band answered before reading how far the list got.
+        print(f"  probe (FR-17.4), {len(result.archive_probe)} mid-band id(s):")
+        for line in result.archive_probe:
+            print(f"    {line}")
     print(
         f"  requests {result.requests} | fetched {result.fetched} | stored {result.stored} | "
         f"text {result.with_text} | duplicates {result.duplicates} | undated {result.undated} | "
-        f"gaps {result.gaps} | failed {result.failed} | robots-blocked {result.robots_blocked}"
+        f"gaps {result.gaps} | absent pages {result.absent_pages} | failed {result.failed} | "
+        f"robots-blocked {result.robots_blocked}"
     )
-    print(f"  earliest {earliest} | next position {result.next_position} | {status}")
+
+    print(
+        f"  earliest {earliest} | yield {yield_text} (text ÷ fetched) | "
+        f"next position {result.next_position} | {status}"
+    )
+    if result.mechanism == "imedi-archive-list":
+        # FR-17.3: the recovered rows are reported beside the pilot's, never inside them. The two counts are
+        # printed together precisely so a reader cannot mistake one corpus for the other.
+        provenance = store.discovery_source_counts(source_id=source.source_id)
+        parts = " | ".join(f"{kind} {count}" for _source, kind, count in provenance) or "-"
+        print(f"  stored corpus by provenance ({source.source_id}): {parts}")
     print(
         "\nPublications are a separate corpus: counts here are never added to broadcast segments (D-034)."
     )
     return EXIT_OK
+
+
+def _daily_document_paths() -> DailyDocuments:
+    """Return the four runtime documents a daily run reads and writes (FR-10, FR-10.1).
+
+    Returns:
+        Keyword arguments for :func:`~gtaf.application.collection_health.conclude_run`.
+    """
+    return {
+        "health_path": DAILY_HEALTH_FILE,
+        "marker_path": DAILY_ALERT_MARKER,
+        "alerts_md": DAILY_ALERTS_MD,
+        "status_doc": DAILY_STATUS_DOC,
+    }
+
+
+def _cmd_daily_web(
+    *,
+    db_path: Path,
+    source_id: str | None,
+    delay: float,
+    max_requests: int | None,
+    log_dir: Path,
+) -> int:
+    """Run the scheduled daily web collection (SPEC-024).
+
+    Args:
+        db_path: Database file, opened read-write.
+        source_id: One outlet to collect, or None for every active source.
+        delay: Requested delay between requests; never lowered below SPEC-020 FR-5's 2 s floor.
+        max_requests: The run's request budget (FR-4), or None for the derived default.
+        log_dir: Directory the ``collect.*`` events are written to.
+
+    Returns:
+        Process exit code: 0 for success, a lock, or a resting outlet; 1 for a real error or a
+        standing alert (FR-6, FR-10).
+
+    Notes:
+        A lock is caught here and nowhere else: the run cannot open the database at all, so the only
+        honest thing to do is record the outcome, say so, and let the next day's run collect (FR-2).
+    """
+    logger = setup_logging(log_dir)
+    now = datetime.now(UTC).replace(tzinfo=None)
+    effective_delay = max(delay, MIN_DAILY_DELAY)
+    budget = max_requests if max_requests is not None else DEFAULT_MAX_REQUESTS_PER_RUN
+    paths = _daily_document_paths()
+    try:
+        conn = connect(db_path, read_only=False)
+    except DatabaseLockedError:
+        locked = record_locked_run(now=now, logger=logger, **paths)
+        print(
+            "skipped: another writer held the database. Nothing was collected and nothing failed; "
+            "the next run will do the work (SPEC-024 FR-2)."
+        )
+        return daily_exit_code("locked", locked.alert_reason)
+
+    cache = WebBodyCache(BODY_CACHE_ROOT)
+    try:
+        repo = DuckDBRepository(conn)
+        sources = repo.list_web_sources()
+        if source_id:
+            sources = tuple(item for item in sources if item.source_id == source_id)
+            if not sources:
+                print(f"unknown source {source_id!r}", file=sys.stderr)
+                return EXIT_CONFIG
+        fetcher = BrowserFetcher(delay_s=effective_delay)
+        try:
+            run = run_daily(
+                sources,
+                fetcher,
+                repo,
+                cache,
+                now=now,
+                max_requests=budget,
+                listing_limit=DAILY_LISTING_LIMIT,
+                logger=logger,
+            )
+        except Exception as exc:  # noqa: BLE001 - FR-10 records an unexpected exception as a real error
+            # The alternative is a traceback in the task log and no health record: the failure would
+            # then be invisible to the alert, which is the one thing FR-10 exists to prevent.
+            log_event(
+                logger, logging.ERROR, "collect.run", error=type(exc).__name__, outcome="error"
+            )
+            failed = conclude_run(outcome="error", now=now, logger=logger, **paths)
+            print(f"daily collection failed: {type(exc).__name__}")
+            return daily_exit_code("error", failed.alert_reason)
+        conclusion = conclude_run(
+            outcome=run.outcome,
+            now=now,
+            zero_stored=run.zero_stored,
+            robots=run.robots,
+            logger=logger,
+            **paths,
+        )
+        print(render_daily_summary(run, repo.list_web_sources(), cache.versions()))
+        if conclusion.alert_reason is not None:
+            print(
+                f"ALERT {conclusion.alert_reason}: consecutive failures "
+                f"{conclusion.record.consecutive_failures}; see {DAILY_ALERTS_MD} and "
+                f"{DAILY_ALERT_MARKER}"
+            )
+        return daily_exit_code(run.outcome, conclusion.alert_reason)
+    finally:
+        conn.close()
 
 
 def _cmd_ingest_web(
@@ -2133,6 +2564,12 @@ def _cmd_ingest_web(
     backfill: bool = False,
     max_requests: int | None = None,
     cursor_dir: Path = Path("data/backfill"),
+    grace_stop: int = DEFAULT_GRACE_STOP,
+    mechanism: str | None = None,
+    refetch: bool = False,
+    daily: bool = False,
+    log_dir: Path = Path("logs"),
+    archive_list: Path = IMEDI_ARCHIVE_LIST_PATH,
 ) -> int:
     """Ingest web publications (SPEC-018).
 
@@ -2146,14 +2583,30 @@ def _cmd_ingest_web(
         end: Last day to include (ISO date).
         redate: Re-fetch undated articles to fill their publication dates (SPEC-020 FR-9).
         bodies: Back-fill article bodies into the agenda cache (SPEC-022 §4.4).
-        bodies_limit: Maximum publications to consider per source when back-filling bodies.
+        bodies_limit: Maximum publications to request per source when back-filling bodies (a cached row
+            does not spend the limit, so a re-run continues).
         backfill: Walk one outlet's own discovery mechanism back to ``start`` (SPEC-020 FR-8).
-        max_requests: Hard cap on requests for a ``backfill`` run (FR-10).
+        max_requests: Hard cap on requests for a ``backfill`` run (FR-10) or a ``daily`` run
+            (SPEC-024 FR-4).
         cursor_dir: Directory holding resumable backfill cursors.
+        grace_stop: Consecutive old articles that end a ``backfill`` walk (SPEC-023 FR-3).
+        mechanism: Explicit walk when an outlet has more than one (SPEC-023 FR-16).
+        refetch: Replace cached bodies whose extractor version is not current (SPEC-023 FR-13).
+        daily: Run the scheduled daily collection instead of the manual ingest (SPEC-024).
+        log_dir: Directory for the JSON log the walks write their ``ingest.*`` events to.
+        archive_list: Saved Internet-Archive CDX list route A replays (SPEC-023 FR-17).
 
     Returns:
         Process exit code.
     """
+    if daily:
+        return _cmd_daily_web(
+            db_path=db_path,
+            source_id=source_id,
+            delay=delay,
+            max_requests=max_requests,
+            log_dir=log_dir,
+        )
     conn = connect(db_path, read_only=False)
     try:
         repo = DuckDBRepository(conn)
@@ -2171,22 +2624,61 @@ def _cmd_ingest_web(
                 max_requests=max_requests,
                 cursor_dir=cursor_dir,
                 store=repo,
+                grace_stop=grace_stop,
+                mechanism=mechanism,
+                body_cache=WebBodyCache(BODY_CACHE_ROOT),
+                logger=setup_logging(log_dir),
+                archive_list=archive_list,
             )
         if redate:
             fetcher = BrowserFetcher(delay_s=delay)
             print(f"{'source':12} {'redated':>7}")
             for source in sources:
+                fetcher.delay_s = delay_for(source.source_id, delay)
                 written = redate_undated(source, fetcher, repo)
                 print(f"{source.source_id:12} {written:>7}")
+            return EXIT_OK
+        if refetch:
+            cache = WebBodyCache(BODY_CACHE_ROOT)
+            logger = setup_logging(log_dir)
+            fetcher = BrowserFetcher(delay_s=delay)
+            print(
+                f"{'source':12} {'cached':>7} {'stale':>6} {'refetched':>10} {'no body':>7} "
+                f"{'refused':>7} {'blocked':>7} {'failed':>6} {'left':>5}"
+            )
+            for source in sources:
+                fetcher.delay_s = delay_for(source.source_id, delay)
+                refreshed = refetch_bodies(
+                    source,
+                    fetcher,
+                    repo,
+                    cache,
+                    limit=bodies_limit,
+                    pause=delay,
+                    logger=logger,
+                )
+                print(
+                    f"{refreshed.source_id:12} {refreshed.cached:>7} {refreshed.stale:>6} "
+                    f"{refreshed.refetched:>10} {refreshed.no_body:>7} {refreshed.refused:>7} "
+                    f"{refreshed.blocked:>7} {refreshed.failed:>6} {refreshed.remaining_stale:>5}"
+                )
+            distribution = cache.versions()
+            print(f"\ncache now holds: {_describe_versions(distribution)}")
+            print(
+                "A body is replaced only when its recorded extractor version is not the current one, and "
+                "never when a publication carries a topic: the body a fit used is evidence (SPEC-023 FR-13)."
+            )
             return EXIT_OK
         if bodies:
             cache = WebBodyCache(BODY_CACHE_ROOT)
             fetcher = BrowserFetcher(delay_s=delay)
+            print(f"body cache holds: {_describe_versions(cache.versions())}")
             print(
                 f"{'source':12} {'attempted':>9} {'recovered':>9} {'cached':>6} {'no body':>7} "
                 f"{'blocked':>7} {'failed':>6}"
             )
             for source in sources:
+                fetcher.delay_s = delay_for(source.source_id, delay)
                 filled = backfill_bodies(
                     source,
                     fetcher,
@@ -2197,6 +2689,15 @@ def _cmd_ingest_web(
                     start=date.fromisoformat(start) if start else None,
                     end=date.fromisoformat(end) if end else None,
                 )
+                if filled.mixed_versions:
+                    print(
+                        f"\nthe body cache holds more than one extractor version "
+                        f"({_describe_versions(filled.versions)}), so this pass refuses to run: a corpus "
+                        f"half-read by one set of rules and half by another describes neither. "
+                        f"Run `gtaf ingest-web --refetch-bodies` first (SPEC-023 FR-13.4).",
+                        file=sys.stderr,
+                    )
+                    return EXIT_ERROR
                 print(
                     f"{filled.source_id:12} {filled.attempted:>9} {filled.recovered:>9} "
                     f"{filled.already_cached:>6} {filled.no_body:>7} {filled.blocked:>7} "
@@ -2604,6 +3105,7 @@ def _cmd_agenda(
     env_file: Path,
     budget: float | None,
     coherence_out: Path,
+    log_dir: Path = Path("logs"),
 ) -> int:
     """Fit one web topic model over a window and store the agenda (SPEC-022).
 
@@ -2621,14 +3123,17 @@ def _cmd_agenda(
         env_file: Path to `.env`.
         budget: Monthly cap in USD, or None.
         coherence_out: Where the G3 coherence sample is written (FR-18).
+        log_dir: Directory for the JSON log.
 
     Returns:
         Process exit code.
 
     Notes:
         A `title_only` fit is refused as an agenda: it is a control comparison only (D-042), so the only
-        way to run one is the eval spike, not this command.
+        way to run one is the eval spike, not this command. A completed fit exits 0 even when its markdown
+        sample cannot be written: the run is stored and the failure is reported, not raised (SPEC-022 A5.7).
     """
+    logger = setup_logging(log_dir)
     if strategy == "title_only":
         print(
             "title_only is a control comparison, not an agenda (D-042). Measure it with "
@@ -2669,7 +3174,12 @@ def _cmd_agenda(
         result = run_agenda(
             repo,
             WebBodyCache(BODY_CACHE_ROOT),
-            WebTopicsEngine(model_name=model, min_topic_size=min_topic_size, strategy=strategy),
+            WebTopicsEngine(
+                model_name=model,
+                min_topic_size=min_topic_size,
+                strategy=strategy,
+                cache=repo,
+            ),
             repo,
             start=window_start,
             end=window_end,
@@ -2679,6 +3189,8 @@ def _cmd_agenda(
             validator=validator,
             min_publications=min_publications,
             min_topic_size=min_topic_size,
+            model_id=model,
+            chunker_version=CHUNKER_VERSION,
         )
     except BudgetExceededError as exc:
         print(f"refused: {exc}", file=sys.stderr)
@@ -2688,16 +3200,7 @@ def _cmd_agenda(
         return EXIT_CONFIG
     finally:
         conn.close()
-    _write_coherence_sample(
-        coherence_out,
-        result.coherence,
-        run_id=result.run_id,
-        method_version=result.method_version,
-        window_start=result.window_start,
-        window_end=result.window_end,
-        n_topics=result.n_topics,
-    )
-    return _print_agenda_result(result)
+    return _finish_agenda(result, out=coherence_out, logger=logger)
 
 
 def _write_coherence_sample(
@@ -2709,7 +3212,11 @@ def _write_coherence_sample(
     window_start: date,
     window_end: date,
     n_topics: int,
-) -> None:
+    dominance: tuple[OutletDominance, ...] | None = None,
+    provenance: HeadlineProvenance | None = None,
+    rebuilt: bool = False,
+    logger: logging.Logger | None = None,
+) -> bool:
     """Write the G3 coherence sample and say where it went (FR-18).
 
     Args:
@@ -2720,29 +3227,103 @@ def _write_coherence_sample(
         window_start: First day of the fitted window.
         window_end: Last day, inclusive.
         n_topics: Topics the run discovered.
+        dominance: Each topic's largest outlet and its share (D-057), or None for a caller that cannot count it.
+        provenance: The stored vectors that judged a rebuilt sample, or None (FR-A4.7).
+        rebuilt: Whether the sample came from a stored run, so the header says so.
+        logger: Structured logger for ``agenda.coherence_write_failed``; None silences the event.
+
+    Returns:
+        True when the file was written, False when the destination refused it — which is not a failure of
+        the run, because the run is already stored (SPEC-022 A5.7).
 
     Notes:
-        Writing after the run succeeded means a failed fit leaves the previous sample in place rather than
-        replacing it with a partial one. The file states that G3 is pending until George records a verdict
-        (FR-19), so its presence is never read as an approval.
+        The document is rendered first and written to ``<name>.tmp`` beside it, then moved into place with
+        :func:`os.replace`: a refused or interrupted write can never leave a partial sample where a complete
+        one was. Writing after the run succeeded means a failed fit leaves the previous sample in place too.
+        The file states that G3 is pending until George records a verdict (FR-19), so its presence is never
+        read as an approval.
     """
+    text = render_coherence_markdown(
+        entries,
+        run_id=run_id,
+        method_version=method_version,
+        window_start=window_start,
+        window_end=window_end,
+        n_topics=n_topics,
+        generated_on=date.today(),
+        verdict=recorded_g3_verdict(run_id),
+        dominance=dominance,
+        provenance=provenance,
+        rebuilt=rebuilt,
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        render_coherence_markdown(
-            entries,
-            run_id=run_id,
-            method_version=method_version,
-            window_start=window_start,
-            window_end=window_end,
-            n_topics=n_topics,
-            generated_on=date.today(),
-        ),
-        encoding="utf-8",
+    temporary = path.with_name(f"{path.name}.tmp")
+    try:
+        temporary.write_text(text, encoding="utf-8")
+        os.replace(temporary, path)
+    except OSError as exc:
+        if temporary.exists():
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+        if logger is not None:
+            log_event(
+                logger,
+                logging.WARNING,
+                "agenda.coherence_write_failed",
+                run=run_id,
+                path=str(path),
+                error=str(exc),
+            )
+        return False
+    if recorded_g3_verdict(run_id):
+        print(
+            f"coherence sample: {len(entries)} topic(s) written to {path}; the recorded G3 verdict for this run "
+            f"is printed at the top (docs/steering/decisions.md)"
+        )
+    else:
+        print(
+            f"coherence sample: {len(entries)} topic(s) written to {path} for G3 (pending until George "
+            f"records a verdict; FR-19 keeps topic figures out of reports until then)"
+        )
+    return True
+
+
+def _finish_agenda(result: AgendaResult, *, out: Path, logger: logging.Logger | None = None) -> int:
+    """Report a finished fit, then write its G3 sample; a refused write never fails the command (A5.7).
+
+    Args:
+        result: The run summary — the fit is already stored when this is called.
+        out: Where the coherence sample goes (FR-18).
+        logger: Structured logger for ``agenda.coherence_write_failed``.
+
+    Returns:
+        ``0``, the run's own outcome. A document that could not be written is reported on stderr and does
+        not turn a stored fit into an error: the pilot's 85-minute fit was lost from view by a
+        `PermissionError` on the doc write, and the fix is to say so and keep the run's evidence visible.
+
+    Notes:
+        The run is printed **before** the write, so its id and figures are on screen even when the writer
+        fails. Rebuilding the sample later is `gtaf agenda-coherence --run <id>`.
+    """
+    code = _print_agenda_result(result)
+    written = _write_coherence_sample(
+        out,
+        result.coherence,
+        run_id=result.run_id,
+        method_version=result.method_version,
+        window_start=result.window_start,
+        window_end=result.window_end,
+        n_topics=result.n_topics,
+        dominance=result.dominance,
+        logger=logger,
     )
-    print(
-        f"coherence sample: {len(entries)} topic(s) written to {path} for G3 (pending until George "
-        f"records a verdict; FR-19 keeps topic figures out of reports until then)"
-    )
+    if not written:
+        print(
+            f"run {result.run_id} is stored, but its G3 sample was not written to {out}; rebuild it with "
+            f"`gtaf agenda-coherence --run {result.run_id}`",
+            file=sys.stderr,
+        )
+    return code
 
 
 def _print_agenda_result(result: AgendaResult) -> int:
@@ -2776,6 +3357,20 @@ def _print_agenda_result(result: AgendaResult) -> int:
         )
     if result.n_truncated:
         print(f"{result.n_truncated} text(s) were truncated to the embedding window (§4.3).")
+    if result.n_duplicates_collapsed:
+        print(
+            f"{result.n_duplicates_collapsed} publication(s) repeated another publication's text inside their "
+            f"outlet and were fitted once (A4); each still carries its topic."
+        )
+    print(
+        f"boilerplate list frozen: {result.boilerplate_file} (sha256 {result.boilerplate_sha256})"
+    )
+    if result.dominance:
+        single = sum(1 for row in result.dominance if row.single_outlet)
+        print(
+            f"single-outlet topics: {single} of {len(result.dominance)} carry "
+            f"≥{SINGLE_OUTLET_SHARE:.0%} from one outlet (D-057; listed in the coherence sample)"
+        )
     if result.label_agreement is not None:
         print(
             f"label agreement between vendors: {result.label_agreement:.0%} over "
@@ -2791,15 +3386,18 @@ def _print_agenda_result(result: AgendaResult) -> int:
     return EXIT_OK
 
 
-def _cmd_agenda_shares(*, db_path: Path, week: str) -> int:
-    """Print one week's per-outlet topic shares from the stored agenda (SPEC-022, read-only).
+def _cmd_agenda_shares(*, db_path: Path, week: str, run_id: str | None = None) -> int:
+    """Print one week's per-outlet topic shares from a stored agenda (SPEC-022, read-only).
 
     Args:
         db_path: Database file, opened read-only.
         week: Any day of the week to print (ISO date).
+        run_id: The agenda run to read, or None for the newest stored run. Naming the run keeps a
+            report's figures tied to the fit they were written from (D-061).
 
     Returns:
-        Process exit code: ``2`` when the stored run's own gates refuse it (FR-13).
+        Process exit code: ``2`` when the stored run's own gates refuse it, or when the named run is
+        not stored (FR-13).
     """
     try:
         day = date.fromisoformat(week)
@@ -2810,7 +3408,7 @@ def _cmd_agenda_shares(*, db_path: Path, week: str) -> int:
     conn = open_database(db_path, read_only=True)
     try:
         repo = DuckDBRepository(conn)
-        result = agenda_shares(repo, repo, week=day)
+        result = agenda_shares(repo, repo, week=day, run_id=run_id)
     except LookupError as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_CONFIG
@@ -2838,10 +3436,521 @@ def _cmd_agenda_shares(*, db_path: Path, week: str) -> int:
         "\nShares are within an outlet-week and include the unclassified remainder (G-7); they are "
         "not airtime and are never added to broadcast figures (D-034)."
     )
+    verdict = recorded_g3_verdict(result.run_id)
+    print()
+    for line in g3_status_lines(verdict):
+        print(line)
+    return EXIT_OK
+
+
+def _cmd_agenda_labels(
+    *,
+    db_path: Path,
+    env_file: Path,
+    run_id: str | None,
+    provider: str,
+    validator_provider: str | None,
+    relabel: bool,
+    budget: float | None,
+) -> int:
+    """Name a stored run's topics through the gateway, without refitting it (SPEC-022 §10).
+
+    Args:
+        db_path: Database file, opened read-write: the labels are written to the stored run.
+        env_file: Path to `.env`.
+        run_id: The run to label, or None for the newest stored run.
+        provider: Provider key for the primary labels.
+        validator_provider: Second vendor for the FR-17 check, or None.
+        relabel: Ask again for topics that already carry a label.
+        budget: Monthly cap in USD, or None for the default.
+
+    Returns:
+        Process exit code: ``2`` for a config refusal (unknown run, budget, bad provider), ``5`` when a
+        provider's quota is exhausted, ``0`` otherwise.
+
+    Notes:
+        The pilot run stored ``label_ka`` NULL for all 122 topics; the labels were produced inside the fit
+        and that fit ran without a provider. This command is the missing step — it spends money, so the
+        estimate is printed with the refusal and the `llm_calls` cache makes a repeat pass free.
+    """
+    if validator_provider and validator_provider == provider:
+        print(
+            "--validator-provider must be a different vendor: agreement with itself measures nothing",
+            file=sys.stderr,
+        )
+        return EXIT_CONFIG
+
+    conn = connect(db_path, read_only=False)
+    try:
+        repo = DuckDBRepository(conn)
+        gateway = _gateway(conn, env_file, budget)
+        try:
+            labeller = GatewayTopicLabeller(gateway, provider=provider)
+            validator = (
+                GatewayTopicLabeller(gateway, provider=validator_provider)
+                if validator_provider
+                else None
+            )
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return EXIT_CONFIG
+        try:
+            result = label_stored_topics(
+                repo,
+                labeller,
+                validator=validator,
+                run_id=run_id,
+                relabel=relabel,
+            )
+        except LookupError as exc:
+            print(str(exc), file=sys.stderr)
+            return EXIT_CONFIG
+        except AgendaBudgetExceededError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return EXIT_CONFIG
+        except QuotaExceededError as exc:
+            print(
+                f"blocked: {exc}. The labels written before the quota ran out are stored.",
+                file=sys.stderr,
+            )
+            return EXIT_BLOCKED
+        topics = repo.stored_web_topics(result.run_id)
+    finally:
+        conn.close()
+
     print(
-        "G3 is pending: no verdict is recorded for the coherence sample "
-        "(docs/WEB-TOPIC-COHERENCE.md), so these figures are for internal reading and no report presents "
-        "them as a finding (FR-19)."
+        f"run {result.run_id}: {result.labelled} topic(s) named, {result.skipped} unusable reply(ies), "
+        f"{result.n_topics} stored in total"
+    )
+    if result.validator_model is None:
+        print("  cross-vendor agreement: not asked (no --validator-provider)")
+    elif result.agreement is None:
+        print(
+            f"  cross-vendor agreement: not measured ({result.validator_model}, "
+            f"{result.n_validated} topic(s) compared)"
+        )
+    else:
+        print(
+            f"  cross-vendor agreement: {result.agreement:.0%} over {result.n_validated} topic(s) "
+            f"({result.validator_model})"
+        )
+    print("\n  topic  size  label")
+    for topic in sorted(topics, key=lambda t: (-t.n_assignments, t.topic_id))[:20]:
+        label = topic.label or "(unlabelled)"
+        print(f"  {topic.topic_id:>5} {topic.n_assignments:>5}  {label}")
+    return EXIT_OK
+
+
+def _cmd_agenda_labels_review(
+    *,
+    db_path: Path,
+    run_id: str | None,
+    from_file: Path,
+    reviewer: str,
+    reviewed_on: str,
+    log_dir: Path = Path("logs"),
+) -> int:
+    """Record George's verdicts on a stored run's topic labels, with no model call (D-062 §4).
+
+    Args:
+        db_path: Database file, opened read-write: the verdicts are rows.
+        run_id: The run the verdicts judge, or None for the newest stored run.
+        from_file: The review document whose ``verdict:`` lines are copied.
+        reviewer: Who recorded the verdicts.
+        reviewed_on: ISO date the verdicts carry; a re-review is a new date, never an update.
+        log_dir: Where the run log is written.
+
+    Returns:
+        Process exit code: ``2`` when the date, the document or the run is refused (an unreadable
+        document, a topic the run does not store, an unknown run), ``0`` otherwise.
+
+    Notes:
+        The write path is the document: the parser reads the verdict lines, so the row and the file
+        cannot disagree, and nothing is asked of a model — a reviewed name is a person's words, copied
+        (D-062 §4). A re-run of the same document on the same date records nothing new and says how
+        much was already there.
+    """
+    try:
+        day = date.fromisoformat(reviewed_on)
+    except ValueError as exc:
+        print(f"invalid --reviewed-on date: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    try:
+        document = from_file.read_text(encoding="utf-8")
+    except OSError as exc:
+        print(f"cannot read {from_file}: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+
+    conn = open_database(db_path, read_only=False)
+    try:
+        repo = DuckDBRepository(conn)
+        result = record_label_reviews(
+            repo,
+            run_id=run_id,
+            document=document,
+            reviewer=reviewer,
+            reviewed_on=day,
+            source=str(from_file).replace("\\", "/"),
+        )
+    except (ReviewDocumentError, ValueError) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    except LookupError as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_CONFIG
+    finally:
+        conn.close()
+
+    logger = setup_logging(log_dir)
+    log_event(
+        logger,
+        20,
+        "agenda.labels_reviewed",
+        run_id=result.run_id,
+        recorded=result.recorded,
+        already_recorded=result.already_recorded,
+        reviewer=reviewer,
+        reviewed_on=day.isoformat(),
+        source=str(from_file),
+    )
+    print(
+        f"run {result.run_id}: {result.recorded} verdict(s) recorded, "
+        f"{result.already_recorded} already recorded for {day.isoformat()} "
+        f"(reviewer {reviewer}, from {from_file})"
+    )
+    print(
+        "  agenda-shares and the coherence sample now print the reviewed name; the labeller's "
+        "proposal stays in web_topics untouched (D-062 §4)."
+    )
+    return EXIT_OK
+
+
+def _cmd_agenda_coherence(
+    *, db_path: Path, run_id: str | None, out: Path, log_dir: Path = Path("logs")
+) -> int:
+    """Rebuild the G3 coherence sample from a stored run and write it (SPEC-022 A1, read-only).
+
+    Args:
+        db_path: Database file, opened read-only: a rebuild never writes the corpus.
+        run_id: The run to rebuild, or None for the newest stored run.
+        out: Destination file for the sample.
+        log_dir: Directory for the JSON log.
+
+    Returns:
+        Process exit code: ``2`` when no such run is stored, ``0`` otherwise — a document that could not be
+        written is reported on stderr and does not make the rebuild look like a failed read (A5.7).
+
+    Notes:
+        The command exists so a presentation fix costs nothing: re-running the pilot fit would cost
+        two hours and a provider call, and the run already stored everything the sample needs.
+    """
+    logger = setup_logging(log_dir)
+    conn = open_database(db_path, read_only=True)
+    try:
+        repo = DuckDBRepository(conn)
+        sample = coherence_from_store(repo, run_id=run_id)
+    except LookupError as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_CONFIG
+    finally:
+        conn.close()
+
+    written = _write_coherence_sample(
+        out,
+        sample.entries,
+        run_id=sample.run_id,
+        method_version=sample.method_version,
+        window_start=sample.window_start,
+        window_end=sample.window_end,
+        n_topics=sample.n_topics,
+        dominance=sample.dominance,
+        provenance=sample.provenance,
+        rebuilt=True,
+        logger=logger,
+    )
+    if not written:
+        print(
+            f"run {sample.run_id} is stored, but its G3 sample was not written to {out}; the rebuild read "
+            f"everything it needed, so re-run this command once the destination is writable",
+            file=sys.stderr,
+        )
+        return EXIT_OK
+    counted = sum(entry.n_assignments for entry in sample.entries)
+    print(
+        f"rebuilt from the stored run, no fit and no label call: {counted} assignment(s) counted "
+        "over the window"
+    )
+    return EXIT_OK
+
+
+def _cmd_agenda_cleaning(*, db_path: Path, start: str, end: str, limit: int, out: Path) -> int:
+    """Show before/after text-cleaning pairs from the stored window (SPEC-022 A4, read-only).
+
+    Args:
+        db_path: Database file, opened read-only: the report describes the corpus, it never writes it.
+        start: First day of the window (ISO date).
+        end: Last day, inclusive (ISO date).
+        limit: How many changed publications to show; A4 asks for twenty.
+        out: Destination file for the report.
+
+    Returns:
+        Process exit code: ``2`` for a bad date or an empty window, ``0`` otherwise.
+
+    Notes:
+        Nothing is embedded and no provider is called, so the report is free and can be regenerated at will.
+        It exists because a cleaning rule nobody can see is a rule nobody can check, and because George asked
+        for twenty before/after examples when he approved A4.
+    """
+    try:
+        window_start = date.fromisoformat(start)
+        window_end = date.fromisoformat(end)
+    except ValueError as exc:
+        print(f"invalid date: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    if window_start > window_end:
+        print("--start is after --end", file=sys.stderr)
+        return EXIT_CONFIG
+    if limit <= 0:
+        print("--limit must be positive", file=sys.stderr)
+        return EXIT_CONFIG
+
+    conn = open_database(db_path, read_only=True)
+    try:
+        repo = DuckDBRepository(conn)
+        publications = repo.list_window_publications(start=window_start, end=window_end)
+        bodies = WebBodyCache(BODY_CACHE_ROOT)
+        examples = cleaning_examples(publications, bodies, limit=limit)
+        boilerplate = measure_outlet_boilerplate(publications, bodies)
+    finally:
+        conn.close()
+
+    if not publications:
+        print(
+            f"no publications are stored between {window_start} and {window_end}; nothing to clean",
+            file=sys.stderr,
+        )
+        return EXIT_CONFIG
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(
+        render_cleaning_markdown(
+            examples,
+            window_start=window_start,
+            window_end=window_end,
+            generated_on=date.today(),
+            requested=limit,
+            boilerplate=boilerplate,
+        ),
+        encoding="utf-8",
+    )
+    with_phrases = [row for row in boilerplate if row.phrases]
+    not_measured = [row.source_id for row in boilerplate if not row.measured]
+    printable = sum(len(row.phrases) for row in with_phrases)
+    print(
+        f"cleaning report: showing {len(examples)} A4-cleaned publication(s) of {len(publications)} stored, "
+        f"{printable} boilerplate phrase(s) across {len(with_phrases)} outlet(s), written to {out}"
+    )
+    if not_measured:
+        print(
+            f"not measured (fewer than {BOILERPLATE_MIN_OUTLET_DOCUMENTS} documents in the window): "
+            f"{', '.join(not_measured)}"
+        )
+    return EXIT_OK
+
+
+def _git_commit() -> str:
+    """Return the current git commit hash, or ``"unknown"`` outside a checkout (FR-15, FR-18)."""
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return "unknown"
+    value = completed.stdout.strip()
+    return value if completed.returncode == 0 and value else "unknown"
+
+
+def _read_optional(path: Path) -> str | None:
+    """Return the file's UTF-8 text, or None when it does not exist / cannot be read."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
+
+
+def _cmd_report_pilot(
+    *,
+    db_path: Path,
+    run_id: str,
+    out_path: Path,
+    generated_on: str,
+    draft: bool,
+    log_dir: Path = Path("logs"),
+) -> int:
+    """Build the pilot agenda report, EN/KA, into ``out_path`` (SPEC-025).
+
+    Args:
+        db_path: Database file, opened read-only: the report never writes the corpus.
+        run_id: The stored run to read by id, never as the newest.
+        out_path: Output folder; ``findings.en.md``, ``findings.ka.md`` and ``ka_review.json`` are
+            read from here and the seven outputs written here.
+        generated_on: The build date (ISO), printed in the footer and the manifest.
+        draft: Allow missing findings or review record, banner every page ``DRAFT``.
+        log_dir: Directory for the JSON log.
+
+    Returns:
+        Process exit code: ``0`` ok, ``2`` refused (gate, integrity, findings, string table, review
+        record), ``1``/``3``/``4`` from the shared database contract.
+    """
+    try:
+        day = date.fromisoformat(generated_on)
+    except ValueError as exc:
+        print(f"invalid --generated-on date: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+
+    logger = setup_logging(log_dir)
+    log_event(logger, 20, "report.started", run_id=run_id, out=str(out_path), draft=draft)
+    findings_en = _read_optional(out_path / "findings.en.md")
+    findings_ka = _read_optional(out_path / "findings.ka.md")
+    ka_review_text = _read_optional(out_path / "ka_review.json")
+
+    conn = open_database(db_path, read_only=True)
+    try:
+        repo = DuckDBRepository(conn)
+        report = build_pilot_report(
+            repo,
+            run_id=run_id,
+            generated_on=day,
+            git_commit=_git_commit(),
+            findings_en=findings_en,
+            findings_ka=findings_ka,
+            ka_review_text=ka_review_text,
+            draft=draft,
+            strings_ka=dict(PILOT_STRINGS_KA),
+            string_keys=tuple(PILOT_STRINGS),
+            out_dir=str(out_path).replace("\\", "/"),
+        )
+    except PilotRefusedError as exc:
+        log_event(logger, 30, "report.gate_refused", run_id=run_id, reason=str(exc))
+        print(f"refused: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    finally:
+        conn.close()
+
+    outputs = render_pilot_outputs(report)
+    for relative, text in outputs:
+        target = out_path / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8", newline="\n")
+    for warning in report.warnings:
+        print(
+            f"traceability warning: findings number {warning!r} appears in no generated table",
+            file=sys.stderr,
+        )
+    if report.warnings:
+        log_event(
+            logger,
+            30,
+            "report.traceability_warning",
+            run_id=run_id,
+            count=len(report.warnings),
+            numbers=list(report.warnings),
+        )
+    log_event(
+        logger,
+        20,
+        "report.written",
+        run_id=run_id,
+        path=str(out_path),
+        files=len(outputs),
+        draft=draft,
+    )
+    print(
+        f"wrote {len(outputs)} files to {out_path} for run {run_id[:8]} "
+        f"(generated {report.generated_on.isoformat()})"
+    )
+    if report.ka_banner:
+        print(f"ka review state: {report.ka_banner} — banner added to report.ka.html only")
+    return EXIT_OK
+
+
+def _cmd_report_pilot_ka_review(
+    *,
+    db_path: Path,
+    run_id: str,
+    out_path: Path,
+    reviewed_on: str,
+    log_dir: Path = Path("logs"),
+) -> int:
+    """Record the FR-11a Georgian review hashes in ``<out>/ka_review.json`` (SPEC-025).
+
+    Args:
+        db_path: Database file, opened read-only.
+        run_id: The stored run whose 20 labels are hashed.
+        out_path: The report folder holding ``findings.ka.md``; the record is written here.
+        reviewed_on: The date the review is recorded under (ISO).
+        log_dir: Directory for the JSON log.
+
+    Returns:
+        Process exit code: ``2`` when ``findings.ka.md`` is missing, a ``ka`` key is missing or a
+        named topic has no review row (nothing is written), ``0`` otherwise.
+    """
+    try:
+        day = date.fromisoformat(reviewed_on)
+    except ValueError as exc:
+        print(f"invalid --reviewed-on date: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    logger = setup_logging(log_dir)
+    findings_ka = _read_optional(out_path / "findings.ka.md")
+    conn = open_database(db_path, read_only=True)
+    try:
+        repo = DuckDBRepository(conn)
+        if repo.agenda_run(run_id) is None:
+            raise PilotRefusedError(f"run {run_id} is not a stored agenda run")
+        reviews = repo.web_topic_label_reviews_latest(run_id)
+        labels_ka = {
+            topic_id: review.label_ka
+            for topic_id, review in reviews.items()
+            if review.label_ka and review.label_ka.strip()
+        }
+        record = build_ka_review_record(
+            strings_ka=dict(PILOT_STRINGS_KA),
+            labels_ka=labels_ka,
+            findings_ka=findings_ka,
+            reviewed_on=day,
+        )
+    except PilotRefusedError as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+    finally:
+        conn.close()
+
+    out_path.mkdir(parents=True, exist_ok=True)
+    record_path = out_path / "ka_review.json"
+    record_path.write_text(ka_review_json(record), encoding="utf-8", newline="\n")
+    print(
+        f"wrote {record_path} (run {run_id[:8]}, reviewed_on {day.isoformat()}); "
+        "every hash it records:"
+    )
+    strings = record["strings"]
+    labels = record["labels_ka"]
+    if isinstance(strings, dict):
+        for key, digest in strings.items():
+            print(f"  sha256 strings[{key}] = {digest}")
+    if isinstance(labels, dict):
+        for key, digest in labels.items():
+            print(f"  sha256 labels_ka[{key}] = {digest}")
+    print(f"  sha256 findings_ka_sha256 = {record['findings_ka_sha256']}")
+    log_event(
+        logger,
+        20,
+        "report.ka_review_recorded",
+        run_id=run_id,
+        path=str(record_path),
+        reviewed_on=day.isoformat(),
     )
     return EXIT_OK
 
@@ -2915,6 +4024,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_runs(db_path=args.db, limit=args.limit)
         if args.command == "report-public":
             return _cmd_report_public(db_path=args.db, out_path=args.out)
+        if args.command == "report-pilot":
+            return _cmd_report_pilot(
+                db_path=args.db,
+                run_id=args.run,
+                out_path=args.out,
+                generated_on=args.generated_on,
+                draft=bool(args.draft),
+                log_dir=args.log_dir,
+            )
+        if args.command == "report-pilot-ka-review":
+            return _cmd_report_pilot_ka_review(
+                db_path=args.db,
+                run_id=args.run,
+                out_path=args.out,
+                reviewed_on=args.reviewed_on,
+                log_dir=args.log_dir,
+            )
         if args.command == "agenda":
             return _cmd_agenda(
                 db_path=args.db,
@@ -2930,9 +4056,41 @@ def main(argv: Sequence[str] | None = None) -> int:
                 env_file=args.env_file,
                 budget=args.budget,
                 coherence_out=args.coherence_out,
+                log_dir=args.log_dir,
             )
         if args.command == "agenda-shares":
-            return _cmd_agenda_shares(db_path=args.db, week=args.week)
+            return _cmd_agenda_shares(db_path=args.db, week=args.week, run_id=args.run)
+        if args.command == "agenda-coherence":
+            return _cmd_agenda_coherence(
+                db_path=args.db, run_id=args.run, out=args.out, log_dir=args.log_dir
+            )
+        if args.command == "agenda-labels":
+            if args.label_action == "review":
+                return _cmd_agenda_labels_review(
+                    db_path=args.db,
+                    run_id=args.run,
+                    from_file=args.from_file,
+                    reviewer=args.reviewer,
+                    reviewed_on=args.reviewed_on,
+                    log_dir=args.log_dir,
+                )
+            return _cmd_agenda_labels(
+                db_path=args.db,
+                env_file=args.env_file,
+                run_id=args.run,
+                provider=args.provider,
+                validator_provider=args.validator_provider,
+                relabel=args.relabel,
+                budget=args.budget,
+            )
+        if args.command == "agenda-cleaning":
+            return _cmd_agenda_cleaning(
+                db_path=args.db,
+                start=args.start,
+                end=args.end,
+                limit=args.limit,
+                out=args.out,
+            )
         if args.command == "review-web":
             return _cmd_review_web(
                 db_path=args.db,
@@ -2990,6 +4148,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 backfill=args.backfill,
                 max_requests=args.max_requests,
                 cursor_dir=args.cursor_dir,
+                grace_stop=args.grace_stop,
+                mechanism=args.mechanism,
+                refetch=args.refetch_bodies,
+                daily=args.daily,
+                log_dir=args.log_dir,
+                archive_list=args.archive_list,
             )
         if args.command == "probe":
             return _cmd_probe(

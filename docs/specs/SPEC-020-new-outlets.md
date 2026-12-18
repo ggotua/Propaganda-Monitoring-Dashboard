@@ -231,6 +231,33 @@ for every source today (see the FR-6 note below).
   the ID range is the only discovery path. Probe of `article:published_time` across IDs: `p=26070 → 2026-12-03`,
   `p=24000 → 2026-11-10`, `p=23500 → 2026-11-04`, `p=23000 → 2026-10-29`, `p=21500 → 2026-10-09`,
   `p=21000 → 2026-10-05`, `p=20000 → 2026-09-24`. The sequence has 404 gaps (deleted/non-post IDs), but
+
+### FR-6 repair (2026-12-05, branch `report1-prep`)
+
+The FR-6 note above was correct when it was written and is now historical. Two defects kept `sources.yield_pct` NULL,
+and both are fixed:
+
+1. `DuckDBRepository.record_source_run` assigned `yield_pct = ?` unconditionally while its own docstring said "None to
+   leave unchanged". The FR-8 walk writes robots at its start (`_robots_gate`) and coverage at its end, so a measured
+   yield was erased by the next bookkeeping call — which is why even the smoke-run 100 % figures in the tables above did
+   not survive. The column is now `coalesce(?, yield_pct)`.
+2. `backfill_source` never computed a yield: it recorded `coverage_from` only. It now records
+   `compute_yield(counters.fetched, counters.with_text)` — the denominator is what the walk discovered and read, so a
+   404 id (not a publication) and a blocked or failed request (existence unknown) cannot enter it — and
+   `BackfillResult`/the CLI show it. A duplicate counts as text in the numerator, because its prose is stored under the
+   URL that carried it first; without that, a resumed walk or a nightly listing re-read would compute 0 %.
+
+No completed run's yield could be backfilled: the FR-8 cursors kept `requests_total` only, the tables above kept
+requests and stored counts, `ingest-web` writes no `runs` row and emits no `ingest.*` event, so the discovered count of
+the 2026-12-04 walks does not exist anywhere. Rustavi 2's 16/43 ≈ 37 % (D-046) is therefore not written to the column
+either: it was measured on a listing read *before* the run that stored the 16 rows, so attributing it to that run would
+be an inference, not a record. The column fills from each outlet's next run.
+
+Tests: `test_fr6_walk_records_yield_for_the_run`, `test_fr6_walk_that_discovered_nothing_records_no_yield`,
+`test_fr6_walk_flags_a_low_yield`, `test_fr6_duplicate_article_still_counts_as_text_in_the_yield` (walk path),
+`test_fr6_yield_survives_a_run_that_does_not_measure_it` (repository), and
+`test_fr6_repeat_ingest_of_one_listing_is_not_a_zero_yield` (listing path).
+
   2026-10-01 falls around `?p≈20500`, well within a bounded walk.
 - **GPB — reachable through the outlet's own `witv/posts` feed (measured 2026-12-04).** The earlier probes stand:
   every Yoast/WP sitemap variant returns HTTP 500, WordPress date archives (`/2026/12/03/`, `/2026/10/01/`) return

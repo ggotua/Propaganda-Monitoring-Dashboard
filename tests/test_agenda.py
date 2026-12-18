@@ -7,6 +7,8 @@ mistake or a broken seam rather than a model's mood.
 
 from __future__ import annotations
 
+import json
+from dataclasses import replace
 from datetime import date
 from typing import Any
 
@@ -20,8 +22,10 @@ from gtaf.application.agenda import (
     run_agenda,
 )
 from gtaf.domain.agenda import (
+    COHERENCE_HEADLINES_PER_TOPIC,
     COHERENCE_SAMPLE_TOPICS,
     HEADLINES_PER_TOPIC,
+    LARGEST_TOPIC_HEADLINES,
     MAX_LABEL_TERMS,
     MAX_OUTLIER_RATE,
     MIN_BODY_COVERAGE,
@@ -36,6 +40,7 @@ from gtaf.domain.agenda import (
     WebTopicAssignment,
     WebTopicSummary,
     apply_size_floor,
+    assignment_counts,
     balanced_cap,
     balanced_sample,
     body_coverage,
@@ -55,6 +60,7 @@ from gtaf.domain.agenda import (
     parse_topic_label,
     prevalence_cells,
     reportable_reason,
+    representatives_from_vectors,
     topic_label_prompt,
     validate_fit_sample,
     validate_strategy,
@@ -128,11 +134,23 @@ class FakeEngine:
     method_version = "fake-model"
     embedding_window = 512
 
-    def __init__(self, *, outlier_ids: tuple[str, ...] = ()) -> None:
-        """Configure which publications come back unclassified."""
+    def __init__(
+        self,
+        *,
+        outlier_ids: tuple[str, ...] = (),
+        representative_ids: dict[int, tuple[str, ...]] | None = None,
+    ) -> None:
+        """Configure which publications come back unclassified and which are 'typical'."""
         self._outlier_ids = set(outlier_ids)
+        self._representative_ids = representative_ids or {}
         self.fit_calls: list[list[str]] = []
         self.assign_calls: list[list[str]] = []
+
+    def representatives(
+        self, assignments: Any, *, per_topic: int = 2
+    ) -> dict[int, tuple[str, ...]]:
+        """Return the configured representative ids, as a fitted engine with vectors would."""
+        return dict(self._representative_ids)
 
     def _assign(self, document_ids: list[str]) -> tuple[WebTopicAssignment, ...]:
         """Return one assignment per document: topic 1, or ``-1`` for a configured outlier."""
@@ -153,7 +171,7 @@ class FakeEngine:
         summary = WebTopicSummary(
             topic_id=1,
             keywords=("k1", "k2"),
-            n_publications=sum(1 for a in assignments if a.topic_id >= 0),
+            n_fit_sample=sum(1 for a in assignments if a.topic_id >= 0),
         )
         return assignments, (summary,)
 
@@ -164,23 +182,36 @@ class FakeEngine:
 
 
 class FakeRepo:
-    """Stand-in for the agenda repository, recording every write."""
+    """Stand-in for the agenda repository, recording every write and the order it arrived in."""
 
     def __init__(self, *, info: AgendaRunInfo | None = None) -> None:
         """Configure the stored state the reader half answers with."""
         self.info = info
+        self.runs: dict[str, AgendaRunInfo] = {}
         self.started: list[tuple[str, str]] = []
         self.finished: list[tuple[str, str, str | None]] = []
         self.topics: list[Any] = []
         self.assignments: list[Any] = []
         self.labels: dict[int, str | None] = {}
+        self.topic_labels: dict[int, tuple[str | None, str | None]] = {}
+        self.validation: tuple[str, float | None, str | None] | None = None
         self.metrics: Any = None
         self.outlet_rows: list[Any] = []
+        self.events: list[str] = []
+        self.boilerplate_payload: str = ""
 
     def start_run(self, stage: str, params_json: str) -> str:
         """Record the run opening."""
         self.started.append((stage, params_json))
         return "run-1"
+
+    def freeze_boilerplate(self, payload: str) -> tuple[str, str]:
+        """Accept the frozen phrase list and cite it by digest."""
+        import hashlib
+
+        self.boilerplate_payload = payload
+        digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        return f"data/boilerplate/{digest[:16]}.json", digest
 
     def finish_run(
         self, run_id: str, *, status: str, n_items: int, watermark: str | None, error: str | None
@@ -190,6 +221,7 @@ class FakeRepo:
 
     def store_web_topics(self, rows: list[Any], *, run_id: str) -> int:
         """Record the topic rows."""
+        self.events.append("topics")
         self.topics.extend(rows)
         return len(rows)
 
@@ -197,22 +229,58 @@ class FakeRepo:
         self, assignments: list[Any], *, method_version: str, labels: dict[int, str | None]
     ) -> int:
         """Record the assignments."""
+        self.events.append("assignments")
         self.assignments.extend(assignments)
         self.labels = dict(labels)
         return len(assignments)
 
     def store_web_topic_metrics(self, metrics: Any, *, run_id: str) -> None:
         """Record the run metrics."""
+        self.events.append("metrics")
         self.metrics = metrics
 
     def store_web_topic_outlet_metrics(self, rows: list[Any], *, run_id: str) -> int:
         """Record the per-outlet rows."""
+        self.events.append("outlets")
         self.outlet_rows.extend(rows)
         return len(rows)
+
+    def update_web_topic_labels(
+        self, run_id: str, labels: dict[int, tuple[str | None, str | None]]
+    ) -> int:
+        """Record the labels written after the fit was staged."""
+        self.events.append("labels")
+        self.topic_labels = dict(labels)
+        self.labels = {topic_id: pair[0] for topic_id, pair in labels.items()}
+        self.topics = [
+            replace(row, label_ka=labels[row.topic_id][0], label_en=labels[row.topic_id][1])
+            if row.topic_id in labels
+            else row
+            for row in self.topics
+        ]
+        return len(labels)
+
+    def update_publication_topic_labels(
+        self, method_version: str, labels: dict[int, str | None]
+    ) -> int:
+        """Record the assignment labels written after the fit was staged."""
+        self.events.append("assignment_labels")
+        return len(labels)
+
+    def update_web_topic_label_validation(
+        self, run_id: str, *, agreement: float | None, validator_model: str | None
+    ) -> None:
+        """Record the cross-vendor agreement."""
+        self.events.append("validation")
+        self.validation = (run_id, agreement, validator_model)
 
     def latest_agenda_run(self) -> AgendaRunInfo | None:
         """Return the stored run, when one was configured."""
         return self.info
+
+    def agenda_run(self, run_id: str) -> AgendaRunInfo | None:
+        """Return the named stored run, when the test configured one (D-061)."""
+        return self.runs.get(run_id)
 
     def agenda_topic_labels(self, run_id: str) -> dict[int, str | None]:
         """Return a single label, so the printer has something to print."""
@@ -258,8 +326,15 @@ class FakeLabeller:
 
 
 def many_publications(count: int, *, source_id: str = "imedi") -> list[WebPublication]:
-    """Return ``count`` stored publications on one day."""
-    return [publication(f"{source_id}-{i:03d}", source_id=source_id) for i in range(count)]
+    """Return ``count`` distinct stored publications on one day.
+
+    Each carries its own headline: a corpus of identical rows is one document under A4's duplicate collapsing
+    (FR-A4.3), and a fixture that hides that would test the collapse instead of what the test is about.
+    """
+    return [
+        publication(f"{source_id}-{i:03d}", source_id=source_id, title=f"{source_id} story {i:03d}")
+        for i in range(count)
+    ]
 
 
 def bodies_for(publications: list[WebPublication], *, chars: int = 50) -> FakeBodies:
@@ -337,32 +412,68 @@ def test_method_version_distinguishes_strategies() -> None:
 
 
 def test_size_floor_demotes_rather_than_deletes() -> None:
-    """A 3-item cluster's members become outliers, so the outlier rate pays for them (E14-E16)."""
+    """A 14-publication cluster's members become outliers, so the outlier rate pays for them (E14-E16, A4)."""
     summaries = (
-        WebTopicSummary(topic_id=1, keywords=("a",), n_publications=25),
-        WebTopicSummary(topic_id=2, keywords=("b",), n_publications=24),
+        WebTopicSummary(topic_id=1, keywords=("a",), n_fit_sample=15),
+        WebTopicSummary(topic_id=2, keywords=("b",), n_fit_sample=14),
     )
-    assignments = (
-        WebTopicAssignment(publication_id="a", topic_id=1),
-        WebTopicAssignment(publication_id="b", topic_id=2),
-    )
+    assignments = tuple(
+        WebTopicAssignment(publication_id=f"a{i}", topic_id=1) for i in range(15)
+    ) + tuple(WebTopicAssignment(publication_id=f"b{i}", topic_id=2) for i in range(14))
     kept, rewritten = apply_size_floor(summaries, assignments)
     assert [summary.topic_id for summary in kept] == [1]
-    assert dict((a.publication_id, a.topic_id) for a in rewritten) == {"a": 1, "b": -1}
-    assert inlier_total(rewritten) == 1
+    assert sum(1 for a in rewritten if a.publication_id.startswith("b") and a.topic_id == -1) == 14
+    assert inlier_total(rewritten) == 15
+
+
+def test_size_floor_counts_publications_not_fit_sample_members() -> None:
+    """A cluster of 19 sampled documents that keeps 11 publications is below the floor (A4, §5).
+
+    A `balanced` fit clusters a sample and then assigns the whole corpus, so a cluster can be large where it
+    was found and small where it is reported. The floor is about the topic a reader sees: storing
+    ``n_publications = 11`` beside a rule that says 11 is not a topic is the contradiction this covers.
+    The pilot refit of 2026-11-01..30 produced four such topics (11, 12, 13 and 14 publications), which is
+    how the fit-sample reading was caught.
+    """
+    summaries = (
+        WebTopicSummary(topic_id=1, keywords=("a",), n_fit_sample=19),
+        WebTopicSummary(topic_id=2, keywords=("b",), n_fit_sample=22),
+    )
+    assignments = tuple(
+        WebTopicAssignment(publication_id=f"t1-{i}", topic_id=1) for i in range(11)
+    ) + tuple(WebTopicAssignment(publication_id=f"t2-{i}", topic_id=2) for i in range(15))
+    kept, rewritten = apply_size_floor(summaries, assignments)
+    assert [summary.topic_id for summary in kept] == [2]
+    assert sum(1 for a in rewritten if a.topic_id == -1) == 11
+    assert inlier_total(rewritten) == 15
 
 
 def test_is_topic_uses_the_floor_inclusively() -> None:
-    """A cluster of exactly the floor is a topic (§5)."""
-    assert is_topic(25)
-    assert not is_topic(24)
+    """A cluster of exactly the floor is a topic (§5, A4 raised the floor's job, not its arithmetic)."""
+    assert is_topic(15)
+    assert not is_topic(14)
 
 
-def test_balanced_cap_is_derived_from_the_counts_it_is_given() -> None:
-    """The cap is the largest outlet's count over the outlet count, floored, and never zero (§5)."""
-    assert balanced_cap({"a": 100, "b": 10, "c": 7}) == 33
+def test_balanced_cap_is_capped_at_two_thousand_per_outlet() -> None:
+    """A4: the cap is min(2,000, largest outlet), so a small outlet still contributes everything (FR-A4.4)."""
+    assert balanced_cap({"a": 100, "b": 10, "c": 7}) == 100
+    assert balanced_cap({"a": 9_999, "b": 3_000}) == 2_000
+    assert balanced_cap({"a": 5_000}) == 2_000
     assert balanced_cap({"a": 1, "b": 1}) == 1
     assert balanced_cap({}) == 0
+
+
+def test_a_small_outlet_contributes_all_its_documents_to_a_balanced_fit() -> None:
+    """A4: no outlet is thinned when it is below the ceiling, and none exceeds it (§22.2, FR-A4.4)."""
+    documents = [
+        *[document(f"big-{i}", source_id="big") for i in range(2_500)],
+        *[document(f"small-{i}", source_id="small") for i in range(7)],
+    ]
+    sample = fit_sample(documents, fit_sample_kind="balanced")
+    per_outlet: dict[str, int] = {}
+    for document_i in sample:
+        per_outlet[document_i.source_id] = per_outlet.get(document_i.source_id, 0) + 1
+    assert per_outlet == {"big": 2_000, "small": 7}
 
 
 def test_balanced_sample_takes_each_outlets_most_recent() -> None:
@@ -528,6 +639,35 @@ def test_a_half_parsed_label_does_not_invent_the_other_half() -> None:
     assert parse_topic_label("KA: თემა\nEN: topic") == ("თემა", "topic")
 
 
+def test_a_json_reply_is_read_as_a_label() -> None:
+    """Gemini answers the two-line prompt with a JSON blob; that is a label, not an empty reply.
+
+    Measured 2026-12-11: six of six Gemini replies were ``{"label_ka": …}``, so the two-line parser
+    read every one as no label and the cross-vendor figure would have been a false 0 % (D-060).
+    """
+    assert parse_topic_label('{"label_ka": "თემა", "label_en": "topic"}') == ("თემა", "topic")
+    assert parse_topic_label('```json\n{"label_ka": "თემა"}\n```') == ("თემა", None)
+    assert parse_topic_label('Here you go:\n{"label_ka": "თემა", "label_en": "topic"}\n') == (
+        "თემა",
+        "topic",
+    )
+
+
+def test_the_two_line_reply_keeps_priority_over_json() -> None:
+    """``KA:``/``EN:`` is the format the prompt asks for; a JSON blob beside it does not override it."""
+    reply = 'KA: პირველი\nEN: first\n{"label_ka": "მეორე", "label_en": "second"}'
+    assert parse_topic_label(reply) == ("პირველი", "first")
+
+
+def test_a_json_reply_without_a_georgian_string_label_stays_null() -> None:
+    """A number, a blank string or an English-only blob is not a label; nothing is invented."""
+    assert parse_topic_label('{"label_en": "topic"}') == (None, None)
+    assert parse_topic_label('{"label_ka": "   "}') == (None, None)
+    assert parse_topic_label('{"label_ka": 5}') == (None, None)
+    assert parse_topic_label('{"label_ka": ["a"]}') == (None, None)
+    assert parse_topic_label('["label_ka"]') == (None, None)
+
+
 def test_validation_sample_floor_is_ten_topics() -> None:
     """E26-E27: nine re-labelled topics record nothing; ten record an agreement."""
     primary = {topic: f"label{topic}" for topic in range(MIN_LABEL_VALIDATION_SAMPLE + 1)}
@@ -554,45 +694,130 @@ def test_agreement_is_none_when_a_sampled_topic_lacks_a_validator_label() -> Non
     assert label_agreement(primary, validator, sampled=sampled) is None
 
 
-def test_coherence_sample_covers_the_largest_topics_with_three_headlines() -> None:
-    """E28-E29: largest topic first, at most three headlines each, newest first (FR-18)."""
+def test_coherence_sample_shows_two_representative_and_five_random_headlines() -> None:
+    """A4: two typical documents and five random headlines per topic, plus the outlet mix (FR-A4.6)."""
     documents = [
         document(f"p{topic}-{i}", published_on=date(2026, 10, 1 + i))
-        for topic in (1, 2)
-        for i in range(4)
+        for topic, count in ((1, 4), (2, 9))
+        for i in range(count)
     ]
     summaries = (
-        WebTopicSummary(topic_id=1, keywords=("a",), n_publications=2),
-        WebTopicSummary(topic_id=2, keywords=("b",), n_publications=6),
+        WebTopicSummary(topic_id=1, keywords=("a",), n_fit_sample=2),
+        WebTopicSummary(topic_id=2, keywords=("b",), n_fit_sample=5),
     )
     assignments = tuple(
         WebTopicAssignment(publication_id=d.publication_id, topic_id=int(d.publication_id[1]))
         for d in documents
     )
-    entries = coherence_entries(summaries, assignments, documents, {1: "one", 2: None})
+    entries = coherence_entries(
+        summaries,
+        assignments,
+        documents,
+        {1: "one", 2: None},
+        representatives={2: ("p2-8", "p2-7")},
+    )
     assert [entry.topic_id for entry in entries] == [2, 1], "largest topic first"
-    assert entries[0].n_publications == 6
+    assert entries[0].n_assignments == 9, "the window's assignments, counted from the corpus"
+    assert entries[0].n_fit_sample == 5, "and the sampled size the engine reported, beside it"
     assert entries[1].label == "one"
     assert entries[0].label is None
-    assert len(entries[0].headlines) == HEADLINES_PER_TOPIC
-    newest = entries[0].headlines[0]
-    assert newest.title == "title p2-3", "newest headline first"
-    assert newest.source_id == "imedi", "the sample must name the outlet (§10)"
-    assert newest.published_on == date(2026, 10, 4), "the sample must date the headline (§10)"
+    assert entries[0].headline_cap == COHERENCE_HEADLINES_PER_TOPIC == 7
+    assert [headline.title for headline in entries[0].headlines[:2]] == [
+        "title p2-8",
+        "title p2-7",
+    ], "the engine's representative documents come first"
+    assert [headline.kind for headline in entries[0].headlines[:2]] == [
+        "representative",
+        "representative",
+    ]
+    assert len(entries[0].headlines) == 7, "two representative + five random, not nine"
+    assert [headline.kind for headline in entries[0].headlines[2:]] == ["random"] * 5
+    assert entries[0].outlet_mix == (("imedi", 9),), "the topic's whole membership, by outlet"
+    assert len(entries[1].headlines) == 4, "a topic of four shows four"
+    assert all(headline.kind == "random" for headline in entries[1].headlines)
+    assert entries[1].headline_cap == COHERENCE_HEADLINES_PER_TOPIC
+    sampled = entries[0].headlines[2]
+    assert sampled.source_id == "imedi", "the sample must name the outlet (§10)"
+    assert sampled.published_on.year == 2026, "and date the headline"
     assert len(coherence_entries(summaries, assignments, documents, {}, limit=1)) == 1
     assert COHERENCE_SAMPLE_TOPICS == 20
+
+
+def test_coherence_sample_ranks_and_sizes_by_the_corpus_not_by_the_fit_sample() -> None:
+    """A1: the G3 reader must see the window's topic, not the fraction of it the clustering saw.
+
+    The two counts describe the same topic and can differ by an order of magnitude under `balanced`,
+    which is exactly how a 4,263-publication topic was printed as 909.
+    """
+    documents = [document(f"big-{i}", published_on=date(2026, 10, 1 + i)) for i in range(9)] + [
+        document(f"small-{i}", published_on=date(2026, 10, 1 + i)) for i in range(3)
+    ]
+    summaries = (
+        WebTopicSummary(topic_id=1, keywords=("big",), n_fit_sample=2),
+        WebTopicSummary(topic_id=2, keywords=("small",), n_fit_sample=3),
+    )
+    assignments = tuple(
+        WebTopicAssignment(
+            publication_id=d.publication_id, topic_id=1 if d.publication_id.startswith("big") else 2
+        )
+        for d in documents
+    )
+    entries = coherence_entries(summaries, assignments, documents, {})
+    assert [entry.topic_id for entry in entries] == [1, 2], "ranked by the corpus, largest first"
+    assert (entries[0].n_assignments, entries[0].n_fit_sample) == (9, 2)
+    assert (entries[1].n_assignments, entries[1].n_fit_sample) == (3, 3)
+
+
+def test_every_topic_is_capped_at_seven_headlines_after_a4() -> None:
+    """A4 replaced A1's ten-headline rule for the largest topic: 2 + 5 for every topic (FR-A4.6)."""
+    documents = [document(f"p{i}") for i in range(12)] + [document(f"q{i}") for i in range(5)]
+    summaries = (
+        WebTopicSummary(topic_id=1, keywords=("a",), n_fit_sample=12),
+        WebTopicSummary(topic_id=2, keywords=("b",), n_fit_sample=5),
+    )
+    assignments = tuple(
+        WebTopicAssignment(
+            publication_id=d.publication_id, topic_id=1 if d.publication_id[0] == "p" else 2
+        )
+        for d in documents
+    )
+    entries = coherence_entries(
+        summaries, assignments, documents, {}, representatives={1: ("p0", "p1")}
+    )
+    assert LARGEST_TOPIC_HEADLINES == 10, "A1's constant survives for a run rebuilt under A1's rule"
+    assert entries[0].headline_cap == COHERENCE_HEADLINES_PER_TOPIC == 7
+    assert len(entries[0].headlines) == COHERENCE_HEADLINES_PER_TOPIC, "seven, not twelve"
+    assert [headline.kind for headline in entries[0].headlines[:2]] == ["representative"] * 2
+    assert entries[1].headline_cap == COHERENCE_HEADLINES_PER_TOPIC
+    assert len(entries[1].headlines) == 5, (
+        "no representatives passed: five random, never an invented pair"
+    )
+    assert all(headline.kind == "random" for headline in entries[1].headlines)
+
+
+def test_assignment_counts_exclude_outliers() -> None:
+    """E10/E35: the corpus size of a topic is its assignments, and -1 is nobody's topic."""
+    assignments = (
+        WebTopicAssignment(publication_id="p1", topic_id=4),
+        WebTopicAssignment(publication_id="p2", topic_id=4),
+        WebTopicAssignment(publication_id="p3", topic_id=-1),
+        WebTopicAssignment(publication_id="p4", topic_id=7),
+    )
+    assert assignment_counts(assignments) == {4: 2, 7: 1}
+    assert sum(assignment_counts(assignments).values()) == inlier_total(assignments)
 
 
 def test_coherence_sample_never_pads_a_short_run() -> None:
     """E28: fewer topics than the sample size means a shorter file, never an invented topic."""
     documents = [document("p1"), document("p2")]
-    summaries = (WebTopicSummary(topic_id=1, keywords=("a",), n_publications=2),)
+    summaries = (WebTopicSummary(topic_id=1, keywords=("a",), n_fit_sample=2),)
     assignments = (
         WebTopicAssignment(publication_id="p1", topic_id=1),
         WebTopicAssignment(publication_id="p2", topic_id=-1),
     )
     entries = coherence_entries(summaries, assignments, documents, {})
     assert len(entries) == 1
+    assert (entries[0].n_assignments, entries[0].n_fit_sample) == (1, 2)
     assert [h.title for h in entries[0].headlines] == ["title p1"], "no outlier headline"
 
 
@@ -663,6 +888,61 @@ def test_a_complete_run_stores_topics_assignments_and_metrics() -> None:
     assert all(row.label_ka is None for row in repo.topics), "no labeller means NULL labels (FR-16)"
 
 
+def test_a_fit_records_the_embedding_triple_so_a_rebuild_can_find_its_vectors() -> None:
+    """A3/A4: the run names the model and windowing rule it embedded with — a rebuild reads nothing else."""
+    stored = many_publications(6)
+    repo = FakeRepo()
+    run_agenda(
+        FakeReader(stored),
+        bodies_for(stored),
+        FakeEngine(),
+        repo,
+        start=MONDAY,
+        end=MONDAY,
+        min_publications=3,
+        min_topic_size=6,
+        model_id="sentence-transformers/paraphrase-multilingual-mpnet-base-v2",
+        chunker_version=5,
+    )
+    params = json.loads(repo.started[-1][1])
+    assert params["model_id"] == "sentence-transformers/paraphrase-multilingual-mpnet-base-v2"
+    assert params["chunker_version"] == 5
+
+
+def test_a_stored_run_exits_zero_when_its_sample_cannot_be_written(tmp_path, capsys) -> None:
+    """A5.7: a completed fit must not look failed because the markdown write was refused.
+
+    The pilot's own run hit this: the fit stored 122 topics and the doc write raised `PermissionError`,
+    and the command exited 1. The run id must be printed before the write, so the evidence of success
+    is on screen even when the writer fails.
+    """
+    from gtaf.cli import _finish_agenda
+
+    stored = many_publications(6)
+    repo = FakeRepo()
+    result = run_agenda(
+        FakeReader(stored),
+        bodies_for(stored),
+        FakeEngine(),
+        repo,
+        start=MONDAY,
+        end=MONDAY,
+        min_publications=3,
+        min_topic_size=6,
+    )
+    out = tmp_path / "WEB-TOPIC-COHERENCE.md"
+    out.mkdir()  # a directory where a file is expected: the replace step must fail
+
+    code = _finish_agenda(result, out=out)
+
+    captured = capsys.readouterr()
+    assert code == 0, "a stored run is a success, whatever the writer did"
+    assert f"run {result.run_id}" in captured.out, "the run id is printed before the write"
+    assert "was not written" in captured.err
+    assert result.n_topics == 1
+    assert [(run_id, status) for run_id, status, _ in repo.finished] == [("run-1", "ok")]
+
+
 def test_balanced_fit_runs_on_the_sample_and_assigns_the_whole_corpus() -> None:
     """Only the *fit* differs between samples; every publication is still assigned (§4.3 step 5)."""
     stored = many_publications(4, source_id="imedi") + many_publications(2, source_id="tvpirveli")
@@ -680,9 +960,132 @@ def test_balanced_fit_runs_on_the_sample_and_assigns_the_whole_corpus() -> None:
         min_topic_size=6,
     )
     assert result.fit_sample == "balanced"
-    assert result.n_fit_sample == 4, "cap 2 per outlet across two outlets"
-    assert len(engine.fit_calls[0]) == 4
+    assert result.n_fit_sample == 6, "A4's cap is above these outlets, so every document is fitted"
+    assert len(engine.fit_calls[0]) == 6
     assert len(engine.assign_calls[0]) == 6
+
+
+def test_balanced_fit_stores_the_window_size_with_the_sample_size_beside_it() -> None:
+    """E10/E35 under `balanced`: a topic's stored size is its assignments, not what was clustered.
+
+    The pilot run stored the sample instead, so a topic holding 4,263 publications in the window was
+    printed as 909. Both numbers are kept, because they answer different questions.
+    """
+    stored = many_publications(9, source_id="imedi") + many_publications(3, source_id="tvpirveli")
+    repo = FakeRepo()
+    result = run_agenda(
+        FakeReader(stored),
+        bodies_for(stored),
+        FakeEngine(),
+        repo,
+        start=MONDAY,
+        end=MONDAY,
+        fit_sample_kind="balanced",
+        min_publications=3,
+        min_topic_size=1,
+    )
+    assert result.n_fit_sample == 12, "A4's cap is above both outlets, so every document is fitted"
+    assert [row.n_publications for row in repo.topics] == [12], "every assignment in the window"
+    assert [row.n_fit_sample for row in repo.topics] == [12], "and the sample the fit saw"
+    assert sum(row.n_publications for row in repo.topics) == result.n_modelled - result.n_outliers
+
+
+def test_an_assignment_to_a_topic_without_a_summary_is_demoted_not_stored() -> None:
+    """A topic the engine never summarised cannot reach ``web_topics``; its members are outliers."""
+
+    class StrayTopicEngine(FakeEngine):
+        def assign(self, document_ids: list[str], texts: list[str]) -> Any:
+            """Put the last publication in a topic the fit never reported."""
+            self.assign_calls.append(list(document_ids))
+            return tuple(
+                WebTopicAssignment(
+                    publication_id=document_id,
+                    topic_id=99 if index == len(document_ids) - 1 else 1,
+                )
+                for index, document_id in enumerate(document_ids)
+            )
+
+    stored = many_publications(6)
+    repo = FakeRepo()
+    result = run_agenda(
+        FakeReader(stored),
+        bodies_for(stored),
+        StrayTopicEngine(),
+        repo,
+        start=MONDAY,
+        end=MONDAY,
+        fit_sample_kind="balanced",
+        min_publications=3,
+        min_topic_size=1,
+    )
+    assert [row.topic_id for row in repo.topics] == [1], "topic 99 has no summary and no row"
+    assert sum(row.n_publications for row in repo.topics) == result.n_modelled - result.n_outliers
+    assert result.n_outliers == 1, "the stray member is counted as unclassified, not hidden (E35)"
+
+
+def test_a_failed_label_call_leaves_the_fit_stored_and_the_run_failed() -> None:
+    """A3: the expensive half of a fit survives a label failure — two pilot fits were lost to this."""
+    stored = many_publications(6)
+    repo = FakeRepo()
+
+    class ExplodingLabeller(FakeLabeller):
+        def label(self, prompt: str) -> str:
+            """Fail the way an exhausted free tier fails."""
+            self.asked.append(prompt)
+            raise RuntimeError("quota exhausted")
+
+    with pytest.raises(RuntimeError, match="quota exhausted"):
+        run_agenda(
+            FakeReader(stored),
+            bodies_for(stored),
+            FakeEngine(),
+            repo,
+            start=MONDAY,
+            end=MONDAY,
+            labeller=ExplodingLabeller(),
+            min_publications=3,
+            min_topic_size=1,
+        )
+
+    assert [row.label_ka for row in repo.topics] == [None], "the topic is stored unlabelled (FR-16)"
+    assert len(repo.assignments) == 6, "every assignment is stored before the labels are asked for"
+    assert repo.metrics is not None, "the run's own figures are stored too"
+    assert repo.outlet_rows, "the per-outlet rows as well"
+    assert [status for _, status, _ in repo.finished] == ["failed"]
+
+
+def test_the_fit_is_staged_before_the_first_label_call() -> None:
+    """A3: topics, assignments and metrics are durable before any provider call is made."""
+    stored = many_publications(6)
+    repo = FakeRepo()
+    labeller = FakeLabeller()
+    validator = FakeLabeller(model_name="fake-validator")
+    run_agenda(
+        FakeReader(stored),
+        bodies_for(stored),
+        FakeEngine(),
+        repo,
+        start=MONDAY,
+        end=MONDAY,
+        labeller=labeller,
+        validator=validator,
+        min_publications=3,
+        min_topic_size=1,
+    )
+
+    assert repo.events == [
+        "topics",
+        "assignments",
+        "metrics",
+        "outlets",
+        "labels",
+        "assignment_labels",
+        "validation",
+    ], "everything derived from the clustering is written before the labels arrive"
+    assert repo.topic_labels == {1: ("თემა ერთი", "topic one")}, "the stored labels are the run's"
+    assert repo.labels == {1: "თემა ერთი"}, "and the assignment table carries them too"
+    assert repo.validation is not None and repo.validation[2] == "fake-validator"
+    assert repo.validation[1] is None, "one topic is below the ten-topic sample floor (E27)"
 
 
 def test_a_publication_without_a_body_is_counted_and_left_without_a_topic() -> None:
@@ -963,9 +1366,10 @@ def test_validation_records_the_second_vendor_it_used() -> None:
         min_publications=3,
         min_topic_size=1,
     )
-    assert repo.metrics is not None
-    assert repo.metrics.label_validator_model == "other-vendor"
-    assert repo.metrics.label_agreement is None, "one topic is below the ten-topic floor"
+    assert repo.validation is not None, "the validator's model is recorded, after the fit is staged"
+    assert repo.validation[2] == "other-vendor"
+    assert repo.validation[1] is None, "one topic is below the ten-topic floor"
+    assert repo.metrics is not None and repo.metrics.label_agreement is None
     assert result.label_agreement is None
     assert len(validator.asked) == 1
 
@@ -1056,3 +1460,63 @@ def test_shares_print_from_the_stored_gate_and_keep_the_remainder() -> None:
     assert result.unlabelled_topics == ()
     assert [row.label for row in result.rows] == ["topic one", UNCLASSIFIED_LABEL]
     assert result.rows[-1].unclassified == 1
+
+
+def test_shares_read_the_named_run_when_it_is_not_the_newest() -> None:
+    """The pilot report reads its own fit, not whatever run finished last (D-061).
+
+    The newest stored run here is not reportable, so reading it would refuse the week; the named run
+    is reportable and covers it. Selecting by id is what makes the pilot figure reproducible.
+    """
+    repo = FakeRepo(info=replace(run_info(reportable=False), run_id="run-newest"))
+    repo.runs["run-pilot"] = replace(run_info(reportable=True), run_id="run-pilot")
+    repo.assignments = [WebTopicAssignment(publication_id="p1", topic_id=1)]
+
+    result = agenda_shares(FakeReader([publication("p1")]), repo, week=MONDAY, run_id="run-pilot")
+
+    assert result.run_id == "run-pilot"
+    assert result.reportable is True
+    assert result.rows[0].label == "topic one"
+    assert result.rows[0].n == 1
+
+
+def test_shares_refuse_a_run_id_that_is_not_stored() -> None:
+    """An id that names no run is a config error, never a silent fall back to the newest fit."""
+    repo = FakeRepo(info=run_info(reportable=True))
+    with pytest.raises(LookupError, match="run-missing"):
+        agenda_shares(FakeReader([]), repo, week=MONDAY, run_id="run-missing")
+
+
+def test_the_named_runs_window_is_the_one_checked() -> None:
+    """The week must lie inside the *named* run's window, not the newest run's (FR-12)."""
+    repo = FakeRepo(info=run_info(reportable=True))
+    repo.runs["run-old"] = replace(
+        run_info(reportable=True),
+        run_id="run-old",
+        window_start=date(2026, 9, 1),
+        window_end=date(2026, 9, 30),
+    )
+    with pytest.raises(LookupError, match="run-old"):
+        agenda_shares(FakeReader([]), repo, week=MONDAY, run_id="run-old")
+
+
+def test_representatives_are_the_documents_nearest_the_topics_centre() -> None:
+    """A4: the typical members are the ones closest to the centroid, not the newest (§A4.6).
+
+    With a=(1,0), b≈(0.99,0.11) and c=(0,1) the unit mean points between a and b, and b — closest to
+    that direction — comes first even though a is the extreme.
+    """
+    members = {1: {"a": (1.0, 0.0), "b": (0.9, 0.1), "c": (0.0, 1.0)}}
+    assert representatives_from_vectors(members, per_topic=2) == {1: ("b", "a")}
+
+
+def test_representatives_break_a_tie_by_publication_id() -> None:
+    """FR-11: two runs of one corpus must pick the same two documents, so ties are ordered by id."""
+    members = {7: {"z": (1.0, 0.0), "y": (1.0, 0.0), "x": (1.0, 0.0)}}
+    assert representatives_from_vectors(members, per_topic=2) == {7: ("x", "y")}
+
+
+def test_a_zero_vector_adds_no_direction_to_the_centroid() -> None:
+    """A vector of zero length has no direction; it must not divide by zero or pull the centre."""
+    members = {1: {"zero": (0.0, 0.0), "a": (1.0, 0.0)}}
+    assert representatives_from_vectors(members, per_topic=1) == {1: ("a",)}
