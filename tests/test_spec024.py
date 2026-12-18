@@ -16,10 +16,12 @@ from pathlib import Path
 
 import pytest
 
+import gtaf.application.collection_health as collection_health
 from gtaf.application.backfill import BackfillResult
 from gtaf.application.collection_health import (
     ALERT_DAYS_WITHOUT_SUCCESS,
     ALERT_FAILURE_THRESHOLD,
+    WARNING_LINE_PREFIX,
     conclude_run,
     read_health,
 )
@@ -671,6 +673,62 @@ def test_fr10_three_failures_raise_the_alert(tmp_path: Path, caplog) -> None:
     assert "consecutive_failures" in paths["alerts_md"].read_text(encoding="utf-8")
     status_lines = paths["status_doc"].read_text(encoding="utf-8").splitlines()
     assert status_lines[0].startswith("> **COLLECTION ALERT**")
+
+
+def test_fr10_health_persists_when_warning_banner_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed STATUS.md write must not freeze last_run_at: health is persisted first."""
+    paths = health_paths(tmp_path)
+
+    def denied(*args: object, **kwargs: object) -> None:
+        raise PermissionError("STATUS.md denied")
+
+    monkeypatch.setattr(collection_health, "_sync_warning_banners", denied)
+
+    with pytest.raises(PermissionError):
+        conclude(paths, outcome="error", now=NOW)
+
+    assert read_health(paths["health_path"]).last_run_at == NOW
+
+
+def test_fr10_health_persists_when_alert_banner_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The alert branch's STATUS write also happens after health is persisted."""
+    paths = health_paths(tmp_path)
+    for day in range(ALERT_FAILURE_THRESHOLD - 1):
+        conclude(paths, outcome="error", now=NOW + timedelta(days=day))
+
+    def denied(*args: object, **kwargs: object) -> None:
+        raise PermissionError("STATUS.md denied")
+
+    monkeypatch.setattr(collection_health, "_prepend_status_banner", denied)
+    alert_now = NOW + timedelta(days=ALERT_FAILURE_THRESHOLD - 1)
+
+    with pytest.raises(PermissionError):
+        conclude(paths, outcome="error", now=alert_now)
+
+    record = read_health(paths["health_path"])
+    assert record.last_run_at == alert_now
+    assert record.consecutive_failures == ALERT_FAILURE_THRESHOLD
+    assert record.alerted_since == alert_now
+
+
+def test_a1_warning_banner_is_not_rewritten_when_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rebuilding an identical warning block does not rewrite STATUS.md."""
+    paths = health_paths(tmp_path)
+    warning = (f"{WARNING_LINE_PREFIX} - robots_no_rules: postv",)
+    collection_health._sync_warning_banners(paths["status_doc"], warning)
+
+    def fail_write(*args: object, **kwargs: object) -> None:
+        raise AssertionError("STATUS.md was rewritten although the banners did not change")
+
+    monkeypatch.setattr(collection_health, "_write_status_head", fail_write)
+
+    collection_health._sync_warning_banners(paths["status_doc"], warning)
 
 
 def test_fr10_locked_runs_are_not_failures(tmp_path: Path) -> None:

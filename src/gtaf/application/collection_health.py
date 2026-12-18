@@ -466,11 +466,15 @@ def _sync_warning_banners(status_doc: Path, warnings: Sequence[str]) -> None:
 
     Notes:
         Rebuilt rather than added to, so a state that ended cannot leave a stale line behind while another
-        still stands — and the block cannot grow one duplicate per run.
+        still stands — and the block cannot grow one duplicate per run. When the rebuilt block matches what
+        is already there, the file is not rewritten at all.
     """
     head, rest = _read_status_head(status_doc)
     alert_lines = [line for line in head if line.startswith(ALERT_LINE_PREFIX)]
-    _write_status_head(status_doc, [*alert_lines, *warnings], rest)
+    desired = [*alert_lines, *warnings]
+    if [line for line in head if line.strip()] == desired:
+        return
+    _write_status_head(status_doc, desired, rest)
 
 
 def _attempts_text(attempts: int) -> str:
@@ -503,7 +507,9 @@ def _robots_warning_lines(record: HealthRecord, robots: Sequence[RobotsState]) -
                 reason = f"{reason} (HTTP {state.status})"
             detail = f"; {reason}, {_attempts_text(state.attempts or 1)}"
         since = (
-            record.robots_unreadable_since.isoformat() if record.robots_unreadable_since else "this run"
+            record.robots_unreadable_since.isoformat()
+            if record.robots_unreadable_since
+            else "this run"
         )
         lines.append(
             f"{WARNING_LINE_PREFIX} - robots_unreadable: {source_id}{detail}; streak {streak}, "
@@ -652,20 +658,35 @@ def conclude_run(
         standing, because neither "the database was busy" nor "one robots.txt was unreadable" is evidence
         that the failure is over.
 
-        The health file is written even when the alert is raised: the next run reads this record to
-        decide whether the alert still stands, and a file that stopped updating would make a three-day
-        streak of locks invisible.
+        The health file is written even when the alert is raised, and it is written before any banner or
+        alert document is delivered: the next run reads this record to decide whether the alert still
+        stands, and a file that stopped updating would make a three-day streak of locks invisible. A failed
+        STATUS.md write after this point leaves the counters persisted and the run visibly failed.
     """
     previous = read_health(health_path)
-    record = update_health(previous, outcome=outcome, now=now, zero_stored=zero_stored, robots=robots)
+    record = update_health(
+        previous, outcome=outcome, now=now, zero_stored=zero_stored, robots=robots
+    )
 
-    reason: str | None = None
+    alert_reason: str | None = None
     cleared = False
+    cleared_since: datetime | None = None
     alerted_before = previous.alerted_since
 
     if record.last_outcome == OUTCOME_SUCCESS and alerted_before is not None:
         cleared = True
+        cleared_since = alerted_before
         record = replace(record, alerted_since=None)
+    else:
+        alert_reason = alert_reason_for(record, now=now)
+        if alert_reason is not None:
+            record = replace(record, alerted_since=now)
+
+    # FR-10 / FR-10.1: persist the counters before delivering banners and alerts. A STATUS.md write
+    # that fails (permissions, integrity label) must not freeze last_run_at or repeat alerts forever.
+    write_health(health_path, record)
+
+    if cleared and cleared_since is not None:
         if marker_path.is_file():
             marker_path.unlink()
         _remove_status_banner(status_doc)
@@ -673,7 +694,7 @@ def conclude_run(
             alerts_md,
             f"{now.isoformat()} - cleared",
             (
-                f"alerted_since: {alerted_before.isoformat()}",
+                f"alerted_since: {cleared_since.isoformat()}",
                 f"cleared_by: success at {now.isoformat()}",
                 f"consecutive_failures: {record.consecutive_failures}",
             ),
@@ -684,36 +705,33 @@ def conclude_run(
                 logging.INFO,
                 "collect.alert_cleared",
                 consecutive_failures=record.consecutive_failures,
-                alerted_since=alerted_before.isoformat(),
+                alerted_since=cleared_since.isoformat(),
             )
-    else:
-        reason = alert_reason_for(record, now=now)
-        if reason is not None:
-            record = replace(record, alerted_since=now)
-            _write_marker(marker_path, reason, record, now)
-            _prepend_status_banner(status_doc, _banner_line(reason, record, now))
-            last_success = record.last_success_at.isoformat() if record.last_success_at else "none"
-            _append_alerts_block(
-                alerts_md,
-                f"{now.isoformat()} - alert: {reason}",
-                (
-                    f"reason: {reason}",
-                    f"consecutive_failures: {record.consecutive_failures}",
-                    f"last_success_at: {last_success}",
-                    f"last_outcome: {record.last_outcome}",
-                ),
+    elif alert_reason is not None:
+        _write_marker(marker_path, alert_reason, record, now)
+        _prepend_status_banner(status_doc, _banner_line(alert_reason, record, now))
+        last_success = record.last_success_at.isoformat() if record.last_success_at else "none"
+        _append_alerts_block(
+            alerts_md,
+            f"{now.isoformat()} - alert: {alert_reason}",
+            (
+                f"reason: {alert_reason}",
+                f"consecutive_failures: {record.consecutive_failures}",
+                f"last_success_at: {last_success}",
+                f"last_outcome: {record.last_outcome}",
+            ),
+        )
+        if logger is not None:
+            log_event(
+                logger,
+                logging.ERROR,
+                "collect.alert",
+                reason=alert_reason,
+                consecutive_failures=record.consecutive_failures,
+                last_success_at=record.last_success_at.isoformat()
+                if record.last_success_at
+                else None,
             )
-            if logger is not None:
-                log_event(
-                    logger,
-                    logging.ERROR,
-                    "collect.alert",
-                    reason=reason,
-                    consecutive_failures=record.consecutive_failures,
-                    last_success_at=record.last_success_at.isoformat()
-                    if record.last_success_at
-                    else None,
-                )
 
     changed = _deliver_robots(
         previous=previous,
@@ -724,11 +742,11 @@ def conclude_run(
         status_doc=status_doc,
         logger=logger,
     )
+    reason = alert_reason
     if reason is None and changed:
         # FR-A1.7: a readable change is a decision point, delivered at once, not averaged over three days.
         reason = REASON_ROBOTS_CHANGED
 
-    write_health(health_path, record)
     return Conclusion(record=record, alert_reason=reason, cleared=cleared)
 
 
