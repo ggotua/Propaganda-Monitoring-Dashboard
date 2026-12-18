@@ -328,8 +328,23 @@ def extract_numbers(text: str) -> tuple[str, ...]:
 
 
 def parse_number(token: str) -> tuple[Decimal, bool]:
-    """Return ``(value, is_percent)`` for a token :func:`extract_numbers` produced."""
+    """Return ``(value, is_percent)`` for a token :func:`extract_numbers` produced.
+
+    Georgian findings write decimals with a comma (``3,8 %``), while the generated tables use a
+    point (``3.8 %``). A comma is read as a decimal separator unless it is a thousands separator:
+    repeated commas, or a single comma followed by exactly three digits (``4,497``), are removed.
+    """
     text = token.strip()
     is_percent = "%" in text
-    digits = text.replace("%", "").replace(",", "").replace(" ", "")
+    digits = text.replace("%", "").replace(" ", "")
+    if "," in digits:
+        if "." in digits:
+            if digits.rfind(",") > digits.rfind("."):
+                digits = digits.replace(".", "").replace(",", ".")
+            else:
+                digits = digits.replace(",", "")
+        elif digits.count(",") > 1 or len(digits.rsplit(",", 1)[1]) == 3:
+            digits = digits.replace(",", "")
+        else:
+            digits = digits.replace(",", ".")
     return Decimal(digits), is_percent

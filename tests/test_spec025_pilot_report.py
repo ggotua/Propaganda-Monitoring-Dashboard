@@ -39,9 +39,11 @@ from gtaf.domain.pilot_report import (
     camp_rows,
     csv_decimal,
     decimal_share,
+    extract_numbers,
     format_percent,
     highlighted,
     normalise_line_endings,
+    parse_number,
     sha256_normalised,
 )
 from gtaf.domain.web import WebSource
@@ -650,6 +652,24 @@ def test_e17_findings_numbers_present_in_tables_are_not_warned() -> None:
     report = build(findings_en=findings, findings_ka=None, draft=True)
 
     assert report.warnings == ()
+
+
+def test_e17_decimal_comma_is_the_same_number_as_a_decimal_point() -> None:
+    """E17: KA '11,3 %' matches the table's 11.3 % and is not warned."""
+    findings_ka = "მოდელში: 11,3 %.\n"
+    report = build(findings_en=None, findings_ka=findings_ka, draft=True)
+
+    assert extract_numbers(findings_ka) == ("11,3 %",)
+    assert parse_number("3,8 %") == parse_number("3.8 %") == (Decimal("3.8"), True)
+    assert parse_number("4,497") == (Decimal(4497), False)
+    assert report.warnings == ()
+
+
+def test_e17_decimal_comma_absent_from_tables_still_warns_the_written_token() -> None:
+    """E17: a decimal-comma number absent from the tables is still warned verbatim."""
+    report = build(findings_en=None, findings_ka="წილი 99,9 %.\n", draft=True)
+
+    assert report.warnings == ("99,9 %",)
 
 
 FORBIDDEN = ("disinformation", "propaganda", "campaign", "lie")
