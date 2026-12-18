@@ -1,0 +1,73 @@
+{
+  "run_id": "8585f1fb18ae44a5b64c442bdea3a0e7",
+  "method_version": "webtopic-bertopic-paraphrase-multilingual-mpnet-base-v2-1+chunk_mean-chunk_mean-1",
+  "window_start": "2026-11-01",
+  "window_end": "2026-11-30",
+  "generated_on": "2026-12-18",
+  "git_commit": "7a52e60a00606daa37173dc8daa3d9647964758e",
+  "cleaning_rule": "a5-v3",
+  "boilerplate": {
+    "path": "data/boilerplate/01117e3e1e959618.json",
+    "sha256": "01117e3e1e959618834c61a4ad38e930066dac1128e4d187871f1e0055b35c35"
+  },
+  "outlets": [
+    {
+      "source_id": "imedi",
+      "name_en": "Imedi",
+      "camp": "pro",
+      "n_modelled": 3640
+    },
+    {
+      "source_id": "rustavi2",
+      "name_en": "Rustavi 2",
+      "camp": "pro",
+      "n_modelled": 3289
+    },
+    {
+      "source_id": "postv",
+      "name_en": "POSTV",
+      "camp": "pro",
+      "n_modelled": 903
+    },
+    {
+      "source_id": "gpb",
+      "name_en": "GPB (First Channel)",
+      "camp": "pro",
+      "n_modelled": 2695
+    },
+    {
+      "source_id": "tvpirveli",
+      "name_en": "TV Pirveli",
+      "camp": "opp",
+      "n_modelled": 1841
+    },
+    {
+      "source_id": "formula",
+      "name_en": "Formula",
+      "camp": "opp",
+      "n_modelled": 429
+    }
+  ],
+  "n_by_outlet": {
+    "imedi": 3640,
+    "rustavi2": 3289,
+    "postv": 903,
+    "gpb": 2695,
+    "tvpirveli": 1841,
+    "formula": 429
+  },
+  "outputs": {
+    "report.en.html": "9b351bebfdd56e8d69648ba51dca5ea8bfdef2b35ae5670ccf9b53d7374d7c58",
+    "report.ka.html": "21beed6ee1465b5dd1f4381d88cabb47dcd83e94a8c9e0fce227c17af92bdcf3",
+    "tables/agenda.csv": "e12c609bc946e2ef9b3107f7c4ee2c4d4561aed2a9ba11572e632bc4cf82b702",
+    "tables/camps.csv": "8698cc71295c1a4f95423ae4830fe6fecbe5207975ae0a31fdb62f8bcb6a3e7f",
+    "tables/daily.csv": "c08682192703ccedaaf66ef7f96b6164018b433bc1cdeace616784dafd83392b",
+    "tables/coverage.csv": "3e50c5059445dd894f4ba7d21ebdef6d9d51dfc1329c4adb149103c1f7564aeb"
+  },
+  "inputs": {
+    "findings.en.md": "f8b2736c016f0ec9beae4cde939c54dba834d32b0922221928019dd76718a0a1",
+    "findings.ka.md": "95c085da2ac91b7c3b907f1bf454b589979c27c03bf458be0d30422ca47bc7d5",
+    "ka_review.json": "1a82ce8219bd4b3f5c42d5dea90076ae30ee12063c3e71bbf94b866c08a7d67f"
+  },
+  "traceability_warnings": []
+}
