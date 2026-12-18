@@ -48,7 +48,7 @@ The pilot is the **baseline** for the bimonthly reports that start with the wind
 | Named topics | The 20 topics with a G3 verdict and a reviewed label: ids 0, 2, 5, 1, 3, 9, 4, 15, 10, 6, 8, 7, 17, 12, 25, 20, 11, 16, 14, 35 |
 | Labels | The newest row in the label-review table (D-064) and nothing else. DeepSeek proposals never appear in the report. |
 | Outlet display names | EN: `sources.name_en` from the DB. KA: entries in the string table (`outlet.<source_id>`). The KA names are covered by the FR-11a review. |
-| Percent base for every figure | The six TV outlets only. That is 12,797 modelled publications: 4,319 not assigned to any topic (33.7 %) and 4,085 in the 20 named topics (31.9 %). The all-sources figures quoted in D-059 (4,102 of 8,500) are not used in the report. |
+| Percent base for every figure | The six TV outlets only. That is 12,797 modelled publications: 4,319 not assigned to any topic (33.8 %) and 4,085 in the 20 named topics (31.9 %). The all-sources figures quoted in D-059 (4,102 of 8,500) are not used in the report. |
 | Known limitation | `publication_topics` has no `run_id`. Assignments are read through the run's `method_version` and window, as the existing readers do. FR-2a guards against a later refit that reuses the same `method_version` and overwrites them. |
 
 ## 4. Definitions and arithmetic
@@ -104,7 +104,7 @@ Results:
 - **FR-9 (traceability warning).** WHEN findings are included, the system SHALL list on stderr, and in `manifest.json`, every number in the findings text that appears in none of the generated tables. This is a **warning**, not a refusal.
 - **FR-10 (methods & limits).** The report SHALL contain a fixed "How to read this / limits" section, generated from stored values. It SHALL cover at least the following:
   - the source is websites, not airtime;
-  - the outlier share and the share held by the 20 named topics, both over the six TV outlets (33.7 % and 31.9 %, read from the data, not hard-coded);
+  - the outlier share and the share held by the 20 named topics, both over the six TV outlets (33.8 % and 31.9 %, read from the data, not hard-coded);
   - that only 20 of 122 topics were verified;
   - that leanings are the project's classification (D-048);
   - that the opposition-leaning camp has 2 outlets and that Formula is the smallest, shown as "432 collected, 429 with text";

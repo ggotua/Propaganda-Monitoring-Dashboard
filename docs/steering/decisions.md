@@ -2888,3 +2888,22 @@ still halts exactly as it did. The cost is at most six extra requests per run (6
 budget's ~10 % headroom, and a run can now end `partial` — a state every reader of the summary and the health file
 has to know about.
 
+has to know about.
+
+---
+
+## D-066: SPEC-025's six-TV outlier share is corrected editorially from 33.7 % to 33.8 %
+
+Status: **Editorial correction by George's instruction** (2026-12-18); `SPEC-025.status` remains `approved`.
+
+**The correction.** In `docs/specs/SPEC-025-pilot-report.md`, §3 (Scope of data) and FR-10 now read **33.8 %**
+instead of 33.7 % for the share of publications not assigned to any topic over the six TV outlets. The data is
+4,319 outliers over 12,797 modelled publications, which is 33.7501 %; under the spec's own §4 display rule
+(percent, one decimal, `Decimal` half-up) that displays as 33.8 %. The 20-named-topic share (4,085 / 12,797 =
+31.9 %) is unchanged.
+
+**Why this is editorial.** FR-10 already required the outlier share to be read from the data and never
+hard-coded, and the generated draft report printed 33.8 %; only the parenthetical prose in §3 and FR-10
+disagreed with the spec's arithmetic. No requirement, threshold, assertion or acceptance criterion changed, and
+the status stays `approved`.
+
