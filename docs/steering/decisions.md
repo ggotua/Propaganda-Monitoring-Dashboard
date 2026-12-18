@@ -2937,3 +2937,18 @@ arithmetic); **decimal commas in CSV** (breaks numeric parsing); **editing `web_
 directly** (violates D-062 §4 and D-064); **recording `ka_review.json` before the final review** (the
 hash record follows the approved text, not the draft).
 
+
+---
+
+## D-068: the repository's Low integrity label is reset to Medium
+
+Status: **Recorded by George's instruction** (2026-12-18); no code change.
+
+**The finding.** On 2026-12-18 George found an explicit **Low** integrity label on the repository root,
+inherited by `.venv\Scripts\python.exe` and all files below it. The parent folder and the `-parallel`
+worktree carried no such label; the origin is unknown.
+
+**The reset.** George reset the whole tree to **Medium** with an elevated `icacls` run on 2026-12-18.
+
+**Consequence.** Tomorrow's daily collection run should now exit `0` and update `collection-health.json`.
+

@@ -106,6 +106,13 @@ gains `robots_unreadable_streak`, `robots_unreadable_since` and `robots_no_rules
 change (FR-A1.9). Tests first: `tests/test_spec024_a1_robots_gate.py` (E19–E35, 17 tests) written and watched fail on
 a missing name, then `ruff` clean, `mypy` clean (77 source files), **871 passed**. One existing assertion was widened
 because the approved spec extends the record: the health-file key set now names the three new keys.
+**D-068 (2026-12-18) resets the repository's integrity label.** The repo root carried an explicit **Low**
+integrity label inherited by `.venv\Scripts\python.exe` and every file; the parent folder and the `-parallel`
+worktree had no such label, and the origin is unknown. George reset the whole tree to **Medium** with an
+elevated `icacls` run on 2026-12-18 (no code change), so tomorrow's daily run should now exit 0 and update
+`collection-health.json`.
+
+
 
 
 
