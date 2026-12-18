@@ -95,6 +95,11 @@ def _outlet_name(lang: str, report: PilotReport, source_id: str) -> str:
     return dict(report.outlet_names)[source_id]
 
 
+def localise_number(lang: str, value: str) -> str:
+    """Return a display number with the KA decimal comma and the EN decimal point (D-067)."""
+    return value.replace(".", ",") if lang == "ka" else value
+
+
 def _csv(rows: Sequence[Sequence[str]]) -> str:
     """Return CSV text with LF line endings (UTF-8, header first)."""
     buffer = io.StringIO()
@@ -261,7 +266,12 @@ def _svg_agenda_bar_chart(report: PilotReport, lang: str) -> str:
                 'fill="#4a5568"></rect>'
             )
         parts.append(
-            _svg_text(label_w + length + 4, y + 12, format_percent(row.pooled_share), size=10)
+            _svg_text(
+                label_w + length + 4,
+                y + 12,
+                localise_number(lang, format_percent(row.pooled_share)),
+                size=10,
+            )
         )
     parts.append("</svg>")
     return "".join(parts)
@@ -310,7 +320,15 @@ def _svg_camp_dot_plot(report: PilotReport, lang: str) -> str:
                 f'<line x1="{x:.1f}" y1="{y + 1}" x2="{x:.1f}" y2="{y + 19}" '
                 f'stroke="{colour}" stroke-width="2"></line>'
             )
-            parts.append(_svg_text(x + 2, y - 1, format_percent(share), size=8, colour=colour))
+            parts.append(
+                _svg_text(
+                    x + 2,
+                    y - 1,
+                    localise_number(lang, format_percent(share)),
+                    size=8,
+                    colour=colour,
+                )
+            )
     parts.append("</svg>")
     return "".join(parts)
 
@@ -440,7 +458,7 @@ def _coverage_section(report: PilotReport, lang: str) -> list[str]:
         + "</tr>",
     ]
     for row in ordered:
-        share = format_percent(decimal_share(row.n_with_body, row.n_stored))
+        share = localise_number(lang, format_percent(decimal_share(row.n_with_body, row.n_stored)))
         camp = (
             _text(lang, "camp.pro")
             if SOURCE_CAMP[row.source_id] == "pro"
@@ -453,7 +471,7 @@ def _coverage_section(report: PilotReport, lang: str) -> list[str]:
             "<td></td></tr>"
         )
     for row in excluded:
-        share = format_percent(decimal_share(row.n_with_body, row.n_stored))
+        share = localise_number(lang, format_percent(decimal_share(row.n_with_body, row.n_stored)))
         parts.append(
             f"<tr><td>{_esc(row.name_en)}</td><td>{_esc(row.leaning)}</td>"
             f"<td class='num'>{row.n_stored}</td><td class='num'>{row.n_with_body}</td>"
@@ -485,16 +503,18 @@ def _agenda_section(report: PilotReport, lang: str) -> list[str]:
     n_by_outlet = dict(report.n_by_outlet)
     for index, row in enumerate(report.agenda_rows, start=1):
         cells = "".join(
-            f"<td class='num'>{_esc(format_percent(row.share(source, n_by_outlet)))}</td>"
+            f"<td class='num'>{_esc(localise_number(lang, format_percent(row.share(source, n_by_outlet))))}</td>"
             for source in PILOT_OUTLETS
         )
         parts.append(
             f"<tr><td class='num'>{index}</td><td>{_esc(_label(lang, report, row.topic_id))}</td>"
-            f"<td class='num'>{_esc(format_percent(row.pooled_share))}</td>"
+            f"<td class='num'>{_esc(localise_number(lang, format_percent(row.pooled_share)))}</td>"
             f"<td class='num'>{row.n}</td>{cells}</tr>"
         )
     other_label = _html(lang, "totals.other", n=report.limits.total_topics - NAMED_TOPIC_COUNT)
-    other_share = format_percent(decimal_share(report.other_n, report.total_n))
+    other_share = localise_number(
+        lang, format_percent(decimal_share(report.other_n, report.total_n))
+    )
     parts.append(
         f"<tr><td></td><td>{other_label}</td>"
         f"<td class='num'>{_esc(other_share)}</td>"
@@ -502,7 +522,9 @@ def _agenda_section(report: PilotReport, lang: str) -> list[str]:
         + "".join("<td></td>" for _ in PILOT_OUTLETS)
         + "</tr>"
     )
-    not_assigned_share = format_percent(decimal_share(report.not_assigned_n, report.total_n))
+    not_assigned_share = localise_number(
+        lang, format_percent(decimal_share(report.not_assigned_n, report.total_n))
+    )
     parts.append(
         f"<tr><td></td><td>{_html(lang, 'totals.not_assigned')}</td>"
         f"<td class='num'>{_esc(not_assigned_share)}</td>"
@@ -523,7 +545,7 @@ def _camp_ratio_text(lang: str, row: CampRow) -> str:
     if row.only == "opp":
         return _text(lang, "camp.only_opp")
     if row.ratio is not None:
-        return format_ratio(row.ratio)
+        return localise_number(lang, format_ratio(row.ratio))
     return ""
 
 
@@ -534,8 +556,9 @@ def _camp_line(lang: str, report: PilotReport, row: CampRow) -> str:
     split_text = _text(lang, "split.yes" if row.split else "split.no")
     suffix = f", {_esc(ratio_text)}" if ratio_text else ""
     return (
-        f"<li>{_esc(label)}: {_esc(format_gap(row.gap))} "
-        f"(S(t,pro) {_esc(format_percent(row.s_pro))}, S(t,opp) {_esc(format_percent(row.s_opp))}"
+        f"<li>{_esc(label)}: {_esc(localise_number(lang, format_gap(row.gap)))} "
+        f"(S(t,pro) {_esc(localise_number(lang, format_percent(row.s_pro)))}, "
+        f"S(t,opp) {_esc(localise_number(lang, format_percent(row.s_opp)))}"
         f"{suffix}; {_esc(split_text)})</li>"
     )
 
@@ -573,12 +596,12 @@ def _camps_section(report: PilotReport, lang: str) -> list[str]:
         parts.append(
             f"<tr><td>{_esc(_label(lang, report, row.topic_id))}</td>"
             + "".join(
-                f"<td class='num'>{_esc(format_percent(row.share(source)))}</td>"
+                f"<td class='num'>{_esc(localise_number(lang, format_percent(row.share(source))))}</td>"
                 for source in PILOT_OUTLETS
             )
-            + f"<td class='num'>{_esc(format_percent(row.s_pro))}</td>"
-            f"<td class='num'>{_esc(format_percent(row.s_opp))}</td>"
-            f"<td class='num'>{_esc(format_gap(row.gap))}</td>"
+            + f"<td class='num'>{_esc(localise_number(lang, format_percent(row.s_pro)))}</td>"
+            f"<td class='num'>{_esc(localise_number(lang, format_percent(row.s_opp)))}</td>"
+            f"<td class='num'>{_esc(localise_number(lang, format_gap(row.gap)))}</td>"
             f"<td class='num'>{_esc(_camp_ratio_text(lang, row))}</td>"
             f"<td>{_html(lang, 'split.yes' if row.split else 'split.no')}</td></tr>"
         )
@@ -635,11 +658,15 @@ def _limits_section(report: PilotReport, lang: str) -> list[str]:
     limits = report.limits
     bullets = [
         _html(lang, "limits.websites"),
-        _html(lang, "limits.outlier", share=format_percent(limits.outlier_share)),
+        _html(
+            lang,
+            "limits.outlier",
+            share=localise_number(lang, format_percent(limits.outlier_share)),
+        ),
         _html(
             lang,
             "limits.named",
-            share=format_percent(limits.named_share),
+            share=localise_number(lang, format_percent(limits.named_share)),
             n=limits.named_topics,
         ),
         _html(
@@ -668,7 +695,11 @@ def _limits_section(report: PilotReport, lang: str) -> list[str]:
         )
     bullets.extend(
         [
-            _html(lang, "limits.postv_body", share=format_percent(limits.postv_coverage)),
+            _html(
+                lang,
+                "limits.postv_body",
+                share=localise_number(lang, format_percent(limits.postv_coverage)),
+            ),
             _html(
                 lang,
                 "limits.labels",

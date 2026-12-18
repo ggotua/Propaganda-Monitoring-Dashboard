@@ -2907,3 +2907,33 @@ hard-coded, and the generated draft report printed 33.8 %; only the parenthetica
 disagreed with the spec's arithmetic. No requirement, threshold, assertion or acceptance criterion changed, and
 the status stays `approved`.
 
+
+---
+
+## D-067: SPEC-025's KA review is applied — KA decimal comma, reviewed strings and seven label corrections
+
+Status: **Approved by George** on 2026-12-18 in `reports/pilot-2026-11/ka-review-output.md` (§1, §2, §3.1
+and §3.4); `SPEC-025.status` remains `approved`.
+
+**The decision.** The approved KA review is applied without weakening FR-11a. The presentation layer
+formats numbers for display: `localise_number(lang, value)` changes the decimal point to a comma only
+for `ka`, so `report.ka.html` shows `33,8 %` and `<0,1 %`, while `report.en.html` and every CSV keep
+the decimal point. Domain number formatters stay language-neutral, and SVG geometry coordinates are
+never touched. The string table takes the approved KA values (placeholders unchanged), the three
+approved EN strings replace their awkward originals, and the seven `label_ka` corrections reach the DB
+only through `gtaf agenda-labels review` as new dated rows (reviewer `george`, reviewed-on
+`2026-12-18`, `label_en` unchanged).
+
+**Why presentation.** Decimal punctuation is a reading convention, not a change to the figure. A
+language-aware formatter at the edge keeps the digestible CSV values machine-readable and keeps
+`domain/pilot_report.py` free of display policy. FR-11 now records the exception explicitly.
+
+**Tests.** E11b covers the KA boundaries (`0,0 %`, `<0,1 %`, `0,1 %`, `12,3 %`) and asserts that the
+rendered KA page uses commas while the EN page and `agenda.csv` keep points. The review strings and
+label rows are checked through the existing FR-11a hash gate and the `agenda-labels review` command.
+
+Rejected: **making the domain formatter language-aware** (presentation policy would leak into
+arithmetic); **decimal commas in CSV** (breaks numeric parsing); **editing `web_topics.label_ka`
+directly** (violates D-062 §4 and D-064); **recording `ka_review.json` before the final review** (the
+hash record follows the approved text, not the draft).
+

@@ -433,6 +433,31 @@ def test_e11_csv_shares_carry_six_decimals() -> None:
     assert csv_decimal(decimal_share(1, 2)) == "0.500000"
 
 
+def test_e11b_ka_display_uses_decimal_comma_at_the_same_boundaries() -> None:
+    """FR-11/D-067: KA display uses a decimal comma; EN keeps the point."""
+    from gtaf.presentation.pilot_report import localise_number
+
+    assert localise_number("ka", format_percent(Decimal(0))) == "0,0 %"
+    assert localise_number("ka", format_percent(Decimal("0.00049"))) == "<0,1 %"
+    assert localise_number("ka", format_percent(Decimal("0.0005"))) == "0,1 %"
+    assert localise_number("ka", format_percent(Decimal("0.12345"))) == "12,3 %"
+    assert localise_number("en", format_percent(Decimal("0.12345"))) == "12.3 %"
+
+
+def test_e11b_ka_report_uses_decimal_commas_and_en_and_csvs_keep_points() -> None:
+    """FR-11/D-067: rendered KA HTML uses commas; EN HTML and CSVs keep periods."""
+    report = build(ka_review_text=ka_review_json(matching_record()))
+    outputs = outputs_of(report)
+    en = outputs["report.en.html"]
+    ka = outputs["report.ka.html"]
+
+    assert "11.3 %" in en and "18.4 %" in en
+    assert "11,3 %" in ka and "18,4 %" in ka and "81,5 %" in ka
+    assert "11.3 %" not in ka
+    first_data = outputs["tables/agenda.csv"].splitlines()[1].split(",")
+    assert first_data[5].count(".") == 1 and first_data[5].replace(".", "").isdigit()
+
+
 def test_highlighted_lists_positive_and_negative_gaps() -> None:
     """FR-5: top five positive gaps (descending) and top five negative (most negative first)."""
     counts = {

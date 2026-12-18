@@ -114,6 +114,7 @@ Results:
   - that the Georgian text was checked with George's Georgian skills (FR-11a);
   - that counts measure publications, so a statement repeated across outlets counts once per outlet.
 - **FR-11 (bilingual).** The system SHALL write `report.en.html` and `report.ka.html` with identical figures and structure. All fixed text SHALL come from one string table with an `en` and a `ka` entry per key. A missing `ka` entry SHALL fail the build with exit 2 and the missing key named; it SHALL NOT fall back to English.
+  **Amendment (2026-12-18, D-067).** In `report.ka.html`, displayed numbers SHALL use a decimal comma (`33,8 %`, `<0,1 %`); `report.en.html` and the CSV files SHALL keep the decimal point. This changes display formatting only; the figures and structure remain identical.
 - **FR-11a (Georgian text is skill-reviewed).** All Georgian prose in the report SHALL be edited in Claude with George's Georgian skills before it is used. The exact skill names are:
   - text written directly in Georgian: `georgian-text-generation-skill`;
   - text translated from English: `georgian-postedit`;
@@ -286,7 +287,7 @@ Devil's advocate: "a topic covered only by pro-government outlets proves a coord
 | FR-8 | presentation, findings include | E5, E6 |
 | FR-9 | presentation, number extractor | E17 |
 | FR-10 | presentation, limits section from stored values | E1 (exact values asserted) |
-| FR-11 | string table, `ka` completeness check | E16 |
+| FR-11 | string table, `ka` completeness check; KA decimal comma in HTML | E16, E11b |
 | FR-11a | `ka_review.json` hash check, helper command | E19, E20, E20b–d, E21, E21b–c, E23 |
 | FR-12, FR-13 | presentation, HTML and SVG | E1, E15 |
 | FR-14, FR-15 | writer and manifest | E1, E15 |
