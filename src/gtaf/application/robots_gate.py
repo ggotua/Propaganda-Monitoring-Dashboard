@@ -26,6 +26,7 @@ from gtaf.domain.web import (
     WebFetchError,
     WebSource,
     classify_robots_read,
+    stored_robots_hash,
 )
 from gtaf.infrastructure.logging_setup import log_event
 
@@ -143,15 +144,16 @@ def run_robots_gate(
         hash and ``absent`` would make the file's return read as a change (FR-A1.2, FR-A1.6).
     """
     url = source.listing_url or source.base_url
+    stored_hash = stored_robots_hash(source.robots_hash)
     read = read_robots_once(fetcher, url)
     attempts = 1
-    outcome = classify_robots_read(read, stored_hash=source.robots_hash)
+    outcome = classify_robots_read(read, stored_hash=stored_hash)
     if outcome.unreadable:
         read = read_robots_once(fetcher, url)
         attempts = ROBOTS_ATTEMPTS
-        outcome = classify_robots_read(read, stored_hash=source.robots_hash)
+        outcome = classify_robots_read(read, stored_hash=stored_hash)
 
-    held_file = source.robots_hash is not None
+    held_file = stored_hash is not None
     state = RobotsState(
         source_id=source.source_id,
         state=outcome.state,
@@ -206,4 +208,3 @@ def run_robots_gate(
         source_id=source.source_id, robots_hash=outcome.hash
     )
     return RobotsGateResult(outcome, attempts, robots=state)
-

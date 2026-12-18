@@ -914,6 +914,26 @@ def robots_content_hash(text: str) -> str:
 # this sentinel over a stored hash made the file's return look like a second change (D-061 §3, D-063).
 ROBOTS_ABSENT_HASH = "absent"
 
+
+def stored_robots_hash(value: str | None) -> str | None:
+    """Return the stored robots.txt hash, treating the legacy ``absent`` sentinel as no hash.
+
+    Args:
+        value: ``sources.robots_hash`` as stored, or None.
+
+    Returns:
+        A real hash, or None when nothing has been read yet.
+
+    Notes:
+        Before A1 an absent file was stored as :data:`ROBOTS_ABSENT_HASH`. That sentinel is not the hash of
+        a held document: treating it as one made a first readable file look like a change and a 4xx look
+        like the loss of a held file. Stored rows are left untouched; the meaning is normalised here.
+    """
+    if value is None or value == ROBOTS_ABSENT_HASH:
+        return None
+    return value
+
+
 # ------------------------------------------------ SPEC-024 A1: one robots.txt read, four states (FR-A1.1)
 
 ROBOTS_UNCHANGED = "unchanged"
@@ -1008,34 +1028,35 @@ def classify_robots_read(read: RobotsRead, *, stored_hash: str | None) -> Robots
         permission: the adapter reports it as :data:`FAILURE_RATE_LIMIT`, so it lands in ``unreadable``
         (A1.5 reading 1, accepted by George).
     """
+    stored = stored_robots_hash(stored_hash)
     if read.failure is not None:
         return RobotsOutcome(
             state=ROBOTS_UNREADABLE,
             status=read.status,
             failure=read.failure,
-            first_contact=stored_hash is None,
+            first_contact=stored is None,
         )
     if read.body is not None:
         current = robots_content_hash(read.body)
-        changed = stored_hash is not None and stored_hash != current
+        changed = stored is not None and stored != current
         return RobotsOutcome(
             state=ROBOTS_CHANGED if changed else ROBOTS_UNCHANGED,
             status=read.status,
             hash=current,
             body=read.body,
-            first_contact=stored_hash is None,
+            first_contact=stored is None,
         )
     if read.status is not None and 400 <= read.status < 500 and read.status not in RATE_LIMIT_HTTP:
         return RobotsOutcome(
             state=ROBOTS_NO_RULES,
             status=read.status,
-            first_contact=stored_hash is None,
+            first_contact=stored is None,
         )
     return RobotsOutcome(
         state=ROBOTS_UNREADABLE,
         status=read.status,
         failure=FAILURE_TRANSPORT if read.status is None else FAILURE_SERVER_ERROR,
-        first_contact=stored_hash is None,
+        first_contact=stored is None,
     )
 
 

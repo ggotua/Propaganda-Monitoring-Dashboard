@@ -23,6 +23,7 @@ from gtaf.application.daily_web import daily_exit_code, run_daily
 from gtaf.domain.web import (
     FAILURE_SERVER_ERROR,
     FAILURE_TIMEOUT,
+    ROBOTS_ABSENT_HASH,
     ROBOTS_UNCHANGED,
     ROBOTS_UNREADABLE,
     RobotsRead,
@@ -44,7 +45,9 @@ PROSE = (
 )
 
 
-def read(body: str | None = None, *, status: int | None = 200, failure: str | None = None) -> RobotsRead:
+def read(
+    body: str | None = None, *, status: int | None = 200, failure: str | None = None
+) -> RobotsRead:
     """Return one scripted robots.txt read (a body, or a typed failure)."""
     return RobotsRead(body=body, status=status, failure=failure)
 
@@ -154,7 +157,6 @@ class FakeStore:
         self, *, source_id: str, start: date | None = None, end: date | None = None
     ) -> tuple[tuple[str, str, date], ...]:
         return ()
-
 
 
 def no_walk(*args: object, **kwargs: object) -> BackfillResult:
@@ -287,7 +289,6 @@ def test_a1_unreadable_is_recorded_as_itself(caplog) -> None:
     assert "robots changed" not in caplog.text.lower()
 
 
-
 # --- E22-E26 / FR-A1.4, FR-A1.5: a partial run, a warning, and the three-run alarm --------------------
 
 
@@ -387,8 +388,11 @@ def test_a1_three_unreadable_runs_raise_the_alert(tmp_path: Path, caplog) -> Non
             )
             conclusions.append(
                 conclude(
-                    paths, outcome=run.outcome, robots=run.robots,
-                    now=NOW + timedelta(days=day), logger=logger,
+                    paths,
+                    outcome=run.outcome,
+                    robots=run.robots,
+                    now=NOW + timedelta(days=day),
+                    logger=logger,
                 )
             )
 
@@ -419,10 +423,6 @@ def test_a1_streak_resets_when_the_file_reads(tmp_path: Path) -> None:
     assert not paths["marker_path"].exists()
 
 
-
-
-
-
 def test_a1_4xx_means_no_rules(caplog) -> None:
     """E27: a 404 with no stored hash is allow-all, recorded, and the outlet is collected."""
     fetcher = ScriptedFetcher(
@@ -442,7 +442,9 @@ def test_a1_4xx_means_no_rules(caplog) -> None:
     assert result.robots_state == "no_rules"
     assert result.robots_status == 404
     assert result.stored == 1
-    assert not any("robots_hash" in call for call in store.run_calls)  # never held: no hash to write
+    assert not any(
+        "robots_hash" in call for call in store.run_calls
+    )  # never held: no hash to write
     assert any(record.getMessage() == "collect.robots_no_rules" for record in caplog.records)
 
 
@@ -494,8 +496,59 @@ def test_a1_4xx_after_a_held_file_alerts(tmp_path: Path) -> None:
     assert status_lines[0].startswith(WARNING_LINE_PREFIX)
     assert "robots_no_rules" in status_lines[0]
 
-# --- E27-E29 / FR-A1.6: a 4xx means no rules ------------------------------------------------
 
+def test_a1_legacy_absent_sentinel_is_not_a_held_file(tmp_path: Path) -> None:
+    """A pre-A1 ``absent`` sentinel is not a held file: a 404 raises no lost-file warning."""
+    paths = health_paths(tmp_path)
+    source = make_source(robots_hash=ROBOTS_ABSENT_HASH)
+    fetcher = ScriptedFetcher(
+        reads=[read(None, status=404)],
+        pages={LISTING_POSTV: listing(ARTICLE_POSTV), ARTICLE_POSTV: PROSE},
+    )
+
+    run = run_daily(
+        (source,),
+        fetcher,
+        FakeStore(),
+        WebBodyCache(tmp_path / "web-body"),
+        now=NOW,
+        cursor_dir=tmp_path / "cursors",
+        walk=no_walk,
+    )
+    conclusion = conclude(paths, outcome=run.outcome, robots=run.robots)
+
+    assert run.robots[0].state == "no_rules"
+    assert run.robots[0].held_file is False
+    assert conclusion.record.robots_no_rules_lost == {}
+    assert paths["alerts_md"].read_text(encoding="utf-8") == "# Alerts\n"
+    assert paths["status_doc"].read_text(encoding="utf-8") == "# STATUS\n"
+
+
+def test_a1_legacy_absent_sentinel_body_is_first_contact() -> None:
+    """A pre-A1 ``absent`` sentinel followed by a readable file is first contact, not a change."""
+    fetcher = ScriptedFetcher(
+        reads=[read(ROBOTS_BODY)],
+        pages={
+            "https://formulanews.ge/Category/All": listing("https://formulanews.ge/News/1001"),
+            "https://formulanews.ge/News/1001": PROSE,
+        },
+    )
+    store = FakeStore()
+
+    from gtaf.application.ingest_web import ingest_source
+
+    result = ingest_source(formula_source(robots_hash=ROBOTS_ABSENT_HASH), fetcher, store, limit=20)
+
+    assert result.robots_state == ROBOTS_UNCHANGED
+    assert result.robots_changed is False
+    assert result.robots_action is None
+    assert result.stored == 1
+    assert any(
+        call.get("robots_hash") == robots_content_hash(ROBOTS_BODY) for call in store.run_calls
+    )
+
+
+# --- E27-E29 / FR-A1.6: a 4xx means no rules ------------------------------------------------
 
 
 # --- E30 / E31 / FR-A1.7: a readable change halts Formula and alarms everywhere ---------------------
@@ -568,7 +621,6 @@ def test_a1_readable_change_on_another_outlet_is_honoured_and_alarms(tmp_path: P
     assert "action: honour" in alerts
 
 
-
 # --- E32 / FR-A1.8: an unreadable streak is not a failure --------------------------------------------
 
 
@@ -580,7 +632,9 @@ def test_a1_unreadable_is_not_a_failure(tmp_path: Path) -> None:
     before = read_health(paths["health_path"])
 
     run, _store, _cache = partial_run(tmp_path, failure=timeout())
-    conclusion = conclude(paths, outcome=run.outcome, robots=run.robots, now=NOW + timedelta(days=2))
+    conclusion = conclude(
+        paths, outcome=run.outcome, robots=run.robots, now=NOW + timedelta(days=2)
+    )
 
     assert conclusion.record.consecutive_failures == before.consecutive_failures == 2
     assert conclusion.record.last_success_at == before.last_success_at
@@ -629,8 +683,5 @@ def test_a1_first_read_records_the_hash() -> None:
 
     assert result.robots_state == ROBOTS_UNCHANGED
     assert result.robots_changed is False
-    assert robots_content_hash(ROBOTS_BODY) in {
-        call.get("robots_hash") for call in store.run_calls
-    }
+    assert robots_content_hash(ROBOTS_BODY) in {call.get("robots_hash") for call in store.run_calls}
     assert len(fetcher.robots_reads) == 1
-
